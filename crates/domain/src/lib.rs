@@ -2,6 +2,7 @@
 //! catalog rules, and structured diagnostic logging primitives shared across
 //! Aria's Rust crates and serialized to the TypeScript frontend.
 
+pub mod context;
 pub mod events;
 pub mod library;
 pub mod logging;
@@ -10,6 +11,10 @@ pub mod playlist;
 pub mod remote;
 pub mod settings;
 
+pub use context::{
+    ContextEntityKind, ContextExternalLink, ContextFact, ContextLookupRequest, ContextNotesResponse,
+    ContextSourceMode,
+};
 pub use events::{
     AppEvent, CachePrefetchEvent, GoogleAuthCompletedEvent, LibraryEvent, PlaybackEvent,
     PlaylistEvent, RemoteEvent, RemoteSyncCompletedEvent, RemoteSyncProgressEvent,
@@ -37,8 +42,9 @@ pub use playback::{
 pub use playlist::{Playlist, PlaylistImportPreview, PlaylistSnapshot, PreviewTrack};
 pub use settings::{
     default_album_track_table_settings, default_playlist_track_table_settings,
-    default_track_table_settings, PlaybackPreferences, SettingsSnapshot, ThemePreference,
-    TrackSortCriterion, TrackSortDirection, TrackTableSettings,
+    default_track_table_settings, AiCacheStats, AiModelOption, AiNotesMode, AiNotesProvider,
+    AiNotesSettings, AiNotesSettingsUpdate, AiNotesTrigger, PlaybackPreferences, SettingsSnapshot,
+    ThemePreference, TrackSortCriterion, TrackSortDirection, TrackTableSettings,
 };
 
 use serde::{Deserialize, Serialize};

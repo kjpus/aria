@@ -15,6 +15,7 @@ import { LibraryPanel } from '../library/LibraryPanel';
 import { PlaybackSettingsPanel } from './PlaybackSettingsPanel';
 import { RemoteSettingsPanel } from './RemoteSettingsPanel';
 import { SettingsPanel } from './SettingsPanel';
+import { AiNotesSettingsPanel } from './AiNotesSettingsPanel';
 import { DiagnosticLogsPanel } from './DiagnosticLogsPanel';
 import {
   fieldMappingFormatLabel,
@@ -58,6 +59,8 @@ type SettingsPaneProps = {
   remoteStorageOnly?: boolean;
   onRemoteStorageOnlyChange?: (enabled: boolean) => void;
   onLoggingSettingsChange?: (settings: import('../../types/aria').LoggingSettings) => void;
+  onAiNotesSettingsChange?: (settings: import('../../types/aria').AiNotesSettings) => void;
+  isAndroid?: boolean;
 };
 
 export function SettingsPane({
@@ -91,6 +94,8 @@ export function SettingsPane({
   remoteStorageOnly,
   onRemoteStorageOnlyChange,
   onLoggingSettingsChange,
+  onAiNotesSettingsChange,
+  isAndroid = false,
 }: SettingsPaneProps) {
   const [isMappingsDialogOpen, setIsMappingsDialogOpen] = useState(false);
   const [isCatalogRulesDialogOpen, setIsCatalogRulesDialogOpen] = useState(false);
@@ -191,6 +196,12 @@ export function SettingsPane({
           uiPrefs={uiPrefs}
         />
       </div>
+
+      <AiNotesSettingsPanel
+        aiNotes={settings.aiNotes}
+        isAndroid={isAndroid}
+        onAiNotesChange={onAiNotesSettingsChange}
+      />
 
       <RemoteSettingsPanel
         targets={remoteTargets}

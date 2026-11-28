@@ -127,5 +127,5 @@ pub enum AppEvent {
     Playback(PlaybackEvent),
     Playlists(PlaylistEvent),
     Remote(RemoteEvent),
-    Settings(SettingsSnapshot),
+    Settings(Box<SettingsSnapshot>),
 }

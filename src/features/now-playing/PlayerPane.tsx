@@ -1,9 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { RefreshIcon } from '../../components/RefreshIcon';
 import { SectionCard } from '../../components/SectionCard';
 import { TrackRawTagsDialog } from '../../components/TrackRawTagsDialog';
-import { readTrackRawTags } from '../../lib/aria';
+import { fetchContextNotes, openUrl, readTrackRawTags } from '../../lib/aria';
 import { toLocalImageSrc } from '../../lib/runtime';
 import type {
+  AiNotesSettings,
+  ContextEntityKind,
+  ContextNotesResponse,
   LibraryFieldMapping,
   PlaybackSnapshot,
   ScannedTrack,
@@ -25,6 +29,7 @@ type PlayerPaneProps = {
   playback: PlaybackSnapshot;
   currentTrack: ScannedTrack | null;
   mappings: LibraryFieldMapping[];
+  aiNotesSettings?: AiNotesSettings;
   isMobile?: boolean;
   onClose: () => void;
   onOpenAlbum?: (albumId: string) => void;
@@ -39,6 +44,7 @@ export function PlayerPane({
   playback,
   currentTrack,
   mappings: _mappings,
+  aiNotesSettings,
   isMobile: isMobileProp,
   onClose,
   onOpenAlbum,
@@ -54,6 +60,21 @@ export function PlayerPane({
   const [isRawTagsOpen, setIsRawTagsOpen] = useState(false);
   const [isLoadingTags, setIsLoadingTags] = useState(false);
   const rawTagsRequestIdRef = useRef(0);
+
+  const [compositionNotes, setCompositionNotes] = useState<ContextNotesResponse | null>(null);
+  const [compositionLoading, setCompositionLoading] = useState(false);
+  const [compositionError, setCompositionError] = useState<string | null>(null);
+  const [compositionSource, setCompositionSource] = useState<'wiki' | 'ai'>('wiki');
+  const [aiAutoPending, setAiAutoPending] = useState(false);
+  const compositionRequestIdRef = useRef(0);
+  const aiAutoTimerRef = useRef<number | null>(null);
+
+  const [selectedArtistKey, setSelectedArtistKey] = useState<string>('');
+  const [artistNotes, setArtistNotes] = useState<ContextNotesResponse | null>(null);
+  const [artistLoading, setArtistLoading] = useState(false);
+  const [artistError, setArtistError] = useState<string | null>(null);
+  const [artistThumbFailed, setArtistThumbFailed] = useState(false);
+  const artistRequestIdRef = useRef(0);
 
   const art = toLocalImageSrc(currentTrack?.albumArtPath ?? null);
 
@@ -163,6 +184,285 @@ export function PlayerPane({
     : null;
 
   const playbackSummary = [audioSummary, deviceSummary].filter(Boolean).join(' — ') || null;
+
+  const compositionQueryTitle = work || (currentTrack ? title : playback.currentTrack?.title ?? '');
+  const musicbrainzWorkId =
+    currentTrack?.rawTags?.['MUSICBRAINZ_WORKID']?.[0] ??
+    currentTrack?.rawTags?.['MUSICBRAINZ WORK ID']?.[0] ??
+    null;
+  const musicbrainzArtistId =
+    currentTrack?.rawTags?.['MUSICBRAINZ_ARTISTID']?.[0] ??
+    currentTrack?.rawTags?.['MUSICBRAINZ ARTIST ID']?.[0] ??
+    null;
+
+  const artistEntities = useMemo(() => {
+    const entries: Array<{
+      key: string;
+      name: string;
+      kind: ContextEntityKind;
+      roleLabel: string;
+      musicbrainzId?: string | null;
+    }> = [];
+    const seen = new Set<string>();
+
+    const addGroup = (
+      raw: string,
+      kind: ContextEntityKind,
+      roleLabel: string,
+      mbid?: string | null,
+    ) => {
+      if (!raw) return;
+      const parts = raw
+        .split(' / ')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      parts.forEach((name, idx) => {
+        const lower = name.toLowerCase();
+        if (seen.has(lower)) return;
+        seen.add(lower);
+        entries.push({
+          key: `${kind}:${lower}`,
+          name,
+          kind,
+          roleLabel,
+          musicbrainzId: parts.length === 1 && idx === 0 ? mbid : null,
+        });
+      });
+    };
+
+    addGroup(composer, 'composer', 'Composer');
+    addGroup(conductor, 'conductor', 'Conductor');
+    addGroup(ensemble, 'ensemble', 'Ensemble');
+    addGroup(soloist, 'soloist', 'Soloist');
+    addGroup(artist, 'artist', 'Artist', musicbrainzArtistId);
+    return entries;
+  }, [composer, conductor, ensemble, soloist, artist, musicbrainzArtistId]);
+
+  const activeArtistEntity = useMemo(() => {
+    if (artistEntities.length === 0) return null;
+    return (
+      artistEntities.find((entity) => entity.key === selectedArtistKey) ??
+      artistEntities[0]
+    );
+  }, [artistEntities, selectedArtistKey]);
+
+  useEffect(() => {
+    setSelectedArtistKey(artistEntities[0]?.key ?? '');
+  }, [currentTrack?.id, artistEntities]);
+
+  function formatContextError(err: unknown): string {
+    if (err instanceof Error && err.message) {
+      return err.message;
+    }
+    if (typeof err === 'string') {
+      return err;
+    }
+    if (err && typeof err === 'object' && 'message' in err && typeof (err as { message?: unknown }).message === 'string') {
+      return (err as { message: string }).message;
+    }
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  }
+
+  const aiEnabled = Boolean(aiNotesSettings && aiNotesSettings.mode !== 'off');
+  const aiKeyConfigured = Boolean(
+    aiNotesSettings?.hasEnvApiKey || aiNotesSettings?.hasStoredApiKey,
+  );
+  const aiMode = aiNotesSettings?.mode ?? 'off';
+  const aiTrigger = aiNotesSettings?.trigger ?? 'on_demand';
+  const aiModel = aiNotesSettings?.model ?? 'gemini-2.5-flash';
+
+  function clearAiAutoTimer() {
+    if (aiAutoTimerRef.current !== null) {
+      window.clearTimeout(aiAutoTimerRef.current);
+      aiAutoTimerRef.current = null;
+    }
+    setAiAutoPending(false);
+  }
+
+  useEffect(() => {
+    return () => {
+      if (aiAutoTimerRef.current !== null) {
+        window.clearTimeout(aiAutoTimerRef.current);
+      }
+    };
+  }, []);
+
+  function scheduleAiAutoGeneration(requestId: number) {
+    clearAiAutoTimer();
+    setAiAutoPending(true);
+    aiAutoTimerRef.current = window.setTimeout(() => {
+      aiAutoTimerRef.current = null;
+      setAiAutoPending(false);
+      if (compositionRequestIdRef.current !== requestId) {
+        return;
+      }
+      setCompositionSource('ai');
+      void loadCompositionNotes('ai', { forceRefresh: false, cacheOnly: false });
+    }, 3000);
+  }
+
+  async function loadCompositionNotes(
+    source: 'wiki' | 'ai',
+    options: { forceRefresh?: boolean; cacheOnly?: boolean } = {},
+  ) {
+    clearAiAutoTimer();
+    if (!compositionQueryTitle) {
+      setCompositionNotes(null);
+      setCompositionError(null);
+      setCompositionLoading(false);
+      return;
+    }
+    const forceRefresh = Boolean(options.forceRefresh);
+    const cacheOnly = Boolean(options.cacheOnly);
+    const requestId = ++compositionRequestIdRef.current;
+    if (!forceRefresh) {
+      setCompositionNotes(null);
+    }
+    setCompositionLoading(true);
+    setCompositionError(null);
+    try {
+      const response = await fetchContextNotes({
+        kind: 'composition',
+        title: compositionQueryTitle,
+        composer: composer || null,
+        catalog: catalog || null,
+        movement: movement || title || null,
+        album: albumTitle || null,
+        musicbrainzId: musicbrainzWorkId,
+        forceRefresh,
+        sourceMode: source,
+        cacheOnly,
+      });
+      if (compositionRequestIdRef.current !== requestId) return;
+
+      if (source === 'wiki' && !response.found && aiEnabled && aiMode === 'fallback' && !forceRefresh) {
+        const cachedAi = await fetchContextNotes({
+          kind: 'composition',
+          title: compositionQueryTitle,
+          composer: composer || null,
+          catalog: catalog || null,
+          movement: movement || title || null,
+          album: albumTitle || null,
+          forceRefresh: false,
+          sourceMode: 'ai',
+          cacheOnly: true,
+        });
+        if (compositionRequestIdRef.current !== requestId) return;
+        if (cachedAi.found) {
+          setCompositionSource('ai');
+          setCompositionNotes(cachedAi);
+          return;
+        }
+        setCompositionNotes(response);
+        if (aiTrigger === 'auto' && aiKeyConfigured) {
+          scheduleAiAutoGeneration(requestId);
+        }
+        return;
+      }
+
+      setCompositionNotes(response);
+
+      if (source === 'ai' && cacheOnly && !response.found && aiTrigger === 'auto' && aiKeyConfigured) {
+        scheduleAiAutoGeneration(requestId);
+      }
+    } catch (err) {
+      if (compositionRequestIdRef.current !== requestId) return;
+      if (source === 'wiki' && aiEnabled && aiMode === 'fallback') {
+        try {
+          const cachedAi = await fetchContextNotes({
+            kind: 'composition',
+            title: compositionQueryTitle,
+            composer: composer || null,
+            catalog: catalog || null,
+            movement: movement || title || null,
+            album: albumTitle || null,
+            forceRefresh: false,
+            sourceMode: 'ai',
+            cacheOnly: true,
+          });
+          if (compositionRequestIdRef.current !== requestId) return;
+          if (cachedAi.found) {
+            setCompositionSource('ai');
+            setCompositionNotes(cachedAi);
+            setCompositionError(null);
+            return;
+          }
+        } catch {
+          // Fall through to showing the wiki error with Generate AI Notes option
+        }
+        if (aiTrigger === 'auto' && aiKeyConfigured) {
+          scheduleAiAutoGeneration(requestId);
+        }
+      }
+      setCompositionError(formatContextError(err));
+    } finally {
+      if (compositionRequestIdRef.current === requestId) {
+        setCompositionLoading(false);
+      }
+    }
+  }
+
+  async function loadArtistNotes(
+    entity: {
+      name: string;
+      kind: ContextEntityKind;
+      musicbrainzId?: string | null;
+    } | null,
+    forceRefresh: boolean,
+  ) {
+    if (!entity) {
+      setArtistNotes(null);
+      setArtistError(null);
+      setArtistLoading(false);
+      return;
+    }
+    const requestId = ++artistRequestIdRef.current;
+    if (!forceRefresh) {
+      setArtistNotes(null);
+    }
+    setArtistLoading(true);
+    setArtistError(null);
+    try {
+      const response = await fetchContextNotes({
+        kind: entity.kind,
+        title: entity.name,
+        musicbrainzId: entity.musicbrainzId ?? null,
+        forceRefresh,
+      });
+      if (artistRequestIdRef.current !== requestId) return;
+      setArtistNotes(response);
+    } catch (err) {
+      if (artistRequestIdRef.current !== requestId) return;
+      setArtistError(formatContextError(err));
+    } finally {
+      if (artistRequestIdRef.current === requestId) {
+        setArtistLoading(false);
+      }
+    }
+  }
+
+  useEffect(() => {
+    const initialSource: 'wiki' | 'ai' = aiEnabled && aiMode === 'prefer_ai' ? 'ai' : 'wiki';
+    setCompositionSource(initialSource);
+    void loadCompositionNotes(initialSource, {
+      forceRefresh: false,
+      cacheOnly: initialSource === 'ai',
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [compositionQueryTitle, composer, catalog, musicbrainzWorkId, aiEnabled, aiMode, aiTrigger, aiModel]);
+
+  useEffect(() => {
+    setArtistThumbFailed(false);
+  }, [artistNotes?.thumbnailUrl]);
+
+  useEffect(() => {
+    void loadArtistNotes(activeArtistEntity, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeArtistEntity?.key, activeArtistEntity?.musicbrainzId]);
 
   useEffect(() => {
     rawTagsRequestIdRef.current += 1;
@@ -418,30 +718,350 @@ export function PlayerPane({
         <div className="player-pane__notes-grid">
           <div className="player-pane__note-card">
             <div className="player-pane__note-header">
-              <span className="player-pane__note-eyebrow">Composition</span>
-              <h3 className="player-pane__note-title">{work || title}</h3>
+              <div className="player-pane__note-header-row">
+                <div className="player-pane__note-header-text">
+                  <span className="player-pane__note-eyebrow">Composition</span>
+                  <h3 className="player-pane__note-title">
+                    {compositionNotes?.found ? compositionNotes.title : compositionQueryTitle || title}
+                  </h3>
+                  {compositionNotes?.found && compositionNotes.subtitle && (
+                    <p className="player-pane__note-subtitle">{compositionNotes.subtitle}</p>
+                  )}
+                </div>
+                {compositionQueryTitle && (
+                  <div className="player-pane__note-header-actions">
+                    <button
+                      className="ghost-button player-pane__note-ai-button"
+                      disabled={compositionLoading}
+                      onClick={() => {
+                        const isViewingAi =
+                          compositionSource === 'ai' && Boolean(compositionNotes?.found);
+                        setCompositionSource('ai');
+                        void loadCompositionNotes('ai', {
+                          forceRefresh: isViewingAi,
+                          cacheOnly: false,
+                        });
+                      }}
+                      title={
+                        compositionSource === 'ai' && compositionNotes?.found
+                          ? `Regenerate AI composition analysis with ${aiModel} and update cache`
+                          : `Generate AI composition analysis with ${aiModel}`
+                      }
+                      type="button"
+                    >
+                      <span>
+                        {compositionLoading && compositionSource === 'ai'
+                          ? 'Generating…'
+                          : compositionSource === 'ai' && compositionNotes?.found
+                            ? 'Regenerate AI'
+                            : 'AI Analysis'}
+                      </span>
+                    </button>
+                    {compositionSource === 'ai' && (
+                      <button
+                        className="ghost-button player-pane__note-refresh"
+                        disabled={compositionLoading}
+                        onClick={() => {
+                          setCompositionSource('wiki');
+                          void loadCompositionNotes('wiki', {
+                            forceRefresh: false,
+                            cacheOnly: false,
+                          });
+                        }}
+                        title="Switch back to Wikipedia & MusicBrainz"
+                        type="button"
+                      >
+                        <span>Wiki</span>
+                      </button>
+                    )}
+                    {compositionSource === 'wiki' && (
+                      <button
+                        className="ghost-button player-pane__note-refresh"
+                        disabled={compositionLoading}
+                        onClick={() =>
+                          void loadCompositionNotes('wiki', {
+                            forceRefresh: true,
+                            cacheOnly: false,
+                          })
+                        }
+                        title="Refresh composition notes from Wikipedia & MusicBrainz"
+                        type="button"
+                      >
+                        <RefreshIcon
+                          className={compositionLoading ? 'player-pane__note-refresh-icon--spinning' : undefined}
+                          size={13}
+                        />
+                        <span>{compositionLoading ? 'Loading' : 'Refresh'}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
             <div className="player-pane__note-body">
-              <p className="player-pane__note-placeholder">
-                Historical context, program commentary, compositional structure, and movement analysis for this piece will appear here.
-              </p>
+              <div className="player-pane__note-content">
+                {!compositionQueryTitle && (
+                  <p className="player-pane__note-placeholder">
+                    No composition metadata is available for this track.
+                  </p>
+                )}
+                {compositionQueryTitle && compositionLoading && !compositionNotes?.found && (
+                  <p className="player-pane__note-placeholder">
+                    {compositionSource === 'ai'
+                      ? `Generating concise composition notes with ${aiModel}…`
+                      : 'Looking up composition details on MusicBrainz and Wikipedia...'}
+                  </p>
+                )}
+                {compositionError && (
+                  <div className="player-pane__note-empty-actions">
+                    <p className="player-pane__note-error">{compositionError}</p>
+                    {aiEnabled && aiKeyConfigured && !compositionLoading && (
+                      <button
+                        className="ghost-button player-pane__note-generate-btn"
+                        onClick={() => {
+                          setCompositionSource('ai');
+                          void loadCompositionNotes('ai', {
+                            forceRefresh: Boolean(compositionNotes?.found),
+                            cacheOnly: false,
+                          });
+                        }}
+                        type="button"
+                      >
+                        {compositionSource === 'ai'
+                          ? 'Retry AI Generation'
+                          : aiAutoPending
+                            ? 'Generate AI Notes Now'
+                            : 'Generate AI Notes Instead'}
+                      </button>
+                    )}
+                    {!aiEnabled && aiKeyConfigured && !compositionLoading && (
+                      <p className="player-pane__note-placeholder">
+                        Gemini API key detected, but AI Composition Mode is set to Off in Settings. You can tap AI Analysis above or switch to Fallback / Prefer AI in Settings.
+                      </p>
+                    )}
+                  </div>
+                )}
+                {!compositionLoading && !compositionError && compositionNotes && !compositionNotes.found && (
+                  <div className="player-pane__note-empty-actions">
+                    <p className="player-pane__note-placeholder">
+                      {compositionSource === 'ai'
+                        ? aiAutoPending
+                          ? `Preparing AI composition notes with ${aiModel}…`
+                          : !aiKeyConfigured
+                            ? 'No Gemini API key detected. Set GEMINI_API_KEY (or ARIA_GEMINI_API_KEY) in your environment or save a key in Settings → AI Composition Notes.'
+                            : 'AI program notes have not been generated for this composition yet.'
+                        : aiAutoPending
+                          ? `No Wikipedia/MusicBrainz match found. Generating AI notes with ${aiModel} shortly…`
+                          : 'No matching Wikipedia or MusicBrainz entry was found for this work.'}
+                    </p>
+                    {aiEnabled && aiKeyConfigured && (
+                      <button
+                        className="ghost-button player-pane__note-generate-btn"
+                        onClick={() => {
+                          setCompositionSource('ai');
+                          void loadCompositionNotes('ai', {
+                            forceRefresh: false,
+                            cacheOnly: false,
+                          });
+                        }}
+                        type="button"
+                      >
+                        {aiAutoPending ? 'Generate Now' : 'Generate AI Notes'}
+                      </button>
+                    )}
+                  </div>
+                )}
+                {compositionNotes?.found && (
+                  <>
+                    {compositionNotes.facts.length > 0 && (
+                      <div className="player-pane__note-facts">
+                        {compositionNotes.facts.map((fact) => (
+                          <span
+                            className="player-pane__note-fact"
+                            key={`${fact.label}:${fact.value}`}
+                          >
+                            <span className="player-pane__note-fact-label">{fact.label}</span>
+                            <span className="player-pane__note-fact-value">{fact.value}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {compositionNotes.summary && (
+                      <div className="player-pane__note-paragraphs">
+                        {compositionNotes.summary
+                          .split(/\n+/)
+                          .map((p) => p.trim())
+                          .filter(Boolean)
+                          .map((paragraph, index) => (
+                            <p className="player-pane__note-text" key={index}>
+                              {paragraph}
+                            </p>
+                          ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
               <div className="player-pane__note-footer">
-                <span className="player-pane__note-hint">Program Notes & Analysis (Reserved)</span>
+                <span className="player-pane__note-hint">
+                  {compositionNotes
+                    ? `Source: ${compositionNotes.sourceLabel}${compositionNotes.fromCache ? ' (cached)' : ''}`
+                    : 'Wikipedia & MusicBrainz'}
+                </span>
+                {compositionNotes && compositionNotes.links.length > 0 && (
+                  <div className="player-pane__note-links">
+                    {compositionNotes.links.map((link) => (
+                      <button
+                        className="player-pane__note-link"
+                        key={link.url}
+                        onClick={() => void openUrl(link.url)}
+                        type="button"
+                      >
+                        {link.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>
 
           <div className="player-pane__note-card">
             <div className="player-pane__note-header">
-              <span className="player-pane__note-eyebrow">Artist & Composer</span>
-              <h3 className="player-pane__note-title">{composer || conductor || 'Artist'}</h3>
+              <div className="player-pane__note-header-row">
+                <div className="player-pane__note-header-text">
+                  <span className="player-pane__note-eyebrow">
+                    {activeArtistEntity ? activeArtistEntity.roleLabel : 'Artist & Composer'}
+                  </span>
+                  <h3 className="player-pane__note-title">
+                    {artistNotes?.found
+                      ? artistNotes.title
+                      : activeArtistEntity?.name || composer || conductor || 'Artist'}
+                  </h3>
+                  {artistNotes?.found && artistNotes.subtitle && (
+                    <p className="player-pane__note-subtitle">{artistNotes.subtitle}</p>
+                  )}
+                </div>
+                {activeArtistEntity && (
+                  <button
+                    className="ghost-button player-pane__note-refresh"
+                    disabled={artistLoading}
+                    onClick={() => void loadArtistNotes(activeArtistEntity, true)}
+                    title="Refresh biographical notes from Wikipedia & MusicBrainz"
+                    type="button"
+                  >
+                    <RefreshIcon
+                      className={artistLoading ? 'player-pane__note-refresh-icon--spinning' : undefined}
+                      size={13}
+                    />
+                    <span>{artistLoading ? 'Loading' : 'Refresh'}</span>
+                  </button>
+                )}
+              </div>
+              {artistEntities.length > 1 && (
+                <div className="player-pane__note-tabs" role="tablist" aria-label="Track credits">
+                  {artistEntities.map((entity) => {
+                    const isActive = activeArtistEntity?.key === entity.key;
+                    return (
+                      <button
+                        aria-selected={isActive}
+                        className={`player-pane__note-tab${isActive ? ' player-pane__note-tab--active' : ''}`}
+                        key={entity.key}
+                        onClick={() => setSelectedArtistKey(entity.key)}
+                        role="tab"
+                        type="button"
+                      >
+                        <span className="player-pane__note-tab-role">{entity.roleLabel}</span>
+                        <span>{entity.name}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
             <div className="player-pane__note-body">
-              <p className="player-pane__note-placeholder">
-                Biographical details, historical period, composer chronology, and profiles for the orchestra, conductor, and soloists will appear here.
-              </p>
+              <div className="player-pane__note-content">
+                {!activeArtistEntity && (
+                  <p className="player-pane__note-placeholder">
+                    No composer, conductor, ensemble, or soloist metadata is available for this track.
+                  </p>
+                )}
+                {activeArtistEntity && artistLoading && !artistNotes?.found && (
+                  <p className="player-pane__note-placeholder">
+                    Looking up biographical details on MusicBrainz and Wikipedia...
+                  </p>
+                )}
+                {artistError && (
+                  <p className="player-pane__note-error">{artistError}</p>
+                )}
+                {!artistLoading && !artistError && artistNotes && !artistNotes.found && (
+                  <p className="player-pane__note-placeholder">
+                    No matching Wikipedia or MusicBrainz profile was found for {activeArtistEntity?.name}.
+                  </p>
+                )}
+                {artistNotes?.found && (
+                  <>
+                    {artistNotes.facts.length > 0 && (
+                      <div className="player-pane__note-facts">
+                        {artistNotes.facts.map((fact) => (
+                          <span
+                            className="player-pane__note-fact"
+                            key={`${fact.label}:${fact.value}`}
+                          >
+                            <span className="player-pane__note-fact-label">{fact.label}</span>
+                            <span className="player-pane__note-fact-value">{fact.value}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {artistNotes.summary && (
+                      <div className="player-pane__note-summary-wrap">
+                        {artistNotes.thumbnailUrl && !artistThumbFailed && (
+                          <img
+                            alt={artistNotes.title}
+                            className="player-pane__note-thumb"
+                            decoding="async"
+                            loading="lazy"
+                            onError={() => setArtistThumbFailed(true)}
+                            src={artistNotes.thumbnailUrl}
+                          />
+                        )}
+                        <div className="player-pane__note-paragraphs">
+                          {artistNotes.summary
+                            .split(/\n+/)
+                            .map((p) => p.trim())
+                            .filter(Boolean)
+                            .map((paragraph, index) => (
+                              <p className="player-pane__note-text" key={index}>
+                                {paragraph}
+                              </p>
+                            ))}
+                        </div>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
               <div className="player-pane__note-footer">
-                <span className="player-pane__note-hint">Biographical & Ensemble Profiles (Reserved)</span>
+                <span className="player-pane__note-hint">
+                  {artistNotes
+                    ? `Source: ${artistNotes.sourceLabel}${artistNotes.fromCache ? ' (cached)' : ''}`
+                    : 'Wikipedia & MusicBrainz'}
+                </span>
+                {artistNotes && artistNotes.links.length > 0 && (
+                  <div className="player-pane__note-links">
+                    {artistNotes.links.map((link) => (
+                      <button
+                        className="player-pane__note-link"
+                        key={link.url}
+                        onClick={() => void openUrl(link.url)}
+                        type="button"
+                      >
+                        {link.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           </div>

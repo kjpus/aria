@@ -158,6 +158,7 @@ struct ExclusiveDecoder {
     track_id: u32,
     stream_spec: DecodedStreamSpec,
     delay_frames: u32,
+    actual_start_position_ms: u64,
 }
 
 impl ExclusivePlayer {
@@ -191,8 +192,8 @@ impl ExclusivePlayer {
 
         let decoder = ExclusiveDecoder::open(path, start_position)?;
         let stream_spec = decoder.stream_spec();
+        let start_position_ms = decoder.actual_start_position_ms();
 
-        let start_position_ms = start_position.as_millis() as u64;
         let state = Arc::new(ExclusiveState {
             paused: AtomicBool::new(start_paused),
             finished: AtomicBool::new(false),
@@ -322,14 +323,23 @@ impl ExclusiveDecoder {
             .make(&track.codec_params, &DecoderOptions::default())
             .map_err(|error| PlaybackError::Output(error.to_string()))?;
 
+        let mut actual_start_position_ms = start_position.as_millis() as u64;
         if start_position > Duration::ZERO {
-            let _ = format.seek(
-                SeekMode::Coarse,
+            if let Ok(seeked) = format.seek(
+                SeekMode::Accurate,
                 SeekTo::Time {
                     time: Time::from(start_position.as_secs_f64()),
                     track_id: Some(track.id),
                 },
-            );
+            ) {
+                if let Some(time_base) = track.codec_params.time_base {
+                    let actual_time = time_base.calc_time(seeked.actual_ts);
+                    actual_start_position_ms = actual_time
+                        .seconds
+                        .saturating_mul(1000)
+                        .saturating_add((actual_time.frac * 1000.0).round() as u64);
+                }
+            }
             decoder.reset();
         }
 
@@ -351,11 +361,16 @@ impl ExclusiveDecoder {
             track_id: track.id,
             stream_spec,
             delay_frames,
+            actual_start_position_ms,
         })
     }
 
     fn stream_spec(&self) -> DecodedStreamSpec {
         self.stream_spec
+    }
+
+    fn actual_start_position_ms(&self) -> u64 {
+        self.actual_start_position_ms
     }
 }
 
@@ -879,6 +894,7 @@ fn run_android_exclusive_thread(
     let mut reached_eos = false;
     let mut chunk_counter: u32 = 0;
     let mut playback_started = false;
+    let mut last_position_update = std::time::Instant::now();
 
     if is_prewarm {
         // Lookahead pre-buffering: read first decoded chunk and prime AudioTrack sink
@@ -1060,9 +1076,10 @@ fn run_android_exclusive_thread(
                     );
                 }
 
-                // Update position throttled (every ~150ms instead of every chunk)
+                // Update position smoothly every ~100ms regardless of codec block size
                 chunk_counter = chunk_counter.wrapping_add(1);
-                if chunk_counter % 16 == 0 {
+                if last_position_update.elapsed() >= Duration::from_millis(100) {
+                    last_position_update = std::time::Instant::now();
                     let _: Result<(), jni::errors::Error> = env.with_local_frame(16, |env| {
                         if let Ok(pos_val) = env.call_method(&player_obj, "getPositionMs", "()J", &[]) {
                             if let Ok(pos_ms) = pos_val.j() {
@@ -1131,17 +1148,29 @@ fn run_android_exclusive_thread(
         let _ = env.call_method(&player_obj, "endOfStream", "()Z", &[]);
         let _ = env.exception_clear();
 
-        let drain_start = std::time::Instant::now();
-        let max_drain_duration = Duration::from_millis(3500);
+        let expected_drain_ms = match env.call_method(&player_obj, "getExpectedDrainMs", "()J", &[]) {
+            Ok(val) => val.j().unwrap_or(1500).max(0) as u64,
+            Err(_) => {
+                let _ = env.exception_clear();
+                1500
+            }
+        };
+        let max_drain_duration = Duration::from_millis(expected_drain_ms.saturating_add(3000))
+            .max(Duration::from_millis(5000));
+        let mut active_drain_elapsed = Duration::ZERO;
+        let mut last_drain_tick = std::time::Instant::now();
 
         loop {
             // Process any incoming commands during drain
             while let Ok(cmd) = commands.try_recv() {
                 match cmd {
                     ExclusiveCommand::Play => {
+                        is_paused = false;
+                        last_drain_tick = std::time::Instant::now();
                         let _ = env.call_method(&player_obj, "play", "()Z", &[]);
                     }
                     ExclusiveCommand::Pause => {
+                        is_paused = true;
                         let _ = env.call_method(&player_obj, "pause", "()Z", &[]);
                     }
                     ExclusiveCommand::Terminate => {
@@ -1151,6 +1180,33 @@ fn run_android_exclusive_thread(
                     }
                 }
             }
+
+            if is_paused {
+                match commands.recv_timeout(Duration::from_millis(50)) {
+                    Ok(ExclusiveCommand::Play) => {
+                        is_paused = false;
+                        let _ = env.call_method(&player_obj, "play", "()Z", &[]);
+                    }
+                    Ok(ExclusiveCommand::Pause) => {}
+                    Ok(ExclusiveCommand::Terminate) => {
+                        let _ = env.call_method(&player_obj, "close", "()Z", &[]);
+                        let _ = env.exception_clear();
+                        return;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let _ = env.call_method(&player_obj, "close", "()Z", &[]);
+                        let _ = env.exception_clear();
+                        return;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                last_drain_tick = std::time::Instant::now();
+                continue;
+            }
+
+            let now = std::time::Instant::now();
+            active_drain_elapsed += now.saturating_duration_since(last_drain_tick);
+            last_drain_tick = now;
 
             // Update position during drain
             let _: Result<(), jni::errors::Error> = env.with_local_frame(16, |env| {
@@ -1180,12 +1236,16 @@ fn run_android_exclusive_thread(
                 }
             };
 
-            if finished || drain_start.elapsed() > max_drain_duration {
+            if finished || active_drain_elapsed > max_drain_duration {
                 state.finished.store(true, Ordering::Relaxed);
                 aria_domain::log_diagnostic(
                     aria_domain::DiagnosticSubsystem::Playback,
                     aria_domain::DiagnosticLogLevel::Info,
-                    format!("AudioTrack drain completed in {:.2}s", drain_start.elapsed().as_secs_f64()),
+                    format!(
+                        "AudioTrack drain completed in {:.2}s (expected {:.2}s, finished={finished})",
+                        active_drain_elapsed.as_secs_f64(),
+                        expected_drain_ms as f64 / 1000.0
+                    ),
                     None,
                 );
                 break;
@@ -1196,13 +1256,14 @@ fn run_android_exclusive_thread(
 
         // Wait for Terminate command (from PlaybackService advancing or stopping)
         // or a brief timeout before closing the player object.
+        let post_drain_start = std::time::Instant::now();
         loop {
             match commands.recv_timeout(Duration::from_millis(200)) {
                 Ok(ExclusiveCommand::Terminate) => break,
                 Ok(_) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if drain_start.elapsed() > max_drain_duration + Duration::from_secs(2) {
+                    if post_drain_start.elapsed() > Duration::from_secs(5) {
                         break;
                     }
                 }

@@ -123,6 +123,91 @@ export type ScannedTrack = {
 
 export type TrackRawTags = Record<string, string[]>;
 
+export type ContextEntityKind =
+  | 'composition'
+  | 'composer'
+  | 'conductor'
+  | 'ensemble'
+  | 'soloist'
+  | 'artist';
+
+export type ContextSourceMode = 'auto' | 'wiki' | 'ai';
+
+export type ContextLookupRequest = {
+  kind: ContextEntityKind;
+  title: string;
+  composer?: string | null;
+  catalog?: string | null;
+  movement?: string | null;
+  album?: string | null;
+  musicbrainzId?: string | null;
+  forceRefresh?: boolean;
+  sourceMode?: ContextSourceMode;
+  cacheOnly?: boolean;
+};
+
+export type ContextFact = {
+  label: string;
+  value: string;
+};
+
+export type ContextExternalLink = {
+  label: string;
+  url: string;
+};
+
+export type ContextNotesResponse = {
+  cacheKey: string;
+  kind: ContextEntityKind;
+  found: boolean;
+  title: string;
+  subtitle?: string | null;
+  summary?: string | null;
+  thumbnailUrl?: string | null;
+  facts: ContextFact[];
+  sourceLabel: string;
+  links: ContextExternalLink[];
+  fetchedAt: string;
+  fromCache: boolean;
+  isAiGenerated?: boolean;
+  modelId?: string | null;
+};
+
+export type AiNotesProvider = 'gemini';
+export type AiNotesMode = 'off' | 'fallback' | 'prefer_ai';
+export type AiNotesTrigger = 'on_demand' | 'auto';
+
+export type AiNotesSettings = {
+  mode: AiNotesMode;
+  trigger: AiNotesTrigger;
+  provider: AiNotesProvider;
+  model: string;
+  apiBaseUrl: string;
+  maxOutputTokens: number;
+  temperature: number;
+  disableThinking: boolean;
+  customPrompt: string;
+  hasStoredApiKey: boolean;
+  hasEnvApiKey: boolean;
+  envVarName?: string | null;
+};
+
+export type AiNotesSettingsUpdate = {
+  settings: AiNotesSettings;
+  apiKey?: string | null;
+  clearApiKey?: boolean;
+};
+
+export type AiModelOption = {
+  id: string;
+  displayName: string;
+  description?: string | null;
+};
+
+export type AiCacheStats = {
+  entryCount: number;
+};
+
 export type QueueItem = {
   id: string;
   title: string;
@@ -167,6 +252,7 @@ export type SettingsSnapshot = {
   autoSyncOnStartup?: boolean;
   remoteStorageOnly?: boolean;
   logging?: LoggingSettings;
+  aiNotes?: AiNotesSettings;
 };
 
 export type DiagnosticLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'off';

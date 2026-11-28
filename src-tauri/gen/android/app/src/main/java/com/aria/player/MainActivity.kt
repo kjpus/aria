@@ -10,6 +10,7 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
 import android.view.KeyEvent
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -72,6 +73,30 @@ class MainActivity : TauriActivity() {
     AriaBluetoothAudioHelper.initialize(this)
     registerAudioDeviceMonitor()
     requestNotificationPermission()
+    handleVoiceSearchIntent(intent)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    handleVoiceSearchIntent(intent)
+  }
+
+  private fun handleVoiceSearchIntent(intent: Intent?) {
+    if (intent?.action != MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) return
+    val query = intent.getStringExtra(android.app.SearchManager.QUERY)?.trim()
+      ?: intent.getStringExtra(MediaStore.EXTRA_MEDIA_TITLE)?.trim()
+      ?: intent.getStringExtra(MediaStore.EXTRA_MEDIA_ALBUM)?.trim()
+      ?: intent.getStringExtra(MediaStore.EXTRA_MEDIA_ARTIST)?.trim()
+      ?: ""
+    Thread {
+      try {
+        AriaPlaybackService.nativeAutoEnsureAppCore(applicationContext)
+        AriaPlaybackService.nativeAutoPlayFromSearch(query)
+      } catch (e: Throwable) {
+        android.util.Log.w("MainActivity", "Failed to handle MEDIA_PLAY_FROM_SEARCH", e)
+      }
+    }.start()
   }
 
   override fun onResume() {

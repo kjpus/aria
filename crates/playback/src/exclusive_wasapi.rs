@@ -70,6 +70,7 @@ struct ExclusiveInit {
     render_event: Foundation::HANDLE,
     buffer_frames: u32,
     output_format: WasapiPcmFormat,
+    actual_start_position: Duration,
 }
 
 struct MmcssRegistration {
@@ -81,6 +82,7 @@ struct ExclusiveDecoder {
     decoder: Box<dyn SymphoniaDecoder>,
     track_id: u32,
     stream_spec: DecodedStreamSpec,
+    actual_start_position: Duration,
 }
 
 enum DecodedChunk {
@@ -257,14 +259,24 @@ impl ExclusiveDecoder {
             .make(&track.codec_params, &DecoderOptions::default())
             .map_err(|error| PlaybackError::Output(error.to_string()))?;
 
+        let mut actual_start_position = start_position;
         if start_position > Duration::ZERO {
-            let _ = format.seek(
-                SeekMode::Coarse,
+            if let Ok(seeked) = format.seek(
+                SeekMode::Accurate,
                 SeekTo::Time {
                     time: Time::from(start_position.as_secs_f64()),
                     track_id: Some(track.id),
                 },
-            );
+            ) {
+                if let Some(time_base) = track.codec_params.time_base {
+                    let actual_time = time_base.calc_time(seeked.actual_ts);
+                    let actual_ms = actual_time
+                        .seconds
+                        .saturating_mul(1000)
+                        .saturating_add((actual_time.frac * 1000.0).round() as u64);
+                    actual_start_position = Duration::from_millis(actual_ms);
+                }
+            }
             decoder.reset();
         }
 
@@ -279,11 +291,16 @@ impl ExclusiveDecoder {
             decoder,
             track_id: track.id,
             stream_spec,
+            actual_start_position,
         })
     }
 
     fn stream_spec(&self) -> DecodedStreamSpec {
         self.stream_spec
+    }
+
+    fn actual_start_position(&self) -> Duration {
+        self.actual_start_position
     }
 }
 
@@ -634,7 +651,12 @@ fn run_exclusive_thread(
 
     let mut playing = !start_paused;
     let mut source_finished = false;
-    let mut frames_rendered = position_to_frames(start_position, init.output_format.sample_rate);
+    state.position_ms.store(
+        init.actual_start_position.as_millis() as u64,
+        Ordering::Relaxed,
+    );
+    let mut frames_rendered =
+        position_to_frames(init.actual_start_position, init.output_format.sample_rate);
     let mut staging_buffer =
         vec![0u8; init.buffer_frames as usize * init.output_format.block_align() as usize];
 
@@ -762,6 +784,7 @@ fn initialize_exclusive_output(
 ) -> Result<ExclusiveInit, PlaybackError> {
     let decoder = ExclusiveDecoder::open(path, start_position)?;
     let stream_spec = decoder.stream_spec();
+    let actual_start_position = decoder.actual_start_position();
 
     let enumerator = unsafe {
         Com::CoCreateInstance::<_, Audio::IMMDeviceEnumerator>(
@@ -867,6 +890,7 @@ fn initialize_exclusive_output(
         render_event,
         buffer_frames,
         output_format,
+        actual_start_position,
     })
 }
 

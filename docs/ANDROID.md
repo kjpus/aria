@@ -9,14 +9,15 @@ Aria ships an Android build powered by Tauri 2 Mobile, a custom Kotlin audio/med
 
 Custom Android sources:
 
-- `MainActivity.kt` — WebView host, OAuth browser launcher (`openBrowser` with strict `http`/`https` validation), USB/Bluetooth helper lifecycle, and volume/key routing.
-- `AriaPlaybackService.kt` — `MediaBrowserServiceCompat` + `MediaSessionCompat` foreground service for background playback, lock-screen controls, and **Android Auto** library browsing.
-- `AriaBitPerfectPlayer.kt` — Native `AudioTrack` output supporting Android 14+ USB DAC `MIXER_BEHAVIOR_BIT_PERFECT`, hi-res PCM rates (up to 384 kHz / 32-bit with 64-bit buffer math), and gapless pre-warming.
+- `MainActivity.kt` — WebView host, OAuth browser launcher (`openBrowser` with strict `http`/`https` validation), USB/Bluetooth helper lifecycle, voice-search (`MEDIA_PLAY_FROM_SEARCH`) handoff, and volume/key routing.
+- `AriaPlaybackService.kt` — `MediaBrowserServiceCompat` + `MediaSessionCompat` foreground service for background playback, lock-screen controls, `AudioFocusRequest` management (pause on loss/transient loss, duck during navigation), and **Android Auto** library browsing (`Queue`, `Albums` grid, `Playlists`, `Composers`, `EXTRA_RECENT` playback resumption, `onSearch`, and `MediaSession` playing queue).
+- `AriaArtworkProvider.kt` — Read-only `ContentProvider` (`content://${applicationId}.artwork/art/<token>`) serving registered album/track/playlist artwork to Android Auto, SystemUI media controls, and Bluetooth AVRCP without exposing arbitrary filesystem paths or `file://` URIs.
+- `AriaBitPerfectPlayer.kt` — Native `AudioTrack` output supporting Android 14+ USB DAC `MIXER_BEHAVIOR_BIT_PERFECT`, hi-res PCM rates (up to 384 kHz / 32-bit with 64-bit buffer math), gapless pre-warming, audio-focus ducking, and Android Auto / car-mode safe system routing.
 - `AriaBluetoothAudioHelper.kt` — Bluetooth A2DP/HD codec inspection and device routing (with Android 12+ `BLUETOOTH_CONNECT` `SecurityException` guards).
 
 Rust JNI bridges:
 
-- `src-tauri/src/auto_jni.rs` — Android Auto browse tree, play-from-media-id, search, transport actions, and `AppCore` bootstrap.
+- `src-tauri/src/auto_jni.rs` — Android Auto browse tree, `EXTRA_RECENT` resumption, search (`onSearch` and voice `onPlayFromSearch`), playlist-context track playback, transport actions, and `AppCore` bootstrap.
 - `crates/playback/src/exclusive_android.rs` — Symphonia decode, `rubato` resampling, safe unaligned-free PCM volume scaling, seek-offset position tracking, and JNI calls into `AriaBitPerfectPlayer`.
 
 ## Prerequisites

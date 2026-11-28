@@ -76,4 +76,10 @@ impl SettingsStore {
         state.logging = logging;
         state.clone()
     }
+
+    pub async fn update_ai_notes(&self, ai_notes: aria_domain::AiNotesSettings) -> SettingsSnapshot {
+        let mut state = self.state.write().await;
+        state.ai_notes = ai_notes;
+        state.clone()
+    }
 }

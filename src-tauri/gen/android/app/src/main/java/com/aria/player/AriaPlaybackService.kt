@@ -14,6 +14,7 @@ import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -22,6 +23,7 @@ import android.os.Bundle
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.support.v4.media.MediaBrowserCompat
 import android.support.v4.media.MediaDescriptionCompat
 import android.support.v4.media.MediaMetadataCompat
@@ -32,6 +34,7 @@ import androidx.core.app.NotificationCompat
 import androidx.media.MediaBrowserServiceCompat
 import androidx.media.app.NotificationCompat as MediaNotificationCompat
 import androidx.media.session.MediaButtonReceiver
+import androidx.media.utils.MediaConstants
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -44,10 +47,17 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         private const val CHANNEL_ID = "aria_playback_channel_v4"
 
         const val MEDIA_ID_ROOT = "root"
+        const val MEDIA_ID_RECENT = "recent"
         const val MEDIA_ID_QUEUE = "queue"
         const val MEDIA_ID_ALBUMS = "albums"
         const val MEDIA_ID_PLAYLISTS = "playlists"
         const val MEDIA_ID_COMPOSERS = "composers"
+
+        private const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
+        private const val EXTRA_CONTENT_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
+        private const val ANDROID_AUTO_PACKAGE = "com.google.android.projection.gearhead"
+        private const val CUSTOM_ACTION_SHUFFLE = "com.aria.player.custom.SHUFFLE_QUEUE"
+        private const val CUSTOM_ACTION_RESTORE_ORDER = "com.aria.player.custom.RESTORE_ORDER"
 
         const val ACTION_START = "com.aria.player.action.START"
         const val ACTION_UPDATE = "com.aria.player.action.UPDATE"
@@ -69,6 +79,10 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
 
         @Volatile
         var isServiceRunning = false
+            private set
+
+        @Volatile
+        var isAndroidAutoConnected = false
             private set
 
         private val backgroundExecutor = Executors.newSingleThreadExecutor()
@@ -163,10 +177,29 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         external fun nativeAutoPlayFromSearch(query: String)
 
         @JvmStatic
+        external fun nativeAutoGetRecent(): String
+
+        @JvmStatic
+        external fun nativeAutoSearch(query: String): String
+
+        @JvmStatic
+        external fun nativeAutoPlayPlaylistTrack(playlistId: String, trackId: String)
+
+        @JvmStatic
+        external fun nativeAutoShuffleQueue()
+
+        @JvmStatic
+        external fun nativeAutoRestoreQueueOrder()
+
+        @JvmStatic
+        external fun nativeAutoShufflePlaylist(playlistId: String)
+
+        @JvmStatic
         external fun nativeAutoGetNowPlaying(): String?
 
         @JvmStatic
         fun hasExternalAudioOutput(context: Context): Boolean {
+            if (AriaBitPerfectPlayer.isCarModeActive(context)) return true
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
             val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             return devices.any { d ->
@@ -183,7 +216,10 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                     AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
                     AudioDeviceInfo.TYPE_HEARING_AID,
                     AudioDeviceInfo.TYPE_LINE_ANALOG,
-                    AudioDeviceInfo.TYPE_LINE_DIGITAL -> true
+                    AudioDeviceInfo.TYPE_LINE_DIGITAL,
+                    AudioDeviceInfo.TYPE_AUX_LINE,
+                    AudioDeviceInfo.TYPE_REMOTE_SUBMIX,
+                    AudioDeviceInfo.TYPE_BUS -> true
                     else -> false
                 }
             }
@@ -209,7 +245,8 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 putExtra(EXTRA_IS_PLAYING, true)
             }
             try {
-                if (isServiceRunning) {
+                val alreadyForeground = instance?.hasEnteredForeground == true
+                if (isServiceRunning && alreadyForeground) {
                     context.startService(intent)
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     try {
@@ -299,13 +336,92 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
     private var currentAudioSpec: String = ""
     private var currentPositionMs: Long = 0L
     private var currentDurationMs: Long = 0L
+    private var currentActiveQueueIndex: Int = -1
     private var currentArtworkPath: String? = null
     private var currentCachedArtBitmap: Bitmap? = null
     private var isPlaying: Boolean = false
+    private var isQueueShuffled: Boolean = false
     private var hasEnteredForeground: Boolean = false
     private var noisyReceiverRegistered = false
     private var audioDeviceCallback: AudioDeviceCallback? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus: Boolean = false
+    private var resumeOnFocusGain: Boolean = false
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                Log.i(TAG, "AudioFocus gained (resumeOnFocusGain=$resumeOnFocusGain)")
+                hasAudioFocus = true
+                AriaBitPerfectPlayer.setDuckingVolume(1.0f)
+                if (resumeOnFocusGain) {
+                    resumeOnFocusGain = false
+                    triggerPlay()
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> {
+                Log.i(TAG, "AudioFocus lost permanently -> pausing playback")
+                hasAudioFocus = false
+                resumeOnFocusGain = false
+                if (isPlaying) {
+                    triggerPause()
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                Log.i(TAG, "AudioFocus lost transiently -> pausing playback")
+                hasAudioFocus = false
+                if (isPlaying) {
+                    resumeOnFocusGain = true
+                    triggerPause()
+                }
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                Log.i(TAG, "AudioFocus transient duck -> lowering volume")
+                AriaBitPerfectPlayer.setDuckingVolume(0.2f)
+            }
+        }
+    }
+
+    private fun requestAudioFocus(): Boolean {
+        if (hasAudioFocus) return true
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return true
+        return try {
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setAcceptsDelayedFocusGain(true)
+                .setWillPauseWhenDucked(false)
+                .setOnAudioFocusChangeListener(audioFocusChangeListener, mainHandler)
+                .build()
+            audioFocusRequest = req
+            val result = am.requestAudioFocus(req)
+            hasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
+            if (result == AudioManager.AUDIOFOCUS_REQUEST_DELAYED) {
+                resumeOnFocusGain = true
+            }
+            hasAudioFocus
+        } catch (e: Exception) {
+            Log.w(TAG, "requestAudioFocus failed", e)
+            true
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        try {
+            audioFocusRequest?.let { am.abandonAudioFocusRequest(it) }
+        } catch (e: Exception) {
+            Log.w(TAG, "abandonAudioFocus failed", e)
+        } finally {
+            audioFocusRequest = null
+            hasAudioFocus = false
+            resumeOnFocusGain = false
+        }
+    }
 
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -333,7 +449,6 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
 
         registerNoisyReceiver()
         registerAudioDeviceCallback()
-        acquireLocks()
 
         // Initialize Rust AppCore and initial now-playing snapshot off the Main Thread to avoid ANRs
         backgroundExecutor.execute {
@@ -356,11 +471,33 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
     }
 
     override fun onGetRoot(clientPackageName: String, clientUid: Int, rootHints: Bundle?): BrowserRoot? {
-        Log.i(TAG, "onGetRoot called by $clientPackageName (uid=$clientUid)")
-        val extras = Bundle().apply {
-            putBoolean("android.service.media.extra.RECENT", true)
-            putBoolean("android.service.media.extra.OFFLINE", true)
+        Log.i(TAG, "onGetRoot called by $clientPackageName (uid=$clientUid, recent=${rootHints?.getBoolean(BrowserRoot.EXTRA_RECENT) == true})")
+        if (clientPackageName == ANDROID_AUTO_PACKAGE ||
+            clientPackageName.contains("car", ignoreCase = true) ||
+            clientPackageName.contains("automotive", ignoreCase = true)
+        ) {
+            isAndroidAutoConnected = true
         }
+
+        val extras = Bundle().apply {
+            putBoolean(EXTRA_SEARCH_SUPPORTED, true)
+            putBoolean(EXTRA_CONTENT_STYLE_SUPPORTED, true)
+            putInt(
+                MediaConstants.DESCRIPTION_EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
+                MediaConstants.DESCRIPTION_EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
+            )
+            putInt(
+                MediaConstants.DESCRIPTION_EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
+                MediaConstants.DESCRIPTION_EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
+            )
+            putBoolean(BrowserRoot.EXTRA_OFFLINE, true)
+        }
+
+        if (rootHints?.getBoolean(BrowserRoot.EXTRA_RECENT) == true) {
+            extras.putBoolean(BrowserRoot.EXTRA_RECENT, true)
+            return BrowserRoot(MEDIA_ID_RECENT, extras)
+        }
+
         return BrowserRoot(MEDIA_ID_ROOT, extras)
     }
 
@@ -371,35 +508,60 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         result.detach()
         backgroundExecutor.execute {
             try {
+                try {
+                    nativeAutoEnsureAppCore(applicationContext)
+                } catch (_: Throwable) {}
+
                 val items = mutableListOf<MediaBrowserCompat.MediaItem>()
                 when (parentId) {
+                    MEDIA_ID_RECENT -> {
+                        val json = try {
+                            nativeAutoGetRecent()
+                        } catch (e: Throwable) {
+                            Log.e(TAG, "nativeAutoGetRecent error", e)
+                            "[]"
+                        }
+                        parseAndAddAutoItems(json, items, defaultPlayable = true)
+                    }
                     MEDIA_ID_ROOT -> {
                         items.add(
                             createCategoryItem(
                                 MEDIA_ID_QUEUE,
-                                "Current Queue",
-                                "Now playing and queued tracks"
+                                "Queue",
+                                "Now playing and queued tracks",
+                                R.drawable.ic_auto_queue,
+                                childBrowsableStyle = MediaConstants.DESCRIPTION_EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+                                childPlayableStyle = MediaConstants.DESCRIPTION_EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
                             )
                         )
                         items.add(
                             createCategoryItem(
                                 MEDIA_ID_ALBUMS,
                                 "Albums",
-                                "Classical albums in library"
+                                "Classical albums in library",
+                                R.drawable.ic_auto_albums,
+                                childBrowsableStyle = MediaConstants.DESCRIPTION_EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+                                childPlayableStyle = MediaConstants.DESCRIPTION_EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
                             )
                         )
                         items.add(
                             createCategoryItem(
                                 MEDIA_ID_PLAYLISTS,
                                 "Playlists",
-                                "Saved playlists"
+                                "Saved playlists",
+                                R.drawable.ic_auto_playlists,
+                                childBrowsableStyle = MediaConstants.DESCRIPTION_EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+                                childPlayableStyle = MediaConstants.DESCRIPTION_EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
                             )
                         )
                         items.add(
                             createCategoryItem(
                                 MEDIA_ID_COMPOSERS,
                                 "Composers",
-                                "Browse by classical composer"
+                                "Browse by classical composer",
+                                R.drawable.ic_auto_composers,
+                                childBrowsableStyle = MediaConstants.DESCRIPTION_EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+                                childPlayableStyle = MediaConstants.DESCRIPTION_EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
                             )
                         )
                     }
@@ -410,7 +572,19 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                             Log.e(TAG, "nativeAutoGetQueue error", e)
                             "[]"
                         }
-                        parseAndAddAutoItems(json, items, isPlayable = true)
+                        val queueTracks = mutableListOf<MediaBrowserCompat.MediaItem>()
+                        parseAndAddAutoItems(json, queueTracks, defaultPlayable = true)
+                        if (queueTracks.size >= 2) {
+                            items.add(
+                                createPlayableActionItem(
+                                    id = "action:shuffle_queue",
+                                    title = "Shuffle Queue",
+                                    subtitle = "Shuffle upcoming tracks (${queueTracks.size} in queue)",
+                                    iconResId = R.drawable.ic_auto_shuffle
+                                )
+                            )
+                        }
+                        items.addAll(queueTracks)
                     }
                     MEDIA_ID_ALBUMS -> {
                         val json = try {
@@ -419,7 +593,7 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                             Log.e(TAG, "nativeAutoGetAlbums error", e)
                             "[]"
                         }
-                        parseAndAddAutoItems(json, items, isPlayable = false)
+                        parseAndAddAutoItems(json, items, defaultPlayable = false)
                     }
                     MEDIA_ID_PLAYLISTS -> {
                         val json = try {
@@ -428,7 +602,7 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                             Log.e(TAG, "nativeAutoGetPlaylists error", e)
                             "[]"
                         }
-                        parseAndAddAutoItems(json, items, isPlayable = false)
+                        parseAndAddAutoItems(json, items, defaultPlayable = false)
                     }
                     MEDIA_ID_COMPOSERS -> {
                         val json = try {
@@ -437,7 +611,7 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                             Log.e(TAG, "nativeAutoGetComposers error", e)
                             "[]"
                         }
-                        parseAndAddAutoItems(json, items, isPlayable = false)
+                        parseAndAddAutoItems(json, items, defaultPlayable = false)
                     }
                     else -> {
                         if (parentId.startsWith("album:")) {
@@ -448,7 +622,7 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                                 Log.e(TAG, "nativeAutoGetAlbumTracks error", e)
                                 "[]"
                             }
-                            parseAndAddAutoItems(json, items, isPlayable = true)
+                            parseAndAddAutoItems(json, items, defaultPlayable = true)
                         } else if (parentId.startsWith("playlist:")) {
                             val playlistId = parentId.removePrefix("playlist:")
                             val json = try {
@@ -457,7 +631,19 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                                 Log.e(TAG, "nativeAutoGetPlaylistTracks error", e)
                                 "[]"
                             }
-                            parseAndAddAutoItems(json, items, isPlayable = true)
+                            val playlistTracks = mutableListOf<MediaBrowserCompat.MediaItem>()
+                            parseAndAddAutoItems(json, playlistTracks, defaultPlayable = true)
+                            if (playlistTracks.size >= 2) {
+                                items.add(
+                                    createPlayableActionItem(
+                                        id = "action:shuffle_playlist:$playlistId",
+                                        title = "Shuffle Playlist",
+                                        subtitle = "Play ${playlistTracks.size} tracks in shuffled order",
+                                        iconResId = R.drawable.ic_auto_shuffle
+                                    )
+                                )
+                            }
+                            items.addAll(playlistTracks)
                         } else if (parentId.startsWith("composer:")) {
                             val composer = parentId.removePrefix("composer:")
                             val json = try {
@@ -466,7 +652,7 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                                 Log.e(TAG, "nativeAutoGetComposerAlbums error", e)
                                 "[]"
                             }
-                            parseAndAddAutoItems(json, items, isPlayable = false)
+                            parseAndAddAutoItems(json, items, defaultPlayable = false)
                         }
                     }
                 }
@@ -478,23 +664,81 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         }
     }
 
+    override fun onSearch(
+        query: String,
+        extras: Bundle?,
+        result: Result<MutableList<MediaBrowserCompat.MediaItem>>
+    ) {
+        result.detach()
+        backgroundExecutor.execute {
+            try {
+                try {
+                    nativeAutoEnsureAppCore(applicationContext)
+                } catch (_: Throwable) {}
+                val items = mutableListOf<MediaBrowserCompat.MediaItem>()
+                val json = try {
+                    nativeAutoSearch(query)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "nativeAutoSearch error", e)
+                    "[]"
+                }
+                parseAndAddAutoItems(json, items, defaultPlayable = true, respectJsonFlags = true)
+                result.sendResult(items)
+            } catch (e: Exception) {
+                Log.e(TAG, "Error in onSearch for query='$query'", e)
+                result.sendResult(mutableListOf())
+            }
+        }
+    }
+
+    private fun resourceUri(resId: Int): Uri {
+        val resName = resources.getResourceEntryName(resId)
+        val resType = resources.getResourceTypeName(resId)
+        return Uri.parse("android.resource://$packageName/$resType/$resName")
+    }
+
     private fun createCategoryItem(
         id: String,
         title: String,
-        subtitle: String
+        subtitle: String,
+        iconResId: Int,
+        childBrowsableStyle: Int,
+        childPlayableStyle: Int
+    ): MediaBrowserCompat.MediaItem {
+        val extras = Bundle().apply {
+            putInt(MediaConstants.DESCRIPTION_EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, childBrowsableStyle)
+            putInt(MediaConstants.DESCRIPTION_EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, childPlayableStyle)
+        }
+        val desc = MediaDescriptionCompat.Builder()
+            .setMediaId(id)
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setIconUri(resourceUri(iconResId))
+            .setExtras(extras)
+            .build()
+        return MediaBrowserCompat.MediaItem(desc, MediaBrowserCompat.MediaItem.FLAG_BROWSABLE)
+    }
+
+    private fun createPlayableActionItem(
+        id: String,
+        title: String,
+        subtitle: String,
+        iconResId: Int
     ): MediaBrowserCompat.MediaItem {
         val desc = MediaDescriptionCompat.Builder()
             .setMediaId(id)
             .setTitle(title)
             .setSubtitle(subtitle)
+            .setIconUri(resourceUri(iconResId))
             .build()
-        return MediaBrowserCompat.MediaItem(desc, MediaBrowserCompat.MediaItem.FLAG_BROWSABLE)
+        return MediaBrowserCompat.MediaItem(desc, MediaBrowserCompat.MediaItem.FLAG_PLAYABLE)
     }
 
     private fun parseAndAddAutoItems(
         json: String,
         items: MutableList<MediaBrowserCompat.MediaItem>,
-        isPlayable: Boolean
+        defaultPlayable: Boolean,
+        respectJsonFlags: Boolean = false
     ) {
         val array = JSONArray(json)
         for (i in 0 until array.length()) {
@@ -510,22 +754,32 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 .setTitle(title)
                 .setSubtitle(subtitle)
 
-            if (!artPath.isNullOrBlank()) {
-                val artFile = File(artPath)
-                if (artFile.exists()) {
-                    descBuilder.setIconUri(Uri.fromFile(artFile))
-                }
+            val contentUri = AriaArtworkProvider.getArtworkUri(this, artPath)
+            if (contentUri != null) {
+                descBuilder.setIconUri(contentUri)
             }
 
             val extras = Bundle().apply {
                 if (durationMs > 0) {
                     putLong(MediaMetadataCompat.METADATA_KEY_DURATION, durationMs)
                 }
-                putInt("android.service.media.extra.DOWNLOAD_STATUS", 2)
+                putInt(
+                    MediaDescriptionCompat.EXTRA_DOWNLOAD_STATUS,
+                    MediaDescriptionCompat.STATUS_DOWNLOADED.toInt()
+                )
             }
             descBuilder.setExtras(extras)
 
-            val flag = if (isPlayable) {
+            val flag = if (respectJsonFlags) {
+                var f = 0
+                if (obj.optBoolean("isPlayable", defaultPlayable)) {
+                    f = f or MediaBrowserCompat.MediaItem.FLAG_PLAYABLE
+                }
+                if (obj.optBoolean("isBrowsable", !defaultPlayable)) {
+                    f = f or MediaBrowserCompat.MediaItem.FLAG_BROWSABLE
+                }
+                if (f == 0) MediaBrowserCompat.MediaItem.FLAG_PLAYABLE else f
+            } else if (defaultPlayable) {
                 MediaBrowserCompat.MediaItem.FLAG_PLAYABLE
             } else {
                 MediaBrowserCompat.MediaItem.FLAG_BROWSABLE
@@ -538,6 +792,23 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         try {
             val session = MediaSessionCompat(this, "AriaPlaybackSession")
             session.setCallback(object : MediaSessionCompat.Callback() {
+                override fun onPrepare() {
+                    backgroundExecutor.execute {
+                        try {
+                            nativeAutoEnsureAppCore(applicationContext)
+                        } catch (_: Throwable) {}
+                        syncWithNowPlaying()
+                    }
+                }
+
+                override fun onPrepareFromMediaId(mediaId: String?, extras: Bundle?) {
+                    handlePlayFromMediaId(mediaId)
+                }
+
+                override fun onPrepareFromSearch(query: String?, extras: Bundle?) {
+                    handlePlayFromSearch(query, extras)
+                }
+
                 override fun onPlay() {
                     triggerPlay()
                 }
@@ -554,6 +825,19 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                     triggerPrevious()
                 }
 
+                override fun onSkipToQueueItem(id: Long) {
+                    Log.i(TAG, "onSkipToQueueItem: $id")
+                    requestAudioFocus()
+                    backgroundExecutor.execute {
+                        try {
+                            nativeAutoEnsureAppCore(applicationContext)
+                            nativeAutoPlayQueueIndex(id.toInt())
+                        } catch (e: Throwable) {
+                            Log.e(TAG, "onSkipToQueueItem failed for id=$id", e)
+                        }
+                    }
+                }
+
                 override fun onStop() {
                     triggerStop()
                 }
@@ -567,7 +851,19 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 }
 
                 override fun onPlayFromSearch(query: String?, extras: Bundle?) {
-                    handlePlayFromSearch(query)
+                    handlePlayFromSearch(query, extras)
+                }
+
+                override fun onSetShuffleMode(shuffleMode: Int) {
+                    val enableShuffle = shuffleMode != PlaybackStateCompat.SHUFFLE_MODE_NONE
+                    triggerSetShuffle(enableShuffle)
+                }
+
+                override fun onCustomAction(action: String?, extras: Bundle?) {
+                    when (action) {
+                        CUSTOM_ACTION_SHUFFLE -> triggerSetShuffle(true)
+                        CUSTOM_ACTION_RESTORE_ORDER -> triggerSetShuffle(false)
+                    }
                 }
 
                 override fun onMediaButtonEvent(mediaButtonEvent: Intent?): Boolean {
@@ -591,30 +887,87 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         }
     }
 
+    private fun triggerSetShuffle(enableShuffle: Boolean) {
+        Log.i(TAG, "triggerSetShuffle: enableShuffle=$enableShuffle")
+        backgroundExecutor.execute {
+            try {
+                nativeAutoEnsureAppCore(applicationContext)
+                if (enableShuffle) {
+                    nativeAutoShuffleQueue()
+                } else {
+                    nativeAutoRestoreQueueOrder()
+                }
+                isQueueShuffled = enableShuffle
+                mainHandler.post {
+                    mediaSession?.setShuffleMode(
+                        if (enableShuffle) {
+                            PlaybackStateCompat.SHUFFLE_MODE_ALL
+                        } else {
+                            PlaybackStateCompat.SHUFFLE_MODE_NONE
+                        }
+                    )
+                }
+                syncWithNowPlaying()
+            } catch (e: Throwable) {
+                Log.e(TAG, "triggerSetShuffle failed", e)
+            }
+        }
+    }
+
     private fun handlePlayFromMediaId(mediaId: String?) {
         if (mediaId.isNullOrBlank()) return
         Log.i(TAG, "handlePlayFromMediaId: $mediaId")
+        requestAudioFocus()
         backgroundExecutor.execute {
             try {
-                if (mediaId.startsWith("queue:")) {
+                nativeAutoEnsureAppCore(applicationContext)
+                if (mediaId == "action:shuffle_queue") {
+                    nativeAutoShuffleQueue()
+                    isQueueShuffled = true
+                    mainHandler.post {
+                        mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_ALL)
+                    }
+                    syncWithNowPlaying()
+                } else if (mediaId.startsWith("action:shuffle_playlist:")) {
+                    val playlistId = mediaId.removePrefix("action:shuffle_playlist:")
+                    nativeAutoShufflePlaylist(playlistId)
+                    isQueueShuffled = true
+                    mainHandler.post {
+                        mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_ALL)
+                    }
+                    syncWithNowPlaying()
+                } else if (mediaId.startsWith("queue:")) {
                     val idx = mediaId.removePrefix("queue:").toIntOrNull() ?: 0
                     nativeAutoPlayQueueIndex(idx)
                 } else if (mediaId.startsWith("album:")) {
                     val albumId = mediaId.removePrefix("album:")
+                    isQueueShuffled = false
+                    mainHandler.post { mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE) }
                     nativeAutoPlayAlbum(albumId)
                 } else if (mediaId.startsWith("playlist:")) {
                     val playlistId = mediaId.removePrefix("playlist:")
+                    isQueueShuffled = false
+                    mainHandler.post { mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE) }
                     nativeAutoPlayPlaylist(playlistId)
                 } else if (mediaId.startsWith("track:")) {
                     if (mediaId.contains(":album:")) {
                         val parts = mediaId.split(":album:")
                         val trackId = parts[0].removePrefix("track:")
                         val albumId = parts.getOrNull(1)
+                        isQueueShuffled = false
+                        mainHandler.post { mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE) }
                         nativeAutoPlayTrack(trackId, albumId)
                     } else if (mediaId.contains(":playlist:")) {
                         val parts = mediaId.split(":playlist:")
                         val trackId = parts[0].removePrefix("track:")
-                        nativeAutoPlayTrack(trackId, null)
+                        val playlistId = parts.getOrNull(1)
+                        isQueueShuffled = false
+                        mainHandler.post { mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE) }
+                        if (!playlistId.isNullOrBlank()) {
+                            nativeAutoPlayPlaylistTrack(playlistId, trackId)
+                        } else {
+                            nativeAutoPlayTrack(trackId, null)
+                        }
                     } else {
                         val trackId = mediaId.removePrefix("track:")
                         nativeAutoPlayTrack(trackId, null)
@@ -626,19 +979,28 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         }
     }
 
-    private fun handlePlayFromSearch(query: String?) {
-        val q = query?.trim() ?: ""
-        Log.i(TAG, "handlePlayFromSearch: '$q'")
+    private fun handlePlayFromSearch(query: String?, extras: Bundle? = null) {
+        var resolvedQuery = query?.trim().orEmpty()
+        if (resolvedQuery.isEmpty() && extras != null) {
+            val title = extras.getString(MediaStore.EXTRA_MEDIA_TITLE)?.trim().orEmpty()
+            val album = extras.getString(MediaStore.EXTRA_MEDIA_ALBUM)?.trim().orEmpty()
+            val artist = extras.getString(MediaStore.EXTRA_MEDIA_ARTIST)?.trim().orEmpty()
+            resolvedQuery = listOf(title, album, artist).firstOrNull { it.isNotEmpty() }.orEmpty()
+        }
+        Log.i(TAG, "handlePlayFromSearch: '$resolvedQuery'")
+        requestAudioFocus()
         backgroundExecutor.execute {
             try {
-                nativeAutoPlayFromSearch(q)
+                nativeAutoEnsureAppCore(applicationContext)
+                nativeAutoPlayFromSearch(resolvedQuery)
             } catch (e: Throwable) {
-                Log.e(TAG, "handlePlayFromSearch failed for '$q'", e)
+                Log.e(TAG, "handlePlayFromSearch failed for '$resolvedQuery'", e)
             }
         }
     }
 
     private fun triggerPlay() {
+        requestAudioFocus()
         try {
             nativeAutoPlay()
         } catch (e: Throwable) {
@@ -707,6 +1069,11 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                     val pos = obj.optLong("positionMs", currentPositionMs)
                     val dur = obj.optLong("durationMs", currentDurationMs)
                     val playing = obj.optBoolean("isPlaying", isPlaying)
+                    val activeQueueIdx = if (obj.has("activeQueueIndex") && !obj.isNull("activeQueueIndex")) {
+                        obj.optInt("activeQueueIndex", -1)
+                    } else {
+                        -1
+                    }
                     val artPath = if (obj.has("artworkPath") && !obj.isNull("artworkPath")) obj.getString("artworkPath") else null
 
                     val decodedBitmap = if (artPath != currentArtworkPath) {
@@ -715,6 +1082,8 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                         currentCachedArtBitmap
                     }
 
+                    val queueItems = buildSessionQueueItems()
+
                     mainHandler.post {
                         if (!title.isNullOrBlank() && title != "Aria") currentTitle = title
                         if (!artist.isNullOrBlank() && artist != "Playing audio") currentArtist = artist
@@ -722,10 +1091,15 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                         if (!spec.isNullOrBlank()) currentAudioSpec = spec
                         currentPositionMs = pos
                         currentDurationMs = dur
+                        currentActiveQueueIndex = activeQueueIdx
                         isPlaying = playing
                         if (artPath != currentArtworkPath) {
                             currentArtworkPath = artPath
                             currentCachedArtBitmap = decodedBitmap
+                        }
+                        mediaSession?.let { session ->
+                            session.setQueueTitle("Current Queue")
+                            session.setQueue(queueItems)
                         }
                         updateSessionAndNotification()
                     }
@@ -733,6 +1107,32 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
             } catch (e: Throwable) {
                 Log.w(TAG, "syncWithNowPlaying error", e)
             }
+        }
+    }
+
+    private fun buildSessionQueueItems(): List<MediaSessionCompat.QueueItem> {
+        return try {
+            val json = nativeAutoGetQueue()
+            val array = JSONArray(json)
+            val result = ArrayList<MediaSessionCompat.QueueItem>(array.length())
+            for (i in 0 until array.length()) {
+                val obj = array.getJSONObject(i)
+                val id = obj.optString("id", "queue:$i")
+                val title = obj.optString("title")
+                val subtitle = obj.optString("subtitle")
+                val artPath = if (obj.has("artworkPath") && !obj.isNull("artworkPath")) obj.getString("artworkPath") else null
+
+                val descBuilder = MediaDescriptionCompat.Builder()
+                    .setMediaId(id)
+                    .setTitle(title)
+                    .setSubtitle(subtitle)
+                AriaArtworkProvider.getArtworkUri(this, artPath)?.let { descBuilder.setIconUri(it) }
+                result.add(MediaSessionCompat.QueueItem(descBuilder.build(), i.toLong()))
+            }
+            result
+        } catch (e: Throwable) {
+            Log.w(TAG, "buildSessionQueueItems error", e)
+            emptyList()
         }
     }
 
@@ -857,8 +1257,25 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 Log.i(TAG, "Stopping playback service")
                 isPlaying = false
                 hasEnteredForeground = false
+                abandonAudioFocus()
                 releaseLocks()
-                mediaSession?.isActive = false
+                mediaSession?.let { session ->
+                    val stoppedState = PlaybackStateCompat.Builder()
+                        .setActions(
+                            PlaybackStateCompat.ACTION_PLAY or
+                                PlaybackStateCompat.ACTION_PLAY_PAUSE or
+                                PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID or
+                                PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH or
+                                PlaybackStateCompat.ACTION_PREPARE or
+                                PlaybackStateCompat.ACTION_PREPARE_FROM_MEDIA_ID or
+                                PlaybackStateCompat.ACTION_PREPARE_FROM_SEARCH or
+                                PlaybackStateCompat.ACTION_SKIP_TO_QUEUE_ITEM
+                        )
+                        .setState(PlaybackStateCompat.STATE_STOPPED, 0L, 0.0f, SystemClock.elapsedRealtime())
+                        .build()
+                    session.setPlaybackState(stoppedState)
+                    session.isActive = false
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } else {
@@ -886,6 +1303,7 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 isPlaying = newIsPlaying
 
                 if (isPlaying) {
+                    requestAudioFocus()
                     acquireLocks()
                 } else {
                     releaseWakeLock()
@@ -901,11 +1319,15 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
     private fun updateSessionAndNotification() {
         val session = mediaSession
         if (session != null) {
+            if (isPlaying && !session.isActive) {
+                session.isActive = true
+            }
             val state = if (isPlaying) {
                 PlaybackStateCompat.STATE_PLAYING
             } else {
                 PlaybackStateCompat.STATE_PAUSED
             }
+            val playbackSpeed = if (isPlaying) 1.0f else 0.0f
             val stateBuilder = PlaybackStateCompat.Builder()
                 .setActions(
                     PlaybackStateCompat.ACTION_PLAY or
@@ -913,15 +1335,40 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                         PlaybackStateCompat.ACTION_PLAY_PAUSE or
                         PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
                         PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+                        PlaybackStateCompat.ACTION_SKIP_TO_QUEUE_ITEM or
+                        PlaybackStateCompat.ACTION_SET_SHUFFLE_MODE or
                         PlaybackStateCompat.ACTION_SEEK_TO or
-                        PlaybackStateCompat.ACTION_STOP
+                        PlaybackStateCompat.ACTION_STOP or
+                        PlaybackStateCompat.ACTION_PLAY_FROM_MEDIA_ID or
+                        PlaybackStateCompat.ACTION_PLAY_FROM_SEARCH or
+                        PlaybackStateCompat.ACTION_PREPARE or
+                        PlaybackStateCompat.ACTION_PREPARE_FROM_MEDIA_ID or
+                        PlaybackStateCompat.ACTION_PREPARE_FROM_SEARCH
+                )
+                .addCustomAction(
+                    if (isQueueShuffled) {
+                        PlaybackStateCompat.CustomAction.Builder(
+                            CUSTOM_ACTION_RESTORE_ORDER,
+                            "Restore Order",
+                            R.drawable.ic_auto_shuffle_on
+                        ).build()
+                    } else {
+                        PlaybackStateCompat.CustomAction.Builder(
+                            CUSTOM_ACTION_SHUFFLE,
+                            "Shuffle Queue",
+                            R.drawable.ic_auto_shuffle
+                        ).build()
+                    }
                 )
                 .setState(
                     state,
                     currentPositionMs,
-                    1.0f,
+                    playbackSpeed,
                     SystemClock.elapsedRealtime()
                 )
+            if (currentActiveQueueIndex >= 0) {
+                stateBuilder.setActiveQueueItemId(currentActiveQueueIndex.toLong())
+            }
             session.setPlaybackState(stateBuilder.build())
 
             val contentText = if (currentAudioSpec.isNotBlank()) {
@@ -941,6 +1388,12 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
 
             if (currentDurationMs > 0) {
                 metaBuilder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, currentDurationMs)
+            }
+
+            val artUri = AriaArtworkProvider.getArtworkUri(this, currentArtworkPath)?.toString()
+            if (!artUri.isNullOrBlank()) {
+                metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, artUri)
+                metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON_URI, artUri)
             }
 
             val art = currentCachedArtBitmap
@@ -1183,6 +1636,8 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
             instance = null
         }
         isServiceRunning = false
+        isAndroidAutoConnected = false
+        abandonAudioFocus()
         unregisterNoisyReceiver()
         unregisterAudioDeviceCallback()
         mediaSession?.isActive = false

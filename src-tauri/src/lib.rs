@@ -1,6 +1,8 @@
 mod commands;
 mod error;
 #[cfg(target_os = "android")]
+mod android_secret_cipher;
+#[cfg(target_os = "android")]
 mod auto_jni;
 
 use std::sync::Arc;
@@ -84,6 +86,12 @@ pub fn run() {
             commands::system::open_url,
             commands::system::show_in_explorer,
             commands::system::debug_log,
+            commands::context::fetch_context_notes,
+            commands::context::update_ai_notes_settings,
+            commands::context::list_ai_models,
+            commands::context::test_ai_connection,
+            commands::context::get_ai_cache_stats,
+            commands::context::clear_ai_cache,
             commands::library::add_library_root,
             commands::library::remove_library_root,
             commands::library::clear_library,
@@ -171,6 +179,7 @@ pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeRegisterContext
     context: jni::objects::JObject,
 ) {
     aria_app_core::register_android_context(&mut env, &context);
+    android_secret_cipher::register_android_secret_cipher(&mut env, &context);
 }
 
 #[cfg(target_os = "android")]

@@ -1,6 +1,8 @@
 package com.aria.player
 
+import android.app.UiModeManager
 import android.content.Context
+import android.content.res.Configuration
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
@@ -10,6 +12,7 @@ import android.media.AudioTrack
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -45,6 +48,27 @@ class AriaBitPerfectPlayer {
         }
 
         @JvmStatic
+        fun setDuckingVolume(volume: Float) {
+            val clamped = volume.coerceIn(0.0f, 1.0f)
+            try {
+                activeInstance?.audioTrack?.setVolume(clamped)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to set ducking volume=$clamped", e)
+            }
+        }
+
+        @JvmStatic
+        fun isCarModeActive(context: Context): Boolean {
+            if (AriaPlaybackService.isAndroidAutoConnected) return true
+            return try {
+                val uiModeManager = context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+                uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_CAR
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JvmStatic
         fun createPlayer(): AriaBitPerfectPlayer {
             return AriaBitPerfectPlayer()
         }
@@ -62,12 +86,21 @@ class AriaBitPerfectPlayer {
     private var chosenEncoding: Int = AudioFormat.ENCODING_PCM_16BIT
     private var floatWriteBuffer = FloatArray(16384)
     private var bytesPerFrame: Int = 4
+    private var bufferCapacityFrames: Long = 0L
     private var framesWritten: Long = 0
     private var eosSignaled: Boolean = false
     private var eosTimestamp: Long = 0L
+    private var eosHeadPosition: Long = 0L
+    private var eosExpectedDrainMs: Long = 0L
+    private var eosActiveElapsedMs: Long = 0L
+    private var lastDrainPollTimestamp: Long = 0L
+    private var stopCalledForShortDrain: Boolean = false
+    private var lastRawHeadPosition: Long = 0L
+    private var headWrapCount: Long = 0L
     private var lastHeadPosition: Long = 0L
     private var lastHeadAdvanceTimestamp: Long = 0L
     private var drainFinished: Boolean = false
+    private var isPaused: Boolean = false
     private var lastReportedPositionMs: Long = 0L
     private var lastUnderrunCount: Int = 0
     private var appContext: Context? = null
@@ -262,15 +295,37 @@ class AriaBitPerfectPlayer {
 
             this.targetDevice = device
 
-            val isBluetooth = AriaBluetoothAudioHelper.isBluetoothDevice(device)
+            val isCarMode = isCarModeActive(context) && deviceId <= 0
+            val isBluetooth = !isCarMode && AriaBluetoothAudioHelper.isBluetoothDevice(device)
+            val isUsbDac = !isCarMode && (
+                device.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    device.type == AudioDeviceInfo.TYPE_USB_HEADSET
+            )
             var effectiveSampleRate = sampleRate
-            if (isBluetooth) {
-                Log.i(TAG, "Bluetooth output device targeted: ${device.productName} (id=${device.id}). Configuring for native source rate ${sampleRate}Hz (${bitDepth}-bit)...")
-                val btInfo = AriaBluetoothAudioHelper.optimizeForHighestQuality(context, sampleRate, bitDepth)
-                if (btInfo.sampleRate > 0) {
-                    effectiveSampleRate = btInfo.sampleRate
+            if (isCarMode) {
+                // Android Auto projection routes audio via system AudioFlinger / REMOTE_SUBMIX / car audio.
+                // Clamp hi-res rates (>48kHz) to 48kHz so Rust's rubato resampler delivers a clean stream
+                // that every car head unit accepts without AudioTrack initialization failures.
+                if (effectiveSampleRate > 48000) {
+                    effectiveSampleRate = 48000
                 }
-                Log.i(TAG, "Bluetooth HD audio active: ${btInfo.summary}, effectiveSampleRate=${effectiveSampleRate}Hz")
+                Log.i(TAG, "Android Auto / Car mode active: letting system route audio at ${effectiveSampleRate}Hz")
+            } else if (isBluetooth) {
+                val currentActive = activeInstance
+                if (isPrewarm && currentActive != null) {
+                    val btInfo = AriaBluetoothAudioHelper.getBluetoothAudioInfo(context)
+                    if (btInfo.sampleRate > 0) {
+                        effectiveSampleRate = btInfo.sampleRate
+                    }
+                    Log.i(TAG, "Bluetooth prewarm reusing active codec rate ${effectiveSampleRate}Hz without renegotiating")
+                } else {
+                    Log.i(TAG, "Bluetooth output device targeted: ${device.productName} (id=${device.id}). Configuring for native source rate ${sampleRate}Hz (${bitDepth}-bit)...")
+                    val btInfo = AriaBluetoothAudioHelper.optimizeForHighestQuality(context, sampleRate, bitDepth)
+                    if (btInfo.sampleRate > 0) {
+                        effectiveSampleRate = btInfo.sampleRate
+                    }
+                    Log.i(TAG, "Bluetooth HD audio active: ${btInfo.summary}, effectiveSampleRate=${effectiveSampleRate}Hz")
+                }
             } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && device.sampleRates.isNotEmpty()) {
                 val supported = device.sampleRates
                 if (!supported.contains(sampleRate)) {
@@ -361,7 +416,7 @@ class AriaBitPerfectPlayer {
                 .build()
 
             // 1. Android 14+ (API 34+): Request built-in BIT_PERFECT mixer behavior on external USB DAC devices
-            if (Build.VERSION.SDK_INT >= 34 && !isBluetooth) {
+            if (Build.VERSION.SDK_INT >= 34 && isUsbDac) {
                 val currentActive = activeInstance
                 if (isPrewarm && currentActive != null && currentActive.sampleRate != sampleRate) {
                     mixerAttributesPending = true
@@ -372,18 +427,32 @@ class AriaBitPerfectPlayer {
             }
 
             // 2. Build AudioTrack matching the exact native stream parameters
-            // Buffer at least 750ms of audio (or 8x minBufferSize) to protect against background GC pauses and CPU frequency scaling
+            // Buffer ~750ms-1500ms of audio (and at least 2x minBufferSize) to protect against
+            // background GC pauses and CPU frequency scaling without creating multi-second drain tails.
             val bufferDurationMs = 750L
-            val targetBufferSize = maxOf(
-                minBufferSize.toLong() * 8L,
-                (sampleRate.toLong() * bytesPerFrame.toLong() * bufferDurationMs) / 1000L
-            ).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val maxBufferDurationMs = 1500L
+            val bytesPerSecond = sampleRate.toLong() * bytesPerFrame.toLong()
+            val minBytesForTarget = (bytesPerSecond * bufferDurationMs) / 1000L
+            val maxBytesForCap = (bytesPerSecond * maxBufferDurationMs) / 1000L
+            val scaledMinBuffer = (minBufferSize.toLong() * 4L).coerceAtMost(maxBytesForCap)
+            var targetBufferSizeLong = maxOf(
+                minBufferSize.toLong() * 2L,
+                minBytesForTarget,
+                scaledMinBuffer
+            ).coerceAtMost(Int.MAX_VALUE.toLong())
+            if (bytesPerFrame > 0) {
+                val rem = targetBufferSizeLong % bytesPerFrame.toLong()
+                if (rem != 0L) {
+                    targetBufferSizeLong += (bytesPerFrame.toLong() - rem)
+                }
+            }
+            val targetBufferSize = targetBufferSizeLong.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             val bufferCapacityMs = if (sampleRate > 0 && bytesPerFrame > 0) (targetBufferSize.toLong() * 1000L) / (sampleRate.toLong() * bytesPerFrame.toLong()) else 0L
 
             AriaPlaybackService.logDiagnostic(
                 2, // INFO
                 "Playback",
-                "Building AudioTrack: bufferSize=$targetBufferSize bytes (~${bufferCapacityMs}ms cushion, minBufferSize=$minBufferSize), encoding=$chosenEncoding, isBluetooth=$isBluetooth"
+                "Building AudioTrack: bufferSize=$targetBufferSize bytes (~${bufferCapacityMs}ms cushion, minBufferSize=$minBufferSize), encoding=$chosenEncoding, isBluetooth=$isBluetooth, isCarMode=$isCarMode"
             )
 
             val builder = AudioTrack.Builder()
@@ -393,7 +462,7 @@ class AriaBitPerfectPlayer {
                 .setTransferMode(AudioTrack.MODE_STREAM)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (isBluetooth) {
+                if (isBluetooth || isCarMode) {
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
                 } else {
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
@@ -401,7 +470,10 @@ class AriaBitPerfectPlayer {
             }
 
             val track = builder.build()
-            if (device != null && !isBluetooth) {
+            // Only pin preferredDevice for an explicit user selection or external USB DAC.
+            // Never pin TYPE_BUILTIN_SPEAKER or override routing in Android Auto / car mode,
+            // otherwise system projection audio (REMOTE_SUBMIX / car head unit) is bypassed.
+            if (!isCarMode && !isBluetooth && (deviceId > 0 || isUsbDac)) {
                 track.preferredDevice = device
             }
 
@@ -412,12 +484,27 @@ class AriaBitPerfectPlayer {
             }
 
             this.audioTrack = track
+            this.bufferCapacityFrames = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                track.bufferSizeInFrames.toLong()
+            } else if (bytesPerFrame > 0) {
+                targetBufferSize.toLong() / bytesPerFrame.toLong()
+            } else {
+                0L
+            }
             this.framesWritten = 0
             this.eosSignaled = false
             this.eosTimestamp = 0L
+            this.eosHeadPosition = 0L
+            this.eosExpectedDrainMs = 0L
+            this.eosActiveElapsedMs = 0L
+            this.lastDrainPollTimestamp = 0L
+            this.stopCalledForShortDrain = false
+            this.lastRawHeadPosition = 0L
+            this.headWrapCount = 0L
             this.lastHeadPosition = 0L
             this.lastHeadAdvanceTimestamp = 0L
             this.drainFinished = false
+            this.isPaused = isPrewarm
             this.lastReportedPositionMs = 0L
             if (!isPrewarm) {
                 activeInstance = this
@@ -430,7 +517,7 @@ class AriaBitPerfectPlayer {
                         val isSpeaker = routed.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
                                         routed.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
                         val context = appContext
-                        if (isSpeaker && context != null && !AriaPlaybackService.hasExternalAudioOutput(context)) {
+                        if (isSpeaker && context != null && !isCarModeActive(context) && !AriaPlaybackService.hasExternalAudioOutput(context)) {
                             Log.i(TAG, "AudioTrack routed to built-in speaker with no external devices -> stopping playback immediately")
                             try {
                                 router.pause()
@@ -476,8 +563,10 @@ class AriaBitPerfectPlayer {
 
     fun writeDirect(size: Int): Int {
         val track = audioTrack ?: return -1
+        if (size <= 0) return 0
         return try {
-            val written = if (chosenEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+            var written = 0
+            if (chosenEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
                 val numFloats = size / 4
                 if (floatWriteBuffer.size < numFloats) {
                     floatWriteBuffer = FloatArray(numFloats)
@@ -486,10 +575,37 @@ class AriaBitPerfectPlayer {
                     .order(ByteOrder.LITTLE_ENDIAN)
                     .asFloatBuffer()
                     .get(floatWriteBuffer, 0, numFloats)
-                val floatsWritten = track.write(floatWriteBuffer, 0, numFloats, AudioTrack.WRITE_BLOCKING)
-                if (floatsWritten > 0) floatsWritten * 4 else floatsWritten
+                var floatOffset = 0
+                while (floatOffset < numFloats) {
+                    val floatsWritten = track.write(
+                        floatWriteBuffer,
+                        floatOffset,
+                        numFloats - floatOffset,
+                        AudioTrack.WRITE_BLOCKING
+                    )
+                    if (floatsWritten <= 0) {
+                        if (written == 0) written = floatsWritten
+                        break
+                    }
+                    floatOffset += floatsWritten
+                    written += floatsWritten * 4
+                }
             } else {
-                track.write(writeBuffer, 0, size, AudioTrack.WRITE_BLOCKING)
+                var byteOffset = 0
+                while (byteOffset < size) {
+                    val bytesWritten = track.write(
+                        writeBuffer,
+                        byteOffset,
+                        size - byteOffset,
+                        AudioTrack.WRITE_BLOCKING
+                    )
+                    if (bytesWritten <= 0) {
+                        if (written == 0) written = bytesWritten
+                        break
+                    }
+                    byteOffset += bytesWritten
+                    written += bytesWritten
+                }
             }
 
             if (written > 0 && bytesPerFrame > 0) {
@@ -522,8 +638,10 @@ class AriaBitPerfectPlayer {
 
     fun write(data: ByteArray, offset: Int, size: Int): Int {
         val track = audioTrack ?: return -1
+        if (size <= 0) return 0
         return try {
-            val written = if (chosenEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
+            var written = 0
+            if (chosenEncoding == AudioFormat.ENCODING_PCM_FLOAT) {
                 val numFloats = size / 4
                 if (floatWriteBuffer.size < numFloats) {
                     floatWriteBuffer = FloatArray(numFloats)
@@ -532,10 +650,37 @@ class AriaBitPerfectPlayer {
                     .order(ByteOrder.LITTLE_ENDIAN)
                     .asFloatBuffer()
                     .get(floatWriteBuffer, 0, numFloats)
-                val floatsWritten = track.write(floatWriteBuffer, 0, numFloats, AudioTrack.WRITE_BLOCKING)
-                if (floatsWritten > 0) floatsWritten * 4 else floatsWritten
+                var floatOffset = 0
+                while (floatOffset < numFloats) {
+                    val floatsWritten = track.write(
+                        floatWriteBuffer,
+                        floatOffset,
+                        numFloats - floatOffset,
+                        AudioTrack.WRITE_BLOCKING
+                    )
+                    if (floatsWritten <= 0) {
+                        if (written == 0) written = floatsWritten
+                        break
+                    }
+                    floatOffset += floatsWritten
+                    written += floatsWritten * 4
+                }
             } else {
-                track.write(data, offset, size, AudioTrack.WRITE_BLOCKING)
+                var byteOffset = 0
+                while (byteOffset < size) {
+                    val bytesWritten = track.write(
+                        data,
+                        offset + byteOffset,
+                        size - byteOffset,
+                        AudioTrack.WRITE_BLOCKING
+                    )
+                    if (bytesWritten <= 0) {
+                        if (written == 0) written = bytesWritten
+                        break
+                    }
+                    byteOffset += bytesWritten
+                    written += bytesWritten
+                }
             }
             if (written > 0 && bytesPerFrame > 0) {
                 framesWritten += written / bytesPerFrame
@@ -551,6 +696,10 @@ class AriaBitPerfectPlayer {
         val track = audioTrack ?: return false
         return try {
             activeInstance = this
+            isPaused = false
+            val now = SystemClock.elapsedRealtime()
+            lastDrainPollTimestamp = now
+            lastHeadAdvanceTimestamp = now
             acquireLocks()
             appContext?.let {
                 val t = if (currentTitle != "Aria") currentTitle else null
@@ -571,6 +720,7 @@ class AriaBitPerfectPlayer {
     fun pause(): Boolean {
         val track = audioTrack ?: return false
         return try {
+            isPaused = true
             track.pause()
             releaseLocks()
             appContext?.let {
@@ -590,6 +740,10 @@ class AriaBitPerfectPlayer {
         return try {
             track.flush()
             framesWritten = 0
+            lastRawHeadPosition = 0L
+            headWrapCount = 0L
+            lastHeadPosition = 0L
+            lastReportedPositionMs = 0L
             true
         } catch (e: Exception) {
             Log.e(TAG, "Error flushing audio track", e)
@@ -597,17 +751,49 @@ class AriaBitPerfectPlayer {
         }
     }
 
+    private fun getPlaybackHeadFrames(track: AudioTrack): Long {
+        val rawHead = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+        if (rawHead < lastRawHeadPosition && (lastRawHeadPosition - rawHead) > 0x80000000L) {
+            headWrapCount += 1L
+        }
+        lastRawHeadPosition = rawHead
+        return (headWrapCount shl 32) or rawHead
+    }
+
+    fun getExpectedDrainMs(): Long = this.eosExpectedDrainMs
+
     fun endOfStream(): Boolean {
         val track = audioTrack ?: return true
         return try {
+            val now = SystemClock.elapsedRealtime()
+            val head = getPlaybackHeadFrames(track)
             eosSignaled = true
-            eosTimestamp = System.currentTimeMillis()
-            lastHeadPosition = (track.playbackHeadPosition.toLong() and 0xFFFFFFFFL)
-            lastHeadAdvanceTimestamp = eosTimestamp
+            eosTimestamp = now
+            eosHeadPosition = head
+            lastHeadPosition = head
+            lastHeadAdvanceTimestamp = now
+            lastDrainPollTimestamp = now
+            eosActiveElapsedMs = 0L
+            stopCalledForShortDrain = false
             drainFinished = false
-            if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {
-                track.stop()
+
+            val remainingFrames = (framesWritten - head).coerceAtLeast(0L)
+            eosExpectedDrainMs = if (sampleRate > 0) {
+                (remainingFrames * 1000L) / sampleRate
+            } else {
+                0L
             }
+
+            // Do NOT call track.stop() here while buffered audio remains in MODE_STREAM:
+            // on Android, track.stop() immediately transitions playState out of PLAYSTATE_PLAYING
+            // and causes playbackHeadPosition to reset to 0 or stop updating on many HALs/routes,
+            // which prematurely ends draining while seconds of audio still remain in the buffer.
+            // Keep AudioTrack playing until playbackHeadPosition reaches framesWritten.
+            AriaPlaybackService.logDiagnostic(
+                2, // INFO
+                "Playback",
+                "AudioTrack EOS drain started: framesWritten=$framesWritten, head=$head, remaining=${eosExpectedDrainMs}ms, bufferFrames=$bufferCapacityFrames"
+            )
             true
         } catch (e: Exception) {
             Log.e(TAG, "Error initiating end of stream drain", e)
@@ -621,41 +807,71 @@ class AriaBitPerfectPlayer {
         if (framesWritten <= 0) return true
 
         return try {
-            val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-            val now = System.currentTimeMillis()
+            val now = SystemClock.elapsedRealtime()
+            if (isPaused || track.playState == AudioTrack.PLAYSTATE_PAUSED) {
+                lastDrainPollTimestamp = now
+                lastHeadAdvanceTimestamp = now
+                return false
+            }
 
-            // 1. Reached or exceeded frames written
+            if (eosSignaled) {
+                if (lastDrainPollTimestamp > 0L && now > lastDrainPollTimestamp) {
+                    eosActiveElapsedMs += (now - lastDrainPollTimestamp)
+                }
+                lastDrainPollTimestamp = now
+            }
+
+            val head = getPlaybackHeadFrames(track)
+
+            // 1. Exact completion: every written frame has been consumed from AudioTrack's buffer
             if (head >= framesWritten) {
                 drainFinished = true
                 return true
             }
 
-            // 2. Tolerance check: within 100ms of framesWritten
-            val toleranceFrames = if (sampleRate > 0) sampleRate / 10 else 4410
-            if (head >= framesWritten - toleranceFrames) {
-                drainFinished = true
-                return true
-            }
-
-            // 3. If EOS was signaled, check for position reset, stall, or safety timeout
+            // 2. If EOS was signaled, monitor head progression without truncating remaining buffer
             if (eosSignaled) {
-                // If head reset to 0 (or dropped significantly) after having played audio, HAL finished playback!
-                if (head < lastHeadPosition && lastHeadPosition > toleranceFrames) {
-                    drainFinished = true
-                    return true
-                }
-
-                // If head has not advanced for 150ms after EOS, drain is complete
                 if (head > lastHeadPosition) {
                     lastHeadPosition = head
                     lastHeadAdvanceTimestamp = now
-                } else if (now - lastHeadAdvanceTimestamp > 150L) {
+                }
+
+                // For very short clips smaller than AudioTrack's start threshold, head may remain 0
+                // until stop() is called to flush the sub-threshold FIFO.
+                if (lastHeadPosition == 0L &&
+                    !stopCalledForShortDrain &&
+                    eosActiveElapsedMs >= 100L &&
+                    track.playState == AudioTrack.PLAYSTATE_PLAYING
+                ) {
+                    stopCalledForShortDrain = true
+                    try {
+                        track.stop()
+                    } catch (_: Exception) {}
+                }
+
+                val remainingFrames = (framesWritten - lastHeadPosition).coerceAtLeast(0L)
+                val remainingMs = if (sampleRate > 0) (remainingFrames * 1000L) / sampleRate else 0L
+                val stallMs = now - lastHeadAdvanceTimestamp
+
+                // If within the final partial AudioFlinger period (<= 80ms) and head stopped advancing
+                // for 150ms, AudioFlinger has finished draining the tail.
+                if (remainingMs <= 80L && stallMs >= 150L) {
                     drainFinished = true
                     return true
                 }
 
-                // Safety timeout: max buffer duration is ~3 seconds, so drain cannot take > 3.5s
-                if (now - eosTimestamp > 3500L) {
+                // Fallback for HALs where playbackHeadPosition resets or freezes during EOS:
+                // NEVER declare finished before eosExpectedDrainMs of active playback has elapsed!
+                if (eosActiveElapsedMs >= eosExpectedDrainMs + 150L &&
+                    (head < lastHeadPosition || stallMs >= 250L)
+                ) {
+                    drainFinished = true
+                    return true
+                }
+
+                // Dynamic safety timeout scaled to actual remaining buffer duration at EOS
+                val maxDrainMs = maxOf(eosExpectedDrainMs + 2500L, 4000L)
+                if (eosActiveElapsedMs >= maxDrainMs) {
                     drainFinished = true
                     return true
                 }
@@ -670,12 +886,17 @@ class AriaBitPerfectPlayer {
     fun getPositionMs(): Long {
         val track = audioTrack ?: return 0L
         return try {
-            if (drainFinished && sampleRate > 0 && framesWritten > 0) {
-                return (framesWritten * 1000L) / sampleRate
+            val writtenMs = if (sampleRate > 0 && framesWritten > 0) {
+                (framesWritten * 1000L) / sampleRate
+            } else {
+                Long.MAX_VALUE
             }
-            val head = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            if (drainFinished && sampleRate > 0 && framesWritten > 0) {
+                return writtenMs
+            }
+            val head = getPlaybackHeadFrames(track)
             if (sampleRate > 0) {
-                val pos = (head * 1000L) / sampleRate
+                val pos = ((head * 1000L) / sampleRate).coerceAtMost(writtenMs)
                 if (eosSignaled && pos < lastReportedPositionMs) {
                     lastReportedPositionMs
                 } else {
@@ -697,10 +918,12 @@ class AriaBitPerfectPlayer {
         releaseLocks()
         return try {
             audioTrack?.let { track ->
-                try {
-                    track.pause()
-                    track.flush()
-                } catch (_: Exception) {}
+                if (!drainFinished) {
+                    try {
+                        track.pause()
+                        track.flush()
+                    } catch (_: Exception) {}
+                }
                 try {
                     track.stop()
                 } catch (_: Exception) {}

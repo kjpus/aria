@@ -1,3 +1,4 @@
+pub mod context;
 pub mod library;
 pub mod playback;
 pub mod playlists;

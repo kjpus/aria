@@ -15,6 +15,7 @@ pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeAutoEnsureAppCo
     context: JObject,
 ) {
     aria_app_core::register_android_context(&mut env, &context);
+    crate::android_secret_cipher::register_android_secret_cipher(&mut env, &context);
     let _ = get_or_init_app_core();
 }
 
@@ -332,6 +333,110 @@ pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeAutoPlayFromSea
     let rt = get_main_runtime();
     rt.spawn(async move {
         let _ = core.auto_play_from_search(&q_str).await;
+    });
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeAutoGetRecent(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let core = get_or_init_app_core();
+    let rt = get_main_runtime();
+    let items = rt.block_on(async move { core.auto_get_recent().await });
+    let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+    match env.new_string(json) {
+        Ok(js) => js.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeAutoSearch(
+    mut env: JNIEnv,
+    _class: JClass,
+    query: JString,
+) -> jstring {
+    let q_str: String = match env.get_string(&query) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let core = get_or_init_app_core();
+    let rt = get_main_runtime();
+    let items = rt.block_on(async move { core.auto_search(&q_str).await });
+    let json = serde_json::to_string(&items).unwrap_or_else(|_| "[]".into());
+    match env.new_string(json) {
+        Ok(js) => js.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeAutoShuffleQueue(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let core = get_or_init_app_core();
+    let rt = get_main_runtime();
+    rt.block_on(async move {
+        let _ = core.auto_shuffle_queue().await;
+    });
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeAutoRestoreQueueOrder(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let core = get_or_init_app_core();
+    let rt = get_main_runtime();
+    rt.block_on(async move {
+        let _ = core.auto_restore_queue_order().await;
+    });
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeAutoShufflePlaylist(
+    mut env: JNIEnv,
+    _class: JClass,
+    playlist_id: JString,
+) {
+    let id_str: String = match env.get_string(&playlist_id) {
+        Ok(s) => s.into(),
+        Err(_) => return,
+    };
+    let core = get_or_init_app_core();
+    let rt = get_main_runtime();
+    rt.block_on(async move {
+        let _ = core.auto_shuffle_playlist(&id_str).await;
+    });
+}
+
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeAutoPlayPlaylistTrack(
+    mut env: JNIEnv,
+    _class: JClass,
+    playlist_id: JString,
+    track_id: JString,
+) {
+    let pl_id: String = match env.get_string(&playlist_id) {
+        Ok(s) => s.into(),
+        Err(_) => return,
+    };
+    let tr_id: String = match env.get_string(&track_id) {
+        Ok(s) => s.into(),
+        Err(_) => return,
+    };
+    let core = get_or_init_app_core();
+    let rt = get_main_runtime();
+    rt.spawn(async move {
+        let _ = core.auto_play_playlist_track(&pl_id, &tr_id).await;
     });
 }
 

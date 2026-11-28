@@ -124,6 +124,123 @@ fn default_playback_volume() -> f32 {
     1.0
 }
 
+fn default_ai_model() -> String {
+    "gemini-2.5-flash".into()
+}
+
+fn default_ai_api_base_url() -> String {
+    "https://generativelanguage.googleapis.com/v1beta".into()
+}
+
+fn default_ai_max_output_tokens() -> u32 {
+    500
+}
+
+fn default_ai_temperature() -> f32 {
+    0.3
+}
+
+fn default_ai_disable_thinking() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiNotesProvider {
+    #[default]
+    Gemini,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiNotesMode {
+    #[default]
+    Off,
+    Fallback,
+    PreferAi,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiNotesTrigger {
+    #[default]
+    OnDemand,
+    Auto,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiNotesSettings {
+    #[serde(default)]
+    pub mode: AiNotesMode,
+    #[serde(default)]
+    pub trigger: AiNotesTrigger,
+    #[serde(default)]
+    pub provider: AiNotesProvider,
+    #[serde(default = "default_ai_model")]
+    pub model: String,
+    #[serde(default = "default_ai_api_base_url")]
+    pub api_base_url: String,
+    #[serde(default = "default_ai_max_output_tokens")]
+    pub max_output_tokens: u32,
+    #[serde(default = "default_ai_temperature")]
+    pub temperature: f32,
+    #[serde(default = "default_ai_disable_thinking")]
+    pub disable_thinking: bool,
+    #[serde(default)]
+    pub custom_prompt: String,
+    #[serde(default)]
+    pub has_stored_api_key: bool,
+    #[serde(default)]
+    pub has_env_api_key: bool,
+    #[serde(default)]
+    pub env_var_name: Option<String>,
+}
+
+impl Default for AiNotesSettings {
+    fn default() -> Self {
+        Self {
+            mode: AiNotesMode::Off,
+            trigger: AiNotesTrigger::OnDemand,
+            provider: AiNotesProvider::Gemini,
+            model: default_ai_model(),
+            api_base_url: default_ai_api_base_url(),
+            max_output_tokens: default_ai_max_output_tokens(),
+            temperature: default_ai_temperature(),
+            disable_thinking: default_ai_disable_thinking(),
+            custom_prompt: String::new(),
+            has_stored_api_key: false,
+            has_env_api_key: false,
+            env_var_name: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiNotesSettingsUpdate {
+    pub settings: AiNotesSettings,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiModelOption {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AiCacheStats {
+    pub entry_count: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackPreferences {
@@ -163,6 +280,8 @@ pub struct SettingsSnapshot {
     pub remote_storage_only: bool,
     #[serde(default)]
     pub logging: crate::logging::LoggingSettings,
+    #[serde(default)]
+    pub ai_notes: AiNotesSettings,
 }
 
 impl Default for SettingsSnapshot {
@@ -177,6 +296,7 @@ impl Default for SettingsSnapshot {
             auto_sync_on_startup: false,
             remote_storage_only: false,
             logging: crate::logging::LoggingSettings::default(),
+            ai_notes: AiNotesSettings::default(),
         }
     }
 }

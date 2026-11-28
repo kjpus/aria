@@ -712,7 +712,7 @@ impl PlaybackService {
                     } else {
                         PlaybackStatus::Playing
                     },
-                    playback_finished(active, position_ms),
+                    playback_finished(active),
                 )
             })
         {
@@ -1219,13 +1219,8 @@ fn advance_queue_after_finish(backend: &mut PlaybackBackend) -> Option<PlayTrack
     backend.queue.get(next_index).cloned()
 }
 
-fn playback_finished(active: &ActivePlayback, position_ms: u64) -> bool {
-    if active.empty() {
-        return true;
-    }
-
-    let duration_ms = active.request().queue_item.duration_ms;
-    duration_ms > 0 && position_ms >= duration_ms
+fn playback_finished(active: &ActivePlayback) -> bool {
+    active.empty()
 }
 
 fn sync_snapshot_queue_state(state: &mut PlaybackSnapshot, backend: &PlaybackBackend) {
@@ -1999,5 +1994,49 @@ mod tests {
         let ids: Vec<&str> = snapshot.queue.iter().map(|q| q.id.as_str()).collect();
         // Prefix [t3, t1] stays intact; remaining tracks [t2, t4] restored in original order without duplicates
         assert_eq!(ids, vec!["t3", "t1", "t2", "t4"]);
+    }
+
+    #[test]
+    fn test_playback_finished_requires_empty_sink_even_if_duration_exceeded() {
+        use rodio::Source;
+        use std::num::NonZero;
+
+        let channels = NonZero::new(2).unwrap();
+        let sample_rate = NonZero::new(44_100).unwrap();
+        let (mixer, _mixer_source) = rodio::mixer::mixer(channels, sample_rate);
+        let player = Player::connect_new(&mixer);
+        player.pause();
+        // Append a 10-second silent source while metadata claims a shorter duration (5s).
+        // playback_finished must wait for the audio sink to actually empty rather than
+        // cutting off playback early based on duration_ms metadata.
+        player.append(
+            rodio::source::Zero::new(channels, sample_rate).take_duration(Duration::from_secs(10)),
+        );
+
+        let request = PlayTrackRequest {
+            path: "test.flac".into(),
+            queue_item: QueueItem {
+                id: "track-short-meta".into(),
+                title: "Short Meta".into(),
+                subtitle: String::new(),
+                duration_ms: 5_000,
+            },
+        };
+
+        let active = ActivePlayback::Shared {
+            player,
+            request: request.clone(),
+        };
+
+        assert!(!active.empty());
+        assert!(!playback_finished(&active));
+
+        let empty_player = Player::connect_new(&mixer);
+        let empty_active = ActivePlayback::Shared {
+            player: empty_player,
+            request,
+        };
+        assert!(empty_active.empty());
+        assert!(playback_finished(&empty_active));
     }
 }

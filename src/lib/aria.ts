@@ -3,9 +3,15 @@ import { listen } from '@tauri-apps/api/event';
 import { defaultFieldMappings } from './field-mapping-presets';
 import { isTauriRuntime } from './runtime';
 import type {
+  AiCacheStats,
+  AiModelOption,
+  AiNotesSettings,
+  AiNotesSettingsUpdate,
   AppBootstrap,
   AppEvent,
   CatalogRule,
+  ContextLookupRequest,
+  ContextNotesResponse,
   FieldExportRequest,
   LibraryFieldMapping,
   LibrarySnapshot,
@@ -852,6 +858,139 @@ export async function readTrackRawTags(
     return fallbackRawTags ?? {};
   }
   return invoke<TrackRawTags>('read_track_raw_tags', { path });
+}
+
+export async function fetchContextNotes(
+  request: ContextLookupRequest,
+): Promise<ContextNotesResponse> {
+  if (!isTauriRuntime) {
+    const cleanTitle = request.title.trim();
+    const isAi = request.kind === 'composition' && request.sourceMode === 'ai';
+    if (isAi && request.cacheOnly) {
+      return {
+        cacheKey: `ai:preview:${cleanTitle.toLowerCase()}`,
+        kind: request.kind,
+        found: false,
+        title: cleanTitle,
+        subtitle: null,
+        summary: null,
+        thumbnailUrl: null,
+        facts: [],
+        sourceLabel: 'Gemini (Preview)',
+        links: [],
+        fetchedAt: new Date().toISOString(),
+        fromCache: false,
+        isAiGenerated: true,
+        modelId: previewBootstrap.settings.aiNotes?.model ?? 'gemini-2.5-flash',
+      };
+    }
+    return {
+      cacheKey: `${isAi ? 'ai:' : ''}preview:${request.kind}:${cleanTitle.toLowerCase()}`,
+      kind: request.kind,
+      found: true,
+      title: cleanTitle,
+      subtitle: isAi
+        ? 'Preview mode — live Gemini program notes run in the desktop app'
+        : request.kind === 'composition'
+          ? 'Preview mode — live Wikipedia & MusicBrainz lookup runs in the desktop/mobile app'
+          : 'Preview mode biographical profile',
+      summary: isAi
+        ? `In the desktop app, Aria generates concise, structured Gemini program notes for "${cleanTitle}" using your configured model and caches them permanently per composition in SQLite.`
+        : request.kind === 'composition'
+          ? `In the desktop and mobile app, Aria resolves "${cleanTitle}" via MusicBrainz and Wikidata to fetch program context, key/form facts, and an English Wikipedia summary, cached locally in SQLite.`
+          : `In the desktop and mobile app, Aria resolves "${cleanTitle}" via MusicBrainz and Wikipedia to display biographical context, dates, origin, and direct reference links.`,
+      thumbnailUrl: null,
+      facts:
+        request.kind === 'composition'
+          ? [{ label: 'Source', value: isAi ? 'Gemini Preview' : 'Preview Mode' }]
+          : [{ label: 'Role', value: request.kind }],
+      sourceLabel: isAi ? 'Gemini (Preview)' : 'Wikipedia + MusicBrainz (Preview)',
+      links: isAi
+        ? []
+        : [
+            {
+              label: 'Wikipedia',
+              url: `https://en.wikipedia.org/wiki/Special:Search?search=${encodeURIComponent(cleanTitle)}`,
+            },
+          ],
+      fetchedAt: new Date().toISOString(),
+      fromCache: false,
+      isAiGenerated: isAi,
+      modelId: isAi ? previewBootstrap.settings.aiNotes?.model ?? 'gemini-2.5-flash' : null,
+    };
+  }
+
+  return invoke<ContextNotesResponse>('fetch_context_notes', { request });
+}
+
+export async function updateAiNotesSettings(
+  update: AiNotesSettingsUpdate,
+): Promise<SettingsSnapshot> {
+  if (!isTauriRuntime) {
+    const hasStored = update.clearApiKey
+      ? false
+      : Boolean(update.apiKey?.trim()) || previewBootstrap.settings.aiNotes?.hasStoredApiKey || false;
+    previewBootstrap = {
+      ...previewBootstrap,
+      settings: {
+        ...previewBootstrap.settings,
+        aiNotes: {
+          ...update.settings,
+          hasStoredApiKey: hasStored,
+        },
+      },
+    };
+    return previewBootstrap.settings;
+  }
+
+  return invoke<SettingsSnapshot>('update_ai_notes_settings', { update });
+}
+
+export async function listAiModels(
+  settings: AiNotesSettings,
+  apiKey?: string | null,
+): Promise<AiModelOption[]> {
+  if (!isTauriRuntime) {
+    return [
+      { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', description: 'Fast, cost-efficient default' },
+      { id: 'gemini-2.5-flash-lite', displayName: 'Gemini 2.5 Flash-Lite', description: 'Ultra-lightweight model' },
+      { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', description: 'Higher-depth reasoning' },
+      { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash', description: 'Next-gen Flash model' },
+    ];
+  }
+
+  return invoke<AiModelOption[]>('list_ai_models', {
+    settings,
+    apiKey: apiKey ?? null,
+  });
+}
+
+export async function testAiConnection(
+  settings: AiNotesSettings,
+  apiKey?: string | null,
+): Promise<string> {
+  if (!isTauriRuntime) {
+    return `Preview mode: would test ${settings.model}.`;
+  }
+
+  return invoke<string>('test_ai_connection', {
+    settings,
+    apiKey: apiKey ?? null,
+  });
+}
+
+export async function getAiCacheStats(): Promise<AiCacheStats> {
+  if (!isTauriRuntime) {
+    return { entryCount: 0 };
+  }
+  return invoke<AiCacheStats>('get_ai_cache_stats');
+}
+
+export async function clearAiCache(): Promise<AiCacheStats> {
+  if (!isTauriRuntime) {
+    return { entryCount: 0 };
+  }
+  return invoke<AiCacheStats>('clear_ai_cache');
 }
 
 export async function exportFieldToTag(

@@ -2,9 +2,9 @@ use std::{collections::HashMap, fs, path::PathBuf};
 
 use aria_domain::{
     canonical_field_mapping_format, default_catalog_rules, default_field_mappings, CatalogRule,
-    LibraryFieldMapping, LibraryRoot, LibrarySnapshot, PlaybackSessionSnapshot,
-    PlaylistSnapshot, RemoteBackendType, RemoteSyncedItem, RemoteTarget, ScannedTrack,
-    SettingsSnapshot, TagInventoryEntry,
+    ContextNotesResponse, LibraryFieldMapping, LibraryRoot, LibrarySnapshot,
+    PlaybackSessionSnapshot, PlaylistSnapshot, RemoteBackendType, RemoteSyncedItem, RemoteTarget,
+    ScannedTrack, SettingsSnapshot, TagInventoryEntry,
 };
 use rusqlite::{params, Connection};
 use serde::de::DeserializeOwned;
@@ -13,12 +13,15 @@ use thiserror::Error;
 const SETTINGS_KEY: &str = "settings";
 const PLAYBACK_STATE_KEY: &str = "playback_session";
 const PLAYLISTS_KEY: &str = "playlists";
+const AI_NOTES_API_KEY: &str = "ai_notes_api_key";
 const SNAPSHOT_ID: i64 = 1;
 
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("failed to create Aria storage directory")]
     MissingStorageDir,
+    #[error("secret encryption error: {0}")]
+    Encryption(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -230,6 +233,7 @@ impl AppDatabase {
         let connection = self.connect()?;
         connection.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
         connection.execute_batch(include_str!("../migrations/0002_remote_storage.sql"))?;
+        connection.execute_batch(include_str!("../migrations/0003_context_cache.sql"))?;
         self.ensure_field_mapping_format_column(&connection)?;
         Ok(())
     }
@@ -821,6 +825,109 @@ impl AppDatabase {
         )?;
         Ok(total.unwrap_or(0).max(0) as u64)
     }
+
+    pub fn get_cached_context_note(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<ContextNotesResponse>, StorageError> {
+        let connection = self.connect()?;
+        let mut statement = connection
+            .prepare("select payload_json from context_notes_cache where cache_key = ?1")?;
+        let mut rows = statement.query(params![cache_key])?;
+        if let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            let mut note: ContextNotesResponse = serde_json::from_str(&json)?;
+            note.from_cache = true;
+            return Ok(Some(note));
+        }
+        Ok(None)
+    }
+
+    pub fn save_cached_context_note(
+        &self,
+        cache_key: &str,
+        note: &ContextNotesResponse,
+    ) -> Result<(), StorageError> {
+        let connection = self.connect()?;
+        let json = serde_json::to_string(note)?;
+        connection.execute(
+            "insert into context_notes_cache (cache_key, payload_json, updated_at)
+             values (?1, ?2, ?3)
+             on conflict(cache_key) do update
+             set payload_json = excluded.payload_json,
+                 updated_at = excluded.updated_at",
+            params![cache_key, json, note.fetched_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn count_cached_ai_context_notes(&self) -> Result<u64, StorageError> {
+        let connection = self.connect()?;
+        let count: i64 = connection.query_row(
+            "select count(*) from context_notes_cache where cache_key like 'ai:%'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub fn clear_cached_ai_context_notes(&self) -> Result<u64, StorageError> {
+        let connection = self.connect()?;
+        let deleted = connection.execute(
+            "delete from context_notes_cache where cache_key like 'ai:%'",
+            [],
+        )?;
+        Ok(deleted as u64)
+    }
+
+    pub fn get_ai_notes_api_key(&self) -> Result<Option<String>, StorageError> {
+        let connection = self.connect()?;
+        let mut statement =
+            connection.prepare("select value_json from app_settings where setting_key = ?1")?;
+        let mut rows = statement.query(params![AI_NOTES_API_KEY])?;
+        if let Some(row) = rows.next()? {
+            let stored: String = row.get(0)?;
+            let trimmed = stored.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let plaintext = crate::secret_box::decrypt_secret(&self.path, trimmed)
+                .map_err(StorageError::Encryption)?;
+            let plaintext_trimmed = plaintext.trim();
+            if plaintext_trimmed.is_empty() {
+                return Ok(None);
+            }
+            // Transparently upgrade any legacy plaintext row to encrypted storage.
+            if !crate::secret_box::is_encrypted_envelope(trimmed) {
+                let _ = self.save_ai_notes_api_key(Some(plaintext_trimmed));
+            }
+            return Ok(Some(plaintext_trimmed.to_string()));
+        }
+        Ok(None)
+    }
+
+    pub fn save_ai_notes_api_key(&self, api_key: Option<&str>) -> Result<(), StorageError> {
+        let connection = self.connect()?;
+        match api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(key) => {
+                let encrypted = crate::secret_box::encrypt_secret(&self.path, key)
+                    .map_err(StorageError::Encryption)?;
+                connection.execute(
+                    "insert into app_settings (setting_key, value_json)
+                     values (?1, ?2)
+                     on conflict(setting_key) do update set value_json = excluded.value_json",
+                    params![AI_NOTES_API_KEY, encrypted],
+                )?;
+            }
+            None => {
+                connection.execute(
+                    "delete from app_settings where setting_key = ?1",
+                    rusqlite::params![AI_NOTES_API_KEY],
+                )?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn from_json_column<T: DeserializeOwned>(
@@ -1225,6 +1332,7 @@ mod tests {
             auto_sync_on_startup: false,
             remote_storage_only: false,
             logging: Default::default(),
+            ai_notes: Default::default(),
         };
         let playback = PlaybackSessionSnapshot {
             queue: vec![PlayTrackRequest {
@@ -1654,6 +1762,108 @@ mod tests {
             .find_remote_synced_track_by_hints("t1", "01%Track.flac", &["Bach"])
             .expect("query");
         assert!(res_pct.is_none());
+
+        let _ = fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn context_notes_cache_round_trips_and_updates() {
+        let test_root = std::env::temp_dir().join(format!(
+            "aria-storage-context-cache-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&test_root);
+        let db_path = test_root.join("aria.sqlite3");
+        let database = AppDatabase::at(db_path).expect("open db");
+
+        assert!(database
+            .get_cached_context_note("composition:beethoven:op67:symphony5")
+            .expect("query miss")
+            .is_none());
+
+        let note = aria_domain::ContextNotesResponse {
+            cache_key: "composition:beethoven:op67:symphony5".to_string(),
+            kind: aria_domain::ContextEntityKind::Composition,
+            found: true,
+            title: "Symphony No. 5 in C minor, Op. 67".to_string(),
+            subtitle: Some("Symphony by Ludwig van Beethoven".to_string()),
+            summary: Some("Composed between 1804 and 1808.".to_string()),
+            thumbnail_url: None,
+            facts: vec![aria_domain::ContextFact {
+                label: "Key".to_string(),
+                value: "C minor".to_string(),
+            }],
+            source_label: "Wikipedia + MusicBrainz".to_string(),
+            links: vec![aria_domain::ContextExternalLink {
+                label: "Wikipedia".to_string(),
+                url: "https://en.wikipedia.org/wiki/Symphony_No._5_(Beethoven)".to_string(),
+            }],
+            fetched_at: "2026-11-26T00:00:00Z".to_string(),
+            from_cache: false,
+            is_ai_generated: false,
+            model_id: None,
+        };
+
+        database
+            .save_cached_context_note(&note.cache_key, &note)
+            .expect("save cache");
+
+        let loaded = database
+            .get_cached_context_note(&note.cache_key)
+            .expect("load cache")
+            .expect("should exist");
+        assert!(loaded.from_cache);
+        assert_eq!(loaded.title, note.title);
+        assert_eq!(loaded.facts, note.facts);
+        assert_eq!(loaded.links, note.links);
+
+        // AI cache count & clear only affect `ai:` entries
+        let ai_note = aria_domain::ContextNotesResponse {
+            cache_key: "ai:composition:beethoven:op67:symphony-no-5".to_string(),
+            is_ai_generated: true,
+            model_id: Some("gemini-2.5-flash".to_string()),
+            ..note.clone()
+        };
+        database
+            .save_cached_context_note(&ai_note.cache_key, &ai_note)
+            .expect("save ai cache");
+        assert_eq!(database.count_cached_ai_context_notes().expect("count"), 1);
+
+        let cleared = database.clear_cached_ai_context_notes().expect("clear ai");
+        assert_eq!(cleared, 1);
+        assert_eq!(database.count_cached_ai_context_notes().expect("count after"), 0);
+        // Non-AI entry remains intact
+        assert!(database
+            .get_cached_context_note(&note.cache_key)
+            .expect("wiki still cached")
+            .is_some());
+
+        // AI API key round-trip, encryption at rest, & deletion
+        assert!(database.get_ai_notes_api_key().expect("empty key").is_none());
+        database
+            .save_ai_notes_api_key(Some("test-gemini-key-123"))
+            .expect("save key");
+        // Verify raw SQLite value is encrypted and does not contain plaintext
+        let raw_stored: String = database
+            .connect()
+            .expect("connect")
+            .query_row(
+                "select value_json from app_settings where setting_key = ?1",
+                rusqlite::params![super::AI_NOTES_API_KEY],
+                |row| row.get(0),
+            )
+            .expect("raw row");
+        assert!(
+            crate::secret_box::is_encrypted_envelope(&raw_stored),
+            "expected encrypted envelope, got: {raw_stored}"
+        );
+        assert!(!raw_stored.contains("test-gemini-key-123"));
+        assert_eq!(
+            database.get_ai_notes_api_key().expect("load key").as_deref(),
+            Some("test-gemini-key-123")
+        );
+        database.save_ai_notes_api_key(None).expect("clear key");
+        assert!(database.get_ai_notes_api_key().expect("cleared").is_none());
 
         let _ = fs::remove_dir_all(&test_root);
     }

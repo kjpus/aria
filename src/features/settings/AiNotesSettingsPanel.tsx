@@ -1,0 +1,483 @@
+import { useEffect, useState } from 'react';
+import { SectionCard } from '../../components/SectionCard';
+import {
+  clearAiCache,
+  getAiCacheStats,
+  listAiModels,
+  testAiConnection,
+  updateAiNotesSettings,
+} from '../../lib/aria';
+import type {
+  AiModelOption,
+  AiNotesMode,
+  AiNotesSettings,
+  AiNotesTrigger,
+} from '../../types/aria';
+
+type AiNotesSettingsPanelProps = {
+  aiNotes?: AiNotesSettings;
+  isAndroid?: boolean;
+  onAiNotesChange?: (aiNotes: AiNotesSettings) => void;
+};
+
+const DEFAULT_AI_NOTES_SETTINGS: AiNotesSettings = {
+  mode: 'off',
+  trigger: 'on_demand',
+  provider: 'gemini',
+  model: 'gemini-2.5-flash',
+  apiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+  maxOutputTokens: 500,
+  temperature: 0.3,
+  disableThinking: true,
+  customPrompt: '',
+  hasStoredApiKey: false,
+  hasEnvApiKey: false,
+  envVarName: null,
+};
+
+const BUILTIN_MODEL_PRESETS: AiModelOption[] = [
+  { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash (Recommended)' },
+  { id: 'gemini-2.5-flash-lite', displayName: 'Gemini 2.5 Flash-Lite' },
+  { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro' },
+  { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash' },
+];
+
+export function AiNotesSettingsPanel({
+  aiNotes,
+  isAndroid = false,
+  onAiNotesChange,
+}: AiNotesSettingsPanelProps) {
+  const incoming = aiNotes ?? DEFAULT_AI_NOTES_SETTINGS;
+
+  const [draft, setDraft] = useState<AiNotesSettings>(incoming);
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [fetchedModels, setFetchedModels] = useState<AiModelOption[]>([]);
+  const [isLoadingModels, setIsLoadingModels] = useState(false);
+  const [isSaving, setIsSaving] = useState(false);
+  const [isTesting, setIsTesting] = useState(false);
+  const [isClearingCache, setIsClearingCache] = useState(false);
+  const [cacheCount, setCacheCount] = useState<number | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    setDraft(incoming);
+  }, [incoming]);
+
+  useEffect(() => {
+    getAiCacheStats()
+      .then((stats) => setCacheCount(stats.entryCount))
+      .catch(() => setCacheCount(null));
+  }, []);
+
+  const modelOptions = fetchedModels.length > 0 ? fetchedModels : BUILTIN_MODEL_PRESETS;
+  const hasUnsavedChanges =
+    apiKeyInput.trim().length > 0 ||
+    draft.mode !== incoming.mode ||
+    draft.trigger !== incoming.trigger ||
+    draft.model !== incoming.model ||
+    draft.apiBaseUrl !== incoming.apiBaseUrl ||
+    draft.maxOutputTokens !== incoming.maxOutputTokens ||
+    draft.temperature !== incoming.temperature ||
+    draft.disableThinking !== incoming.disableThinking ||
+    draft.customPrompt !== incoming.customPrompt;
+
+  const savedModeLabel =
+    incoming.mode === 'prefer_ai'
+      ? 'Prefer AI'
+      : incoming.mode === 'fallback'
+        ? 'Fallback'
+        : 'Off';
+  const savedTriggerLabel = incoming.trigger === 'auto' ? 'Automatic (3s)' : 'By request';
+
+  const keyStatusText = draft.hasEnvApiKey
+    ? `Active key: ${draft.envVarName ?? 'GEMINI_API_KEY'} (environment) • Saved config: ${savedModeLabel} / ${savedTriggerLabel} / ${incoming.model}`
+    : draft.hasStoredApiKey
+      ? `Active key: ${isAndroid ? 'Encrypted with Android Keystore' : 'Encrypted in local storage'} • Saved config: ${savedModeLabel} / ${savedTriggerLabel} / ${incoming.model}`
+      : isAndroid
+        ? `No API key saved yet. Enter your Gemini API key below (encrypted on device with Android Keystore) • Saved config: ${savedModeLabel}`
+        : `No API key detected (set ARIA_GEMINI_API_KEY or GEMINI_API_KEY, or save an encrypted key below) • Saved config: ${savedModeLabel}`;
+
+  async function persistSettings(
+    nextSettings: AiNotesSettings,
+    options: { apiKey?: string | null; clearApiKey?: boolean; successText?: string } = {},
+  ) {
+    setIsSaving(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const updatedSnapshot = await updateAiNotesSettings({
+        settings: nextSettings,
+        apiKey: options.clearApiKey ? null : options.apiKey ?? null,
+        clearApiKey: Boolean(options.clearApiKey),
+      });
+      const saved = updatedSnapshot.aiNotes ?? nextSettings;
+      setDraft(saved);
+      onAiNotesChange?.(saved);
+      if (options.apiKey || options.clearApiKey) {
+        setApiKeyInput('');
+      }
+      setStatusMessage(
+        options.successText ??
+          (options.clearApiKey
+            ? 'Saved API key cleared.'
+            : 'AI composition notes settings saved.'),
+      );
+    } catch (err) {
+      setErrorMessage(String(err));
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  async function handleSave(clearApiKey = false) {
+    await persistSettings(draft, {
+      apiKey: clearApiKey ? null : apiKeyInput.trim() || null,
+      clearApiKey,
+    });
+  }
+
+  async function handleFetchModels() {
+    setIsLoadingModels(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const models = await listAiModels(draft, apiKeyInput.trim() || null);
+      setFetchedModels(models);
+      setStatusMessage(`Loaded ${models.length} text-generation models from Gemini API.`);
+    } catch (err) {
+      setErrorMessage(String(err));
+    } finally {
+      setIsLoadingModels(false);
+    }
+  }
+
+  async function handleTestConnection() {
+    setIsTesting(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const reply = await testAiConnection(draft, apiKeyInput.trim() || null);
+      setStatusMessage(reply);
+    } catch (err) {
+      setErrorMessage(String(err));
+    } finally {
+      setIsTesting(false);
+    }
+  }
+
+  async function handleClearCache() {
+    setIsClearingCache(true);
+    setErrorMessage(null);
+    setStatusMessage(null);
+    try {
+      const stats = await clearAiCache();
+      setCacheCount(stats.entryCount);
+      setStatusMessage('Cleared cached AI composition notes.');
+    } catch (err) {
+      setErrorMessage(String(err));
+    } finally {
+      setIsClearingCache(false);
+    }
+  }
+
+  return (
+    <SectionCard
+      eyebrow="Notes & Context"
+      title="AI Composition Notes (Optional)"
+      actions={
+        <div className="inline-actions">
+          <button
+            className="ghost-button"
+            disabled={isTesting}
+            onClick={() => void handleTestConnection()}
+            type="button"
+          >
+            {isTesting ? 'Testing…' : 'Test Connection'}
+          </button>
+          <button
+            disabled={isSaving}
+            onClick={() => void handleSave(false)}
+            type="button"
+          >
+            {isSaving ? 'Saving…' : hasUnsavedChanges ? 'Save AI Settings *' : 'Save AI Settings'}
+          </button>
+        </div>
+      }
+    >
+      <p className="panel-copy">
+        Optionally generate concise, structured program notes for classical compositions with
+        Google Gemini. Artist and composer biographies always remain powered by Wikipedia and
+        MusicBrainz. Generated composition notes are cached permanently per work in SQLite.
+      </p>
+
+      <div className="device-chip">
+        <strong>
+          {isAndroid
+            ? 'API Key (Encrypted with Android Keystore)'
+            : 'API Key Source (Environment First, Then Encrypted Local Storage)'}
+        </strong>
+        <span>{keyStatusText}</span>
+      </div>
+
+      {statusMessage ? <p className="ai-settings__status">{statusMessage}</p> : null}
+      {errorMessage ? <p className="ai-settings__error">{errorMessage}</p> : null}
+
+      <div className="ai-settings__grid">
+        <div className="field-stack">
+          <label className="field-label" htmlFor="ai-notes-mode">
+            Composition AI Mode
+          </label>
+          <select
+            id="ai-notes-mode"
+            onChange={(event) => {
+              const next = {
+                ...draft,
+                mode: event.target.value as AiNotesMode,
+              };
+              setDraft(next);
+              void persistSettings(next, {
+                apiKey: apiKeyInput.trim() || null,
+                successText: 'AI mode updated.',
+              });
+            }}
+            value={draft.mode}
+          >
+            <option value="off">Off (Wikipedia &amp; MusicBrainz only)</option>
+            <option value="fallback">Fallback when Wikipedia/MusicBrainz has no match</option>
+            <option value="prefer_ai">Prefer AI for compositions (with Wiki toggle)</option>
+          </select>
+        </div>
+
+        <div className="field-stack">
+          <label className="field-label" htmlFor="ai-notes-trigger">
+            Triggering
+          </label>
+          <select
+            id="ai-notes-trigger"
+            onChange={(event) => {
+              const next = {
+                ...draft,
+                trigger: event.target.value as AiNotesTrigger,
+              };
+              setDraft(next);
+              void persistSettings(next, {
+                apiKey: apiKeyInput.trim() || null,
+                successText: 'AI triggering updated.',
+              });
+            }}
+            value={draft.trigger}
+          >
+            <option value="on_demand">By request (click Generate AI Notes)</option>
+            <option value="auto">Automatic (after 3s on track; cached works load instantly)</option>
+          </select>
+        </div>
+
+        <div className="field-stack">
+          <label className="field-label" htmlFor="ai-notes-model">
+            Gemini Model ID (editable for newer models)
+          </label>
+          <div className="ai-settings__model-row">
+            <input
+              id="ai-notes-model"
+              list="aria-gemini-model-presets"
+              onChange={(event) =>
+                setDraft((prev) => ({ ...prev, model: event.target.value }))
+              }
+              placeholder="e.g. gemini-2.5-flash or gemini-3-flash"
+              type="text"
+              value={draft.model}
+            />
+            <datalist id="aria-gemini-model-presets">
+              {modelOptions.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.displayName}
+                </option>
+              ))}
+            </datalist>
+            <button
+              className="ghost-button"
+              disabled={isLoadingModels}
+              onClick={() => void handleFetchModels()}
+              type="button"
+            >
+              {isLoadingModels ? 'Loading…' : 'Fetch Models'}
+            </button>
+          </div>
+          <select
+            aria-label="Choose a model preset"
+            onChange={(event) => {
+              if (event.target.value) {
+                const next = { ...draft, model: event.target.value };
+                setDraft(next);
+                void persistSettings(next, {
+                  apiKey: apiKeyInput.trim() || null,
+                  successText: `Model set to ${event.target.value}.`,
+                });
+              }
+            }}
+            value={modelOptions.some((m) => m.id === draft.model) ? draft.model : ''}
+          >
+            <option value="">Quick-pick a model (or type any ID above)…</option>
+            {modelOptions.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.displayName} ({option.id})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="field-stack">
+          <label className="field-label" htmlFor="ai-notes-api-key">
+            {isAndroid
+              ? 'Gemini API Key (encrypted with Android Keystore)'
+              : 'Fallback API Key (encrypted locally if env var is unset)'}
+          </label>
+          <div className="ai-settings__model-row">
+            <input
+              autoComplete="off"
+              id="ai-notes-api-key"
+              onChange={(event) => setApiKeyInput(event.target.value)}
+              placeholder={
+                draft.hasStoredApiKey
+                  ? 'Encrypted key saved — leave blank to keep'
+                  : isAndroid
+                    ? 'Paste Gemini API key'
+                    : 'Paste Gemini API key (optional if env var is set)'
+              }
+              type="password"
+              value={apiKeyInput}
+            />
+            {draft.hasStoredApiKey ? (
+              <button
+                className="ghost-button"
+                disabled={isSaving}
+                onClick={() => void handleSave(true)}
+                type="button"
+              >
+                Clear Key
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="field-stack">
+          <label className="field-label" htmlFor="ai-notes-max-tokens">
+            Max Output Tokens ({draft.maxOutputTokens})
+          </label>
+          <input
+            id="ai-notes-max-tokens"
+            max={1500}
+            min={200}
+            onChange={(event) => {
+              const parsed = parseInt(event.target.value, 10);
+              setDraft((prev) => ({
+                ...prev,
+                maxOutputTokens: Number.isFinite(parsed) ? parsed : 500,
+              }));
+            }}
+            step={50}
+            type="number"
+            value={draft.maxOutputTokens}
+          />
+          <span className="ai-settings__hint">
+            Caps response length (recommended: 450–600 tokens for concise ~200-word liner notes).
+          </span>
+        </div>
+
+        <div className="field-stack">
+          <label className="field-label" htmlFor="ai-notes-temperature">
+            Temperature ({draft.temperature.toFixed(1)})
+          </label>
+          <input
+            id="ai-notes-temperature"
+            max={1}
+            min={0}
+            onChange={(event) => {
+              const parsed = parseFloat(event.target.value);
+              setDraft((prev) => ({
+                ...prev,
+                temperature: Number.isFinite(parsed) ? parsed : 0.3,
+              }));
+            }}
+            step={0.1}
+            type="number"
+            value={draft.temperature}
+          />
+          <label className="checkbox-row">
+            <input
+              checked={draft.disableThinking}
+              onChange={(event) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  disableThinking: event.target.checked,
+                }))
+              }
+              type="checkbox"
+            />
+            <span>Disable thinking tokens for faster, lower-cost Flash responses</span>
+          </label>
+        </div>
+      </div>
+
+      <div className="ai-settings__footer-row">
+        <button
+          className="ghost-button"
+          onClick={() => setShowAdvanced((open) => !open)}
+          type="button"
+        >
+          {showAdvanced ? 'Hide Advanced' : 'Advanced Endpoint & Prompt'}
+        </button>
+
+        <div className="inline-actions">
+          <span className="ai-settings__hint">
+            Cached AI works: {cacheCount !== null ? cacheCount : '—'}
+          </span>
+          <button
+            className="ghost-button"
+            disabled={isClearingCache || cacheCount === 0}
+            onClick={() => void handleClearCache()}
+            type="button"
+          >
+            {isClearingCache ? 'Clearing…' : 'Clear AI Cache'}
+          </button>
+        </div>
+      </div>
+
+      {showAdvanced ? (
+        <div className="ai-settings__advanced">
+          <div className="field-stack">
+            <label className="field-label" htmlFor="ai-notes-base-url">
+              Gemini API Base URL
+            </label>
+            <input
+              id="ai-notes-base-url"
+              onChange={(event) =>
+                setDraft((prev) => ({ ...prev, apiBaseUrl: event.target.value }))
+              }
+              placeholder="https://generativelanguage.googleapis.com/v1beta"
+              type="text"
+              value={draft.apiBaseUrl}
+            />
+          </div>
+
+          <div className="field-stack">
+            <label className="field-label" htmlFor="ai-notes-custom-prompt">
+              Additional Prompt Guidance (optional)
+            </label>
+            <textarea
+              id="ai-notes-custom-prompt"
+              onChange={(event) =>
+                setDraft((prev) => ({ ...prev, customPrompt: event.target.value }))
+              }
+              placeholder="e.g. Mention orchestration highlights and historical editions when relevant."
+              rows={2}
+              value={draft.customPrompt}
+            />
+          </div>
+        </div>
+      ) : null}
+    </SectionCard>
+  );
+}

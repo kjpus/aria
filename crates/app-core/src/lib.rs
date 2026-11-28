@@ -9,13 +9,15 @@
 //!   `remote_secrets` before crossing IPC boundaries.
 
 use aria_domain::{
-    AppBootstrap, AppEvent, CatalogRule, FieldExportRequest, LibraryEvent, LibraryFieldMapping,
-    LibrarySnapshot, OutputDeviceSnapshot, PlayTrackRequest, PlaybackEvent, PlaybackPreferences,
-    PlaybackSessionSnapshot, PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistEvent,
-    PlaylistImportPreview, PlaylistSnapshot, PreviewTrack, RemoteBackendType, RemoteEvent,
-    RemotePlaylistTrack, RemoteSyncCompletedEvent, RemoteSyncProgressEvent, RemoteSyncedItem,
-    RemoteTarget, ScannedTrack, SettingsSnapshot, ThemePreference, TrackTableSettings,
-    TrackTagEditRequest, UploadCompletedEvent, UploadFailedItem, UploadProgressEvent,
+    AiCacheStats, AiModelOption, AiNotesSettings, AiNotesSettingsUpdate, AppBootstrap, AppEvent,
+    CatalogRule, ContextLookupRequest, ContextNotesResponse, FieldExportRequest, LibraryEvent,
+    LibraryFieldMapping, LibrarySnapshot, OutputDeviceSnapshot, PlayTrackRequest, PlaybackEvent,
+    PlaybackPreferences, PlaybackSessionSnapshot, PlaybackSnapshot, PlaybackStatus, Playlist,
+    PlaylistEvent, PlaylistImportPreview, PlaylistSnapshot, PreviewTrack, RemoteBackendType,
+    RemoteEvent, RemotePlaylistTrack, RemoteSyncCompletedEvent, RemoteSyncProgressEvent,
+    RemoteSyncedItem, RemoteTarget, ScannedTrack, SettingsSnapshot, ThemePreference,
+    TrackTableSettings, TrackTagEditRequest, UploadCompletedEvent, UploadFailedItem,
+    UploadProgressEvent,
 };
 use aria_library::manifest::{
     album_id_for_track, build_album_manifest_with_path, derive_album_relative_path,
@@ -33,6 +35,7 @@ use aria_remote_storage::{
     RemoteStorageError, StorageStatus, UploadOptions,
 };
 use aria_storage::{AppDatabase, SettingsStore, StorageError};
+pub use aria_storage::register_platform_secret_cipher;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
@@ -60,8 +63,12 @@ pub enum AppCoreError {
 
 pub mod automotive;
 pub use automotive::{AutoItem, AutoNowPlaying};
+mod ai_context;
+mod context;
 mod playlist_import;
 mod remote_secrets;
+
+use context::ContextService;
 
 pub use playlist_import::{fold_for_matching, get_system_default_codepage, PlaylistTrackMatcher};
 #[cfg(test)]
@@ -85,6 +92,7 @@ pub struct AppCore {
     playlists: PlaylistService,
     settings: SettingsStore,
     database: AppDatabase,
+    context: ContextService,
     cache_manager: Arc<RemoteCacheManager>,
     prefetcher: Arc<PlaybackPrefetcher>,
 }
@@ -128,13 +136,17 @@ impl AppCore {
         let initial_library_mappings = persisted.library.field_mappings.clone();
         let initial_library_tracks = persisted.library.tracks.clone();
 
+        let mut initial_settings = persisted.settings;
+        ai_context::hydrate_ai_notes_settings(&database, &mut initial_settings.ai_notes);
+
         let core = Self {
             events,
             library: LibraryService::with_snapshot(persisted.library),
             playback,
             playlists: PlaylistService::with_snapshot(persisted.playlists),
-            settings: SettingsStore::with_snapshot(persisted.settings),
+            settings: SettingsStore::with_snapshot(initial_settings),
             database: database.clone(),
+            context: ContextService::new(database.clone()),
             cache_manager,
             prefetcher,
         };
@@ -167,11 +179,13 @@ impl AppCore {
             .into_iter()
             .map(redact_remote_target_for_ui)
             .collect();
+        let mut settings = self.settings.snapshot().await;
+        ai_context::hydrate_ai_notes_settings(&self.database, &mut settings.ai_notes);
         AppBootstrap {
             library: self.library.snapshot().await,
             playback: self.playback.snapshot().await,
             playlists: self.playlists.snapshot().await,
-            settings: self.settings.snapshot().await,
+            settings,
             remote_targets,
         }
     }
@@ -193,6 +207,68 @@ impl AppCore {
 
     pub async fn playback_snapshot(&self) -> PlaybackSnapshot {
         self.playback.snapshot().await
+    }
+
+    pub async fn fetch_context_notes(
+        &self,
+        request: ContextLookupRequest,
+    ) -> Result<ContextNotesResponse, AppCoreError> {
+        let ai_settings = self.settings.snapshot().await.ai_notes;
+        self.context
+            .fetch_notes(request, &ai_settings)
+            .await
+            .map_err(AppCoreError::Custom)
+    }
+
+    pub async fn update_ai_notes_settings(
+        &self,
+        update: AiNotesSettingsUpdate,
+    ) -> Result<SettingsSnapshot, AppCoreError> {
+        if update.clear_api_key {
+            self.database.save_ai_notes_api_key(None)?;
+        } else if let Some(key) = update.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            self.database.save_ai_notes_api_key(Some(key))?;
+        }
+
+        let mut next = update.settings;
+        ai_context::hydrate_ai_notes_settings(&self.database, &mut next);
+        let snapshot = self.settings.update_ai_notes(next).await;
+        self.database.save_settings_snapshot(&snapshot)?;
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
+        Ok(snapshot)
+    }
+
+    pub async fn list_ai_models(
+        &self,
+        settings: AiNotesSettings,
+        api_key: Option<String>,
+    ) -> Result<Vec<AiModelOption>, AppCoreError> {
+        self.context
+            .list_ai_models(&settings, api_key.as_deref())
+            .await
+            .map_err(AppCoreError::Custom)
+    }
+
+    pub async fn test_ai_connection(
+        &self,
+        settings: AiNotesSettings,
+        api_key: Option<String>,
+    ) -> Result<String, AppCoreError> {
+        self.context
+            .test_ai_connection(&settings, api_key.as_deref())
+            .await
+            .map_err(AppCoreError::Custom)
+    }
+
+    pub fn get_ai_cache_stats(&self) -> Result<AiCacheStats, AppCoreError> {
+        let entry_count = self.database.count_cached_ai_context_notes()?;
+        Ok(AiCacheStats { entry_count })
+    }
+
+    pub fn clear_ai_cache(&self) -> Result<AiCacheStats, AppCoreError> {
+        let _ = self.database.clear_cached_ai_context_notes()?;
+        Ok(AiCacheStats { entry_count: 0 })
     }
 
     pub async fn add_library_root(&self, path: String) -> Result<LibrarySnapshot, AppCoreError> {
@@ -1140,7 +1216,7 @@ impl AppCore {
 
             if let Some(updated_preferences) = refresh.updated_preferences {
                 let settings_snapshot = self.settings.update_playback(updated_preferences).await;
-                self.emit(AppEvent::Settings(settings_snapshot));
+                self.emit(AppEvent::Settings(Box::new(settings_snapshot)));
             }
         }
 
@@ -1149,7 +1225,7 @@ impl AppCore {
 
     pub async fn update_theme(&self, theme: ThemePreference) -> SettingsSnapshot {
         let snapshot = self.settings.update_theme(theme).await;
-        self.emit(AppEvent::Settings(snapshot.clone()));
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
         snapshot
     }
 
@@ -1158,7 +1234,7 @@ impl AppCore {
         track_table: TrackTableSettings,
     ) -> SettingsSnapshot {
         let snapshot = self.settings.update_track_table(track_table).await;
-        self.emit(AppEvent::Settings(snapshot.clone()));
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
         snapshot
     }
 
@@ -1170,7 +1246,7 @@ impl AppCore {
             .settings
             .update_album_track_table(album_track_table)
             .await;
-        self.emit(AppEvent::Settings(snapshot.clone()));
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
         snapshot
     }
 
@@ -1182,7 +1258,7 @@ impl AppCore {
             .settings
             .update_playlist_track_table(playlist_track_table)
             .await;
-        self.emit(AppEvent::Settings(snapshot.clone()));
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
         snapshot
     }
 
@@ -1195,26 +1271,26 @@ impl AppCore {
         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
             playback_snapshot,
         )));
-        self.emit(AppEvent::Settings(settings_snapshot.clone()));
+        self.emit(AppEvent::Settings(Box::new(settings_snapshot.clone())));
         Ok(settings_snapshot)
     }
 
     pub async fn update_auto_sync_on_startup(&self, enabled: bool) -> SettingsSnapshot {
         let snapshot = self.settings.update_auto_sync_on_startup(enabled).await;
-        self.emit(AppEvent::Settings(snapshot.clone()));
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
         snapshot
     }
 
     pub async fn update_remote_storage_only(&self, enabled: bool) -> SettingsSnapshot {
         let snapshot = self.settings.update_remote_storage_only(enabled).await;
-        self.emit(AppEvent::Settings(snapshot.clone()));
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
         snapshot
     }
 
     pub async fn update_logging_settings(&self, settings: aria_domain::LoggingSettings) -> SettingsSnapshot {
         aria_domain::DiagnosticLogger::global().update_settings(settings.clone());
         let snapshot = self.settings.update_logging(settings).await;
-        self.emit(AppEvent::Settings(snapshot.clone()));
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
         snapshot
     }
 
@@ -1517,7 +1593,7 @@ impl AppCore {
                                     {
                                         let settings_snapshot =
                                             settings.update_playback(updated_preferences).await;
-                                        let _ = events.send(AppEvent::Settings(settings_snapshot));
+                                        let _ = events.send(AppEvent::Settings(Box::new(settings_snapshot)));
                                     }
                                 }
                                 Ok(None) => {}

@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 aria-domain = { path = "../domain" }
+base64.workspace = true
 dirs.workspace = true
+ring.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -31,6 +31,7 @@ pub struct AutoNowPlaying {
     pub track_id: Option<String>,
     pub album_id: Option<String>,
     pub artwork_path: Option<String>,
+    pub active_queue_index: Option<usize>,
 }
 
 pub fn first_field<'a>(track: &'a ScannedTrack, key: &str) -> Option<&'a str> {
@@ -432,8 +433,10 @@ impl AppCore {
         self.replace_queue(requests, true).await
     }
 
-    /// Play an entire playlist starting from track 1
-    pub async fn auto_play_playlist(&self, playlist_id: &str) -> Result<PlaybackSnapshot, AppCoreError> {
+    async fn build_playlist_play_requests(
+        &self,
+        playlist_id: &str,
+    ) -> Result<Vec<PlayTrackRequest>, AppCoreError> {
         let playlists = self.playlists.snapshot().await;
         let playlist = playlists
             .playlists
@@ -464,7 +467,247 @@ impl AppCore {
             )));
         }
 
+        Ok(requests)
+    }
+
+    /// Play an entire playlist starting from track 1
+    pub async fn auto_play_playlist(&self, playlist_id: &str) -> Result<PlaybackSnapshot, AppCoreError> {
+        let requests = self.build_playlist_play_requests(playlist_id).await?;
         self.replace_queue(requests, true).await
+    }
+
+    /// Shuffle an entire playlist and start playing from the shuffled first track
+    pub async fn auto_shuffle_playlist(&self, playlist_id: &str) -> Result<PlaybackSnapshot, AppCoreError> {
+        let requests = self.build_playlist_play_requests(playlist_id).await?;
+        self.replace_queue(requests, false).await?;
+        self.shuffle_queue().await;
+        self.play_queue_index(0).await
+    }
+
+    /// Shuffle upcoming tracks in the current queue (and start playing if stopped)
+    pub async fn auto_shuffle_queue(&self) -> Result<PlaybackSnapshot, AppCoreError> {
+        let before = self.playback.snapshot().await;
+        let snapshot = self.shuffle_queue().await;
+        if before.current_track.is_none() && !snapshot.queue.is_empty() {
+            return self.play_queue_index(0).await;
+        }
+        Ok(snapshot)
+    }
+
+    /// Restore the current queue's original unshuffled order
+    pub async fn auto_restore_queue_order(&self) -> PlaybackSnapshot {
+        self.restore_queue_order().await
+    }
+
+    /// Get the most recently played item for Android Auto playback resumption (`EXTRA_RECENT`).
+    pub async fn auto_get_recent(&self) -> Vec<AutoItem> {
+        let snapshot = self.playback.snapshot().await;
+        let library = self.library.snapshot().await;
+        let art_map: HashMap<&str, &str> = library
+            .tracks
+            .iter()
+            .filter_map(|t| t.album_art_path.as_deref().map(|p| (t.id.as_str(), p)))
+            .collect();
+
+        if let Some(current) = snapshot.current_track {
+            let queue_idx = snapshot
+                .queue
+                .iter()
+                .position(|q| q.id == current.id)
+                .unwrap_or(0);
+            let artwork_path = art_map.get(current.id.as_str()).map(|s| s.to_string());
+            return vec![AutoItem {
+                id: format!("queue:{queue_idx}"),
+                title: current.title,
+                subtitle: current.subtitle,
+                duration_ms: current.duration_ms,
+                is_playable: true,
+                is_browsable: false,
+                artwork_path,
+            }];
+        }
+
+        if let Some(first) = snapshot.queue.into_iter().next() {
+            let artwork_path = art_map.get(first.id.as_str()).map(|s| s.to_string());
+            return vec![AutoItem {
+                id: "queue:0".into(),
+                title: first.title,
+                subtitle: first.subtitle,
+                duration_ms: first.duration_ms,
+                is_playable: true,
+                is_browsable: false,
+                artwork_path,
+            }];
+        }
+
+        let groups = group_library_albums(&library.tracks);
+        if let Some(first_album) = groups.into_iter().next() {
+            if let Some(first_track) = first_album.tracks.into_iter().next() {
+                return vec![AutoItem {
+                    id: format!("track:{}:album:{}", first_track.id, first_album.id),
+                    title: track_display_title(&first_track),
+                    subtitle: track_display_subtitle(&first_track),
+                    duration_ms: first_track.audio.duration_ms,
+                    is_playable: true,
+                    is_browsable: false,
+                    artwork_path: first_track.album_art_path.or(first_album.artwork_path),
+                }];
+            }
+        }
+
+        Vec::new()
+    }
+
+    /// Search across composers, albums, playlists, and tracks for Android Auto `onSearch`.
+    pub async fn auto_search(&self, query: &str) -> Vec<AutoItem> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let q_lower = trimmed.to_lowercase();
+        let library = self.library.snapshot().await;
+        let playlists_snapshot = self.playlists.snapshot().await;
+        let groups = group_library_albums(&library.tracks);
+        let mut results: Vec<AutoItem> = Vec::new();
+        const MAX_RESULTS: usize = 40;
+
+        // 1. Matching playlists
+        let track_art: HashMap<&str, &str> = library
+            .tracks
+            .iter()
+            .filter_map(|t| t.album_art_path.as_deref().map(|p| (t.id.as_str(), p)))
+            .collect();
+        for pl in &playlists_snapshot.playlists {
+            if results.len() >= MAX_RESULTS {
+                break;
+            }
+            if pl.name.to_lowercase().contains(&q_lower) {
+                let first_art = pl
+                    .track_ids
+                    .iter()
+                    .find_map(|tid| track_art.get(tid.as_str()).map(|s| s.to_string()));
+                results.push(AutoItem {
+                    id: format!("playlist:{}", pl.id),
+                    title: pl.name.clone(),
+                    subtitle: format!("Playlist • {} tracks", pl.track_ids.len()),
+                    duration_ms: 0,
+                    is_playable: true,
+                    is_browsable: true,
+                    artwork_path: first_art,
+                });
+            }
+        }
+
+        // 2. Matching albums (by title, composer, or credits)
+        for grp in &groups {
+            if results.len() >= MAX_RESULTS {
+                break;
+            }
+            if grp.title.to_lowercase().contains(&q_lower)
+                || grp.composer.to_lowercase().contains(&q_lower)
+                || grp.credit.to_lowercase().contains(&q_lower)
+            {
+                let mut sub = grp.composer.clone();
+                if !grp.credit.is_empty() {
+                    if !sub.is_empty() {
+                        sub.push_str(" • ");
+                    }
+                    sub.push_str(&grp.credit);
+                }
+                if sub.is_empty() {
+                    sub = format!("{} tracks", grp.tracks.len());
+                }
+                results.push(AutoItem {
+                    id: format!("album:{}", grp.id),
+                    title: grp.title.clone(),
+                    subtitle: sub,
+                    duration_ms: grp.total_duration_ms,
+                    is_playable: true,
+                    is_browsable: true,
+                    artwork_path: grp.artwork_path.clone(),
+                });
+            }
+        }
+
+        // 3. Matching tracks (by title, work, movement, or performer credits)
+        for grp in &groups {
+            if results.len() >= MAX_RESULTS {
+                break;
+            }
+            for track in &grp.tracks {
+                if results.len() >= MAX_RESULTS {
+                    break;
+                }
+                let title = track_display_title(track);
+                let subtitle = track_display_subtitle(track);
+                let work = first_field(track, "work").unwrap_or_default();
+                if title.to_lowercase().contains(&q_lower)
+                    || subtitle.to_lowercase().contains(&q_lower)
+                    || (!work.is_empty() && work.to_lowercase().contains(&q_lower))
+                {
+                    results.push(AutoItem {
+                        id: format!("track:{}:album:{}", track.id, grp.id),
+                        title,
+                        subtitle,
+                        duration_ms: track.audio.duration_ms,
+                        is_playable: true,
+                        is_browsable: false,
+                        artwork_path: track.album_art_path.clone().or_else(|| grp.artwork_path.clone()),
+                    });
+                }
+            }
+        }
+
+        results
+    }
+
+    /// Play a specific track within a playlist, queuing the whole playlist and starting at that track.
+    pub async fn auto_play_playlist_track(
+        &self,
+        playlist_id: &str,
+        track_id: &str,
+    ) -> Result<PlaybackSnapshot, AppCoreError> {
+        let playlists = self.playlists.snapshot().await;
+        let playlist = playlists
+            .playlists
+            .into_iter()
+            .find(|p| p.id == playlist_id)
+            .ok_or_else(|| {
+                AppCoreError::Playback(aria_playback::PlaybackError::Output(format!(
+                    "Playlist not found: {playlist_id}"
+                )))
+            })?;
+
+        let library = self.library.snapshot().await;
+        let track_map: HashMap<&str, &ScannedTrack> = library
+            .tracks
+            .iter()
+            .map(|t| (t.id.as_str(), t))
+            .collect();
+
+        let tracks: Vec<&ScannedTrack> = playlist
+            .track_ids
+            .iter()
+            .filter_map(|tid| track_map.get(tid.as_str()).copied())
+            .collect();
+
+        if tracks.is_empty() {
+            return Err(AppCoreError::Playback(aria_playback::PlaybackError::Output(
+                format!("Playlist is empty: {playlist_id}"),
+            )));
+        }
+
+        let initial_idx = tracks
+            .iter()
+            .position(|t| t.id == track_id)
+            .unwrap_or(0);
+        let requests: Vec<PlayTrackRequest> = tracks.into_iter().map(create_play_request).collect();
+        if initial_idx == 0 {
+            self.replace_queue(requests, true).await
+        } else {
+            self.replace_queue(requests, false).await?;
+            self.play_queue_index(initial_idx).await
+        }
     }
 
     /// Play a specific track, optionally providing the album context so that the entire album is queued
@@ -518,6 +761,14 @@ impl AppCore {
         }
 
         let q_lower = trimmed.to_lowercase();
+        let playlists = self.playlists.snapshot().await;
+        // 0. Try matching playlist name
+        for pl in &playlists.playlists {
+            if pl.name.to_lowercase().contains(&q_lower) && !pl.track_ids.is_empty() {
+                return self.auto_play_playlist(&pl.id).await;
+            }
+        }
+
         let library = self.library.snapshot().await;
         let groups = group_library_albums(&library.tracks);
 
@@ -528,19 +779,25 @@ impl AppCore {
             }
         }
 
-        // 2. Try matching album title
+        // 2. Try matching album title or performer/conductor/ensemble credits
         for grp in &groups {
-            if grp.title.to_lowercase().contains(&q_lower) {
+            if grp.title.to_lowercase().contains(&q_lower)
+                || grp.credit.to_lowercase().contains(&q_lower)
+            {
                 return self.auto_play_album(&grp.id).await;
             }
         }
 
-        // 3. Try matching track title or work
+        // 3. Try matching track title, work, or subtitle
         for grp in &groups {
             for (idx, track) in grp.tracks.iter().enumerate() {
                 let title = track_display_title(track).to_lowercase();
+                let subtitle = track_display_subtitle(track).to_lowercase();
                 let work = first_field(track, "work").unwrap_or_default().to_lowercase();
-                if title.contains(&q_lower) || (!work.is_empty() && work.contains(&q_lower)) {
+                if title.contains(&q_lower)
+                    || subtitle.contains(&q_lower)
+                    || (!work.is_empty() && work.contains(&q_lower))
+                {
                     let requests: Vec<PlayTrackRequest> =
                         grp.tracks.iter().map(create_play_request).collect();
                     if idx == 0 {
@@ -562,6 +819,10 @@ impl AppCore {
         let snapshot = self.playback.snapshot().await;
         let current = snapshot.current_track?;
         let is_playing = snapshot.status == aria_domain::PlaybackStatus::Playing;
+        let active_queue_index = snapshot
+            .queue
+            .iter()
+            .position(|q| q.id == current.id);
 
         let library = self.library.snapshot().await;
         let track_info = library.tracks.iter().find(|t| t.id == current.id);
@@ -595,6 +856,7 @@ impl AppCore {
             track_id: Some(current.id),
             album_id,
             artwork_path,
+            active_queue_index,
         })
     }
 }
@@ -673,5 +935,24 @@ mod tests {
 
         let subtitle = track_display_subtitle(&track);
         assert_eq!(subtitle, "Ludwig van Beethoven • Herbert von Karajan / Berliner Philharmoniker");
+    }
+
+    #[test]
+    fn test_auto_now_playing_serializes_active_queue_index() {
+        let info = AutoNowPlaying {
+            title: "I. Allegro".into(),
+            artist: "Beethoven • Karajan".into(),
+            album: "Symphony No. 5".into(),
+            spec: "FLAC 96kHz / 24-bit".into(),
+            position_ms: 12000,
+            duration_ms: 450000,
+            is_playing: true,
+            track_id: Some("t1".into()),
+            album_id: Some("alb1".into()),
+            artwork_path: Some("/art/b5.jpg".into()),
+            active_queue_index: Some(2),
+        };
+        let json = serde_json::to_string(&info).expect("serialize AutoNowPlaying");
+        assert!(json.contains("\"activeQueueIndex\":2"));
     }
 }

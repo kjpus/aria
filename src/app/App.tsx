@@ -1955,6 +1955,7 @@ export function App() {
 
             {activePane === 'player' ? (
               <PlayerPane
+                aiNotesSettings={bootstrap.settings.aiNotes}
                 currentTrack={currentTrackDetails}
                 isMobile={isAndroidPlatform}
                 mappings={bootstrap.library.fieldMappings}
@@ -2070,6 +2071,17 @@ export function App() {
                 selectedMappingFormat={selectedMappingFormat}
                 settings={bootstrap.settings}
                 uiPrefs={uiPrefs}
+                isAndroid={isAndroidPlatform}
+                onAiNotesSettingsChange={(aiNotes) =>
+                  setBootstrap((current) =>
+                    current
+                      ? {
+                          ...current,
+                          settings: { ...current.settings, aiNotes },
+                        }
+                      : current
+                  )
+                }
                 onLoggingSettingsChange={(logging) =>
                   setBootstrap((current) =>
                     current
