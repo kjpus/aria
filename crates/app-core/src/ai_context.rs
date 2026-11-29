@@ -27,10 +27,12 @@ const MAX_PARAGRAPH_CHARS: usize = 900;
 const MAX_FACTS: usize = 5;
 
 const COMPOSITION_SYSTEM_PROMPT: &str = "\
-You are a concise classical music program-note writer for a desktop music player. \
-Write accurate, engaging liner notes for the requested composition in plain text (no markdown, no bullet symbols, no headings). \
+You are a concise classical musicologist writing program notes for a music player. \
+Always surface four pillars clearly and accurately: (1) musical form and structure, (2) key and tonality, \
+(3) principal themes and motivic development, and (4) historical background. \
+Write in plain prose (no markdown, no bullet symbols, no headings inside field values). \
 Be strictly factual: if you are unsure of a specific year, premiere, key, or catalog number, omit it rather than guessing. \
-Keep the entire response brief and scannable (roughly 150 to 220 words total across overview and listeningGuide).";
+Keep the entire analysis tight and scannable (roughly 170 to 230 words total across formAndTonality, themes, and historicalBackground).";
 
 pub fn detect_env_gemini_api_key() -> Option<(String, &'static str)> {
     for var_name in ["ARIA_GEMINI_API_KEY", "GEMINI_API_KEY"] {
@@ -206,11 +208,20 @@ pub async fn fetch_ai_composition_notes(
     let parsed = parse_structured_composition_note(&raw_text, &cleaned_work)?;
 
     let mut summary_parts = Vec::new();
-    if !parsed.overview.is_empty() {
-        summary_parts.push(parsed.overview);
+    if !parsed.form_and_tonality.is_empty() {
+        summary_parts.push(format_labeled_section(
+            "Form & Tonality",
+            &parsed.form_and_tonality,
+        ));
     }
-    if !parsed.listening_guide.is_empty() {
-        summary_parts.push(parsed.listening_guide);
+    if !parsed.themes.is_empty() {
+        summary_parts.push(format_labeled_section("Themes", &parsed.themes));
+    }
+    if !parsed.historical_background.is_empty() {
+        summary_parts.push(format_labeled_section(
+            "Historical Background",
+            &parsed.historical_background,
+        ));
     }
     let summary = if summary_parts.is_empty() {
         None
@@ -467,10 +478,11 @@ fn build_composition_user_prompt(request: &ContextLookupRequest, cleaned_work: &
 
     lines.push(String::new());
     lines.push(
-        "Return JSON with: title (canonical work title), subtitle (one short line describing genre/key/year), \
-facts (up to 5 concise {label, value} pairs such as Composed, Key, Form, Instrumentation, Premiere), \
-overview (70-100 words on historical context and significance), \
-and listeningGuide (70-100 words on musical character, structure, and themes)."
+        "Return JSON with: title (canonical work title), subtitle (one short line naming genre, key/tonality, and composition year), \
+facts (up to 5 concise {label, value} pairs prioritizing Form, Key / Tonality, Composed, Instrumentation, and Premiere — omit any uncertain item), \
+formAndTonality (55-75 words detailing the overall form and movement structure, home key, tonal plan across sections or movements, and notable harmonic shifts), \
+themes (55-75 words identifying the main melodic themes or motifs, their character and contrast, and how they develop or return), \
+and historicalBackground (55-75 words on when and why the work was composed, biographical or cultural context, premiere or dedication, and significance)."
             .to_string(),
     );
 
@@ -507,10 +519,11 @@ fn build_gemini_request_body(
                         "required": ["label", "value"]
                     }
                 },
-                "overview": { "type": "STRING" },
-                "listeningGuide": { "type": "STRING" }
+                "formAndTonality": { "type": "STRING" },
+                "themes": { "type": "STRING" },
+                "historicalBackground": { "type": "STRING" }
             },
-            "required": ["title", "overview", "listeningGuide"]
+            "required": ["title", "formAndTonality", "themes", "historicalBackground"]
         });
     }
 
@@ -585,8 +598,9 @@ struct ParsedCompositionNote {
     title: String,
     subtitle: Option<String>,
     facts: Vec<ContextFact>,
-    overview: String,
-    listening_guide: String,
+    form_and_tonality: String,
+    themes: String,
+    historical_background: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -599,9 +613,29 @@ struct RawAiCompositionJson {
     #[serde(default)]
     facts: Vec<ContextFact>,
     #[serde(default)]
+    form_and_tonality: Option<String>,
+    #[serde(default)]
+    themes: Option<String>,
+    #[serde(default)]
+    historical_background: Option<String>,
+    // Legacy field fallbacks in case a custom model ignores schema property names.
+    #[serde(default)]
     overview: Option<String>,
     #[serde(default)]
     listening_guide: Option<String>,
+}
+
+fn format_labeled_section(label: &str, body: &str) -> String {
+    let trimmed = body.trim();
+    let lower = trimmed.to_lowercase();
+    let prefix = format!("{}:", label.to_lowercase());
+    if lower.starts_with(&prefix) {
+        let rest = trimmed[prefix.len()..].trim();
+        if !rest.is_empty() {
+            return format!("{label}: {rest}");
+        }
+    }
+    format!("{label}: {trimmed}")
 }
 
 fn parse_structured_composition_note(
@@ -642,17 +676,29 @@ fn parse_structured_composition_note(
         .take(MAX_FACTS)
         .collect();
 
-    let overview = parsed
-        .overview
+    let form_and_tonality = parsed
+        .form_and_tonality
         .as_deref()
         .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(s, MAX_PARAGRAPH_CHARS))
         .unwrap_or_default();
 
-    let listening_guide = parsed
-        .listening_guide
+    let themes = parsed
+        .themes
         .as_deref()
+        .or(parsed.listening_guide.as_deref())
         .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(s, MAX_PARAGRAPH_CHARS))
+        .unwrap_or_default();
+
+    let historical_background = parsed
+        .historical_background
+        .as_deref()
+        .or(parsed.overview.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(|s| truncate_chars(s, MAX_PARAGRAPH_CHARS))
         .unwrap_or_default();
 
@@ -660,8 +706,9 @@ fn parse_structured_composition_note(
         title,
         subtitle,
         facts,
-        overview,
-        listening_guide,
+        form_and_tonality,
+        themes,
+        historical_background,
     })
 }
 
@@ -830,25 +877,31 @@ mod tests {
         let fenced = r#"```json
 {
   "title": "Symphony No. 1 in C minor, WAB 101",
-  "subtitle": "Romantic symphony by Anton Bruckner (1865–1866)",
+  "subtitle": "Romantic symphony in C minor by Anton Bruckner (1865–1866)",
   "facts": [
-    {"label": "Composed", "value": "1865–1866 (Linz version)"},
-    {"label": "Key", "value": "C minor"},
     {"label": "Form", "value": "Four-movement symphony"},
+    {"label": "Key / Tonality", "value": "C minor (closing in C major)"},
+    {"label": "Composed", "value": "1865–1866 (Linz version)"},
+    {"label": "Instrumentation", "value": "Full Romantic orchestra"},
     {"label": "Premiere", "value": "9 May 1868, Linz"},
-    {"label": "Catalog", "value": "WAB 101"},
     {"label": "Extra", "value": "Should be truncated past 5 facts"}
   ],
-  "overview": "Completed in Linz, Bruckner called this work his 'saucy little maid.'",
-  "listeningGuide": "Opens with a march-like C minor theme driven by energetic string figuration."
+  "formAndTonality": "Cast in four movements opening in C minor with a sonata-allegro first movement and culminating in a triumphant C major finale.",
+  "themes": "Opens with a march-like C minor theme driven by energetic string figuration that contrasts with a lyrical song-like second group.",
+  "historicalBackground": "Completed in Linz, Bruckner affectionately called this work his 'saucy little maid.'"
 }
 ```"#;
 
         let note = parse_structured_composition_note(fenced, "Fallback").expect("parse");
         assert_eq!(note.title, "Symphony No. 1 in C minor, WAB 101");
         assert_eq!(note.facts.len(), 5);
-        assert!(note.overview.contains("saucy little maid"));
-        assert!(note.listening_guide.contains("march-like"));
+        assert!(note.form_and_tonality.contains("C minor"));
+        assert!(note.themes.contains("march-like"));
+        assert!(note.historical_background.contains("saucy little maid"));
+        assert_eq!(
+            format_labeled_section("Themes", "Themes: Bold motif"),
+            "Themes: Bold motif"
+        );
     }
 
     #[test]

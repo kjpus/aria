@@ -892,11 +892,26 @@ export function PlayerPane({
                           .split(/\n+/)
                           .map((p) => p.trim())
                           .filter(Boolean)
-                          .map((paragraph, index) => (
-                            <p className="player-pane__note-text" key={index}>
-                              {paragraph}
-                            </p>
-                          ))}
+                          .map((paragraph, index) => {
+                            const sectionMatch = paragraph.match(
+                              /^(Form & Tonality|Themes|Historical Background):\s*(.+)$/i,
+                            );
+                            if (sectionMatch) {
+                              return (
+                                <p className="player-pane__note-text" key={index}>
+                                  <span className="player-pane__note-section-label">
+                                    {sectionMatch[1]}
+                                  </span>
+                                  {sectionMatch[2]}
+                                </p>
+                              );
+                            }
+                            return (
+                              <p className="player-pane__note-text" key={index}>
+                                {paragraph}
+                              </p>
+                            );
+                          })}
                       </div>
                     )}
                   </>

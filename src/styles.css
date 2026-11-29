@@ -2358,6 +2358,16 @@ button:disabled {
   color: var(--text);
 }
 
+.player-pane__note-section-label {
+  display: inline-block;
+  margin-right: 0.45rem;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
 .player-pane__note-placeholder {
   margin: 0;
   font-size: 0.88rem;
