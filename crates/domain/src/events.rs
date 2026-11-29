@@ -94,6 +94,8 @@ pub struct UploadCompletedEvent {
     pub new_tracks_count: usize,
     #[serde(default)]
     pub already_synced_tracks_count: usize,
+    #[serde(default)]
+    pub metadata_updated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

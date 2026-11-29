@@ -6,7 +6,7 @@
 //! 3. Wikidata API (QID -> English Wikipedia title bridge)
 //! 4. English Wikipedia MediaWiki API (intro extract, short description, thumbnail, canonical URL)
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aria_domain::{
@@ -20,7 +20,7 @@ use deunicode::deunicode;
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use url::Url;
 
 const USER_AGENT: &str = "AriaClassicalPlayer/0.5.0 (https://github.com/aria-player/aria)";
@@ -30,12 +30,67 @@ const MUSICBRAINZ_MIN_INTERVAL: Duration = Duration::from_millis(1050);
 const FOUND_CACHE_TTL_DAYS: i64 = 30;
 const NOT_FOUND_CACHE_TTL_HOURS: i64 = 24;
 const MAX_THUMBNAIL_BYTES: usize = 256 * 1024;
+pub const CONTEXT_CANCELLED_ERROR: &str = "Context lookup cancelled.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextCancelSlot {
+    Composition,
+    Artist,
+    All,
+}
+
+struct ActiveLookupHandle {
+    generation: u64,
+    cancel_tx: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct ActiveLookupSlots {
+    next_generation: u64,
+    composition: Option<ActiveLookupHandle>,
+    artist: Option<ActiveLookupHandle>,
+}
+
+struct SlotGuard {
+    slots: Arc<StdMutex<ActiveLookupSlots>>,
+    is_composition: bool,
+    generation: u64,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slots.lock() {
+            let slot = if self.is_composition {
+                &mut guard.composition
+            } else {
+                &mut guard.artist
+            };
+            if slot.as_ref().is_some_and(|h| h.generation == self.generation) {
+                *slot = None;
+            }
+        }
+    }
+}
+
+async fn wait_for_cancel(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    // Sender dropped without signalling; keep pending so normal completion wins.
+    std::future::pending::<()>().await;
+}
 
 #[derive(Clone)]
 pub struct ContextService {
     client: Client,
     database: AppDatabase,
     mb_last_request: Arc<Mutex<Option<Instant>>>,
+    active_slots: Arc<StdMutex<ActiveLookupSlots>>,
 }
 
 impl ContextService {
@@ -59,10 +114,88 @@ impl ContextService {
             client,
             database,
             mb_last_request: Arc::new(Mutex::new(None)),
+            active_slots: Arc::new(StdMutex::new(ActiveLookupSlots::default())),
+        }
+    }
+
+    fn begin_slot(&self, is_composition: bool) -> (watch::Receiver<bool>, SlotGuard) {
+        let (tx, rx) = watch::channel(false);
+        let generation = {
+            let mut guard = self
+                .active_slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.next_generation = guard.next_generation.wrapping_add(1);
+            let generation = guard.next_generation;
+            let slot = if is_composition {
+                &mut guard.composition
+            } else {
+                &mut guard.artist
+            };
+            if let Some(previous) = slot.replace(ActiveLookupHandle {
+                generation,
+                cancel_tx: tx,
+            }) {
+                let _ = previous.cancel_tx.send(true);
+            }
+            generation
+        };
+        (
+            rx,
+            SlotGuard {
+                slots: Arc::clone(&self.active_slots),
+                is_composition,
+                generation,
+            },
+        )
+    }
+
+    pub fn cancel_in_flight(&self, slot: ContextCancelSlot) {
+        let mut guard = self
+            .active_slots
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(slot, ContextCancelSlot::Composition | ContextCancelSlot::All) {
+            if let Some(prev) = guard.composition.take() {
+                let _ = prev.cancel_tx.send(true);
+            }
+        }
+        if matches!(slot, ContextCancelSlot::Artist | ContextCancelSlot::All) {
+            if let Some(prev) = guard.artist.take() {
+                let _ = prev.cancel_tx.send(true);
+            }
         }
     }
 
     pub async fn fetch_notes(
+        &self,
+        request: ContextLookupRequest,
+        ai_settings: &AiNotesSettings,
+    ) -> Result<ContextNotesResponse, String> {
+        let is_composition = request.kind.is_composition();
+        let title_for_log = request.title.trim().to_string();
+        let (mut cancel_rx, _guard) = self.begin_slot(is_composition);
+
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                log_diagnostic(
+                    DiagnosticSubsystem::General,
+                    DiagnosticLogLevel::Debug,
+                    format!(
+                        "Cancelled in-flight {} context lookup for '{}'",
+                        if is_composition { "composition" } else { "artist" },
+                        title_for_log
+                    ),
+                    None,
+                );
+                Err(CONTEXT_CANCELLED_ERROR.to_string())
+            }
+            res = self.fetch_notes_inner(request, ai_settings) => res,
+        }
+    }
+
+    async fn fetch_notes_inner(
         &self,
         request: ContextLookupRequest,
         ai_settings: &AiNotesSettings,
@@ -2469,5 +2602,43 @@ mod tests {
             normalize_artist_name("Johann Strauss, Jr."),
             "Johann Strauss, Jr."
         );
+    }
+
+    #[tokio::test]
+    async fn slot_cancellation_aborts_previous_same_slot_without_affecting_other_slot() {
+        let db_path = std::env::temp_dir().join(format!(
+            "aria-context-cancel-test-{}.sqlite",
+            std::process::id()
+        ));
+        let db = AppDatabase::at(&db_path).expect("temp db");
+        let service = ContextService::new(db);
+
+        let (mut comp_rx_1, comp_guard_1) = service.begin_slot(true);
+        let (artist_rx_1, _artist_guard_1) = service.begin_slot(false);
+
+        // Starting a second composition lookup cancels the first composition lookup,
+        // while leaving the active artist lookup untouched.
+        let (comp_rx_2, comp_guard_2) = service.begin_slot(true);
+        assert!(*comp_rx_1.borrow());
+        assert!(!*artist_rx_1.borrow());
+        assert!(!*comp_rx_2.borrow());
+
+        // Dropping the superseded guard must NOT clear the newer active composition slot.
+        drop(comp_guard_1);
+        service.cancel_in_flight(ContextCancelSlot::Composition);
+        assert!(*comp_rx_2.borrow());
+        assert!(!*artist_rx_1.borrow());
+        drop(comp_guard_2);
+
+        // Cancelling All cancels the remaining artist lookup.
+        service.cancel_in_flight(ContextCancelSlot::All);
+        assert!(*artist_rx_1.borrow());
+
+        // Verify wait_for_cancel resolves immediately once signalled.
+        tokio::time::timeout(Duration::from_millis(50), wait_for_cancel(&mut comp_rx_1))
+            .await
+            .expect("cancelled receiver should wake immediately");
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

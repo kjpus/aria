@@ -179,6 +179,33 @@ impl LibraryService {
 
     pub async fn merge_remote_tracks(&self, remote_tracks: Vec<ScannedTrack>) -> LibrarySnapshot {
         let mut state = self.state.write().await;
+
+        // For any remote album folders being refreshed, prune superseded remote track IDs
+        // (e.g. tracks whose title/composer/album changed on another device).
+        let mut refreshed_folders: HashSet<String> = HashSet::new();
+        let mut incoming_ids: HashSet<String> = HashSet::new();
+        for track in &remote_tracks {
+            incoming_ids.insert(track.id.clone());
+            if track.path.starts_with("remote://") {
+                if let Some((folder, _)) = track.path.rsplit_once('/') {
+                    refreshed_folders.insert(folder.to_string());
+                }
+            }
+        }
+        if !refreshed_folders.is_empty() {
+            state.tracks.retain(|existing| {
+                if existing.path.starts_with("remote://") {
+                    if let Some((folder, _)) = existing.path.rsplit_once('/') {
+                        if refreshed_folders.contains(folder) && !incoming_ids.contains(&existing.id)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+        }
+
         let mut track_indices: HashMap<String, usize> = state
             .tracks
             .iter()
@@ -548,6 +575,80 @@ impl LibraryService {
 
         Ok(self.state.read().await.clone())
     }
+
+    pub async fn rescan_tracks(
+        &self,
+        track_paths: Vec<String>,
+    ) -> Result<LibrarySnapshot, LibraryError> {
+        let cache_root = album_art_cache_root();
+        self.rescan_tracks_with_cache_root(track_paths, cache_root)
+            .await
+    }
+
+    async fn rescan_tracks_with_cache_root(
+        &self,
+        track_paths: Vec<String>,
+        cache_root: PathBuf,
+    ) -> Result<LibrarySnapshot, LibraryError> {
+        let track_paths = dedupe_preserve_order(
+            track_paths
+                .into_iter()
+                .map(|path| path.trim().to_string())
+                .filter(|path| !path.is_empty() && !path.starts_with("remote://"))
+                .collect(),
+        );
+
+        if track_paths.is_empty() {
+            return Err(LibraryError::EmptyRescanSelection);
+        }
+
+        let _write_guard = self.write_lock.lock().await;
+        let snapshot = self.state.read().await.clone();
+        if snapshot.is_scanning {
+            return Err(LibraryError::AlreadyScanning);
+        }
+
+        let existing_paths = snapshot
+            .tracks
+            .iter()
+            .map(|track| track.path.clone())
+            .collect::<HashSet<_>>();
+        let mappings = snapshot.field_mappings.clone();
+        let compiled_catalog_rules = compile_catalog_rules(&snapshot.catalog_rules);
+
+        let (updated_tracks, batch_error) = spawn_blocking(move || {
+            rescan_tracks_from_disk(
+                &existing_paths,
+                &track_paths,
+                &mappings,
+                &compiled_catalog_rules,
+                &cache_root,
+            )
+        })
+        .await
+        .map_err(|_| LibraryError::ScanFailure)?;
+
+        if !updated_tracks.is_empty() {
+            let updated_track_lookup = updated_tracks
+                .into_iter()
+                .map(|track| (track.path.clone(), track))
+                .collect::<HashMap<_, _>>();
+
+            let mut state = self.state.write().await;
+            for track in &mut state.tracks {
+                if let Some(updated) = updated_track_lookup.get(&track.path) {
+                    *track = updated.clone();
+                }
+            }
+            state.tag_inventory = build_tag_inventory(&state.tracks);
+        }
+
+        if let Some(err) = batch_error {
+            return Err(err);
+        }
+
+        Ok(self.state.read().await.clone())
+    }
 }
 
 fn scan_library(
@@ -701,6 +802,16 @@ fn scan_single_track(
     catalog_rules: &[CompiledCatalogRule],
     cache_root: &Path,
 ) -> Result<ScannedTrack, LibraryError> {
+    scan_single_track_with_options(path, mappings, catalog_rules, cache_root, false)
+}
+
+fn scan_single_track_with_options(
+    path: &Path,
+    mappings: &[LibraryFieldMapping],
+    catalog_rules: &[CompiledCatalogRule],
+    cache_root: &Path,
+    force_refresh_art: bool,
+) -> Result<ScannedTrack, LibraryError> {
     let tagged_file = read_from_path(path).map_err(|_| LibraryError::ScanFailure)?;
     let mut raw_tags = collect_raw_tags(&tagged_file);
     merge_format_specific_raw_tags(path, &mut raw_tags);
@@ -714,7 +825,7 @@ fn scan_single_track(
             .unwrap_or_else(|| "UNKNOWN".into()),
         catalog_rules,
     );
-    let album_art_path = find_album_art(path, cache_root);
+    let album_art_path = find_album_art_with_options(path, cache_root, force_refresh_art);
     let properties = tagged_file.properties();
 
     Ok(ScannedTrack {
@@ -740,6 +851,42 @@ fn scan_single_track(
         raw_tags,
         mapped_fields,
     })
+}
+
+fn rescan_tracks_from_disk(
+    existing_paths: &HashSet<String>,
+    track_paths: &[String],
+    mappings: &[LibraryFieldMapping],
+    catalog_rules: &[CompiledCatalogRule],
+    cache_root: &Path,
+) -> (Vec<ScannedTrack>, Option<LibraryError>) {
+    let mut updated_tracks = Vec::with_capacity(track_paths.len());
+    let mut first_error = None;
+
+    for track_path in track_paths {
+        if !existing_paths.contains(track_path) {
+            if first_error.is_none() {
+                first_error = Some(LibraryError::FieldExportTrackNotFound {
+                    path: track_path.clone(),
+                });
+            }
+            continue;
+        }
+
+        let path = PathBuf::from(track_path);
+        match scan_single_track_with_options(&path, mappings, catalog_rules, cache_root, true) {
+            Ok(refreshed_track) => updated_tracks.push(refreshed_track),
+            Err(_) => {
+                if first_error.is_none() {
+                    first_error = Some(LibraryError::TrackRescanFailure {
+                        path: track_path.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    (updated_tracks, first_error)
 }
 
 fn merge_format_specific_raw_tags(path: &Path, raw_tags: &mut BTreeMap<String, Vec<String>>) {
@@ -1936,7 +2083,16 @@ fn catalog_rule_matches_composer(
     })
 }
 
+#[cfg(test)]
 fn find_album_art(track_path: &Path, cache_root: &Path) -> Option<PathBuf> {
+    find_album_art_with_options(track_path, cache_root, false)
+}
+
+fn find_album_art_with_options(
+    track_path: &Path,
+    cache_root: &Path,
+    force_refresh_art: bool,
+) -> Option<PathBuf> {
     match track_path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -1944,12 +2100,16 @@ fn find_album_art(track_path: &Path, cache_root: &Path) -> Option<PathBuf> {
         .as_deref()
     {
         Some("flac") => {
-            if let Some(embedded_art) = extract_embedded_flac_art(track_path, cache_root) {
+            if let Some(embedded_art) =
+                extract_embedded_flac_art(track_path, cache_root, force_refresh_art)
+            {
                 return Some(embedded_art);
             }
         }
         Some("m4a") | Some("mp4") => {
-            if let Some(embedded_art) = extract_embedded_mp4_art(track_path, cache_root) {
+            if let Some(embedded_art) =
+                extract_embedded_mp4_art(track_path, cache_root, force_refresh_art)
+            {
                 return Some(embedded_art);
             }
         }
@@ -1959,27 +2119,50 @@ fn find_album_art(track_path: &Path, cache_root: &Path) -> Option<PathBuf> {
     find_sidecar_album_art(track_path)
 }
 
-fn extract_embedded_flac_art(track_path: &Path, cache_root: &Path) -> Option<PathBuf> {
+fn extract_embedded_flac_art(
+    track_path: &Path,
+    cache_root: &Path,
+    force_refresh_art: bool,
+) -> Option<PathBuf> {
     let mut file = StdFile::open(track_path).ok()?;
     let flac = FlacFile::read_from(&mut file, cover_art_parse_options()).ok()?;
     let picture = choose_embedded_cover(flac.pictures())?;
-    cache_embedded_picture(track_path, cache_root, picture)
+    cache_embedded_picture_with_options(track_path, cache_root, picture, force_refresh_art)
 }
 
-fn extract_embedded_mp4_art(track_path: &Path, cache_root: &Path) -> Option<PathBuf> {
+fn extract_embedded_mp4_art(
+    track_path: &Path,
+    cache_root: &Path,
+    force_refresh_art: bool,
+) -> Option<PathBuf> {
     let mut file = StdFile::open(track_path).ok()?;
     let mp4 = Mp4File::read_from(&mut file, cover_art_parse_options()).ok()?;
     let ilst = mp4.ilst()?;
-    cache_first_mp4_picture(track_path, cache_root, ilst)
+    cache_first_mp4_picture_with_options(track_path, cache_root, ilst, force_refresh_art)
 }
 
+#[cfg(test)]
 fn cache_first_mp4_picture(track_path: &Path, cache_root: &Path, ilst: &Ilst) -> Option<PathBuf> {
+    cache_first_mp4_picture_with_options(track_path, cache_root, ilst, false)
+}
+
+fn cache_first_mp4_picture_with_options(
+    track_path: &Path,
+    cache_root: &Path,
+    ilst: &Ilst,
+    force_refresh_art: bool,
+) -> Option<PathBuf> {
     let mut pictures = ilst.pictures()?;
     let picture = pictures.find(|picture| !picture.data().is_empty())?;
-    cache_embedded_picture(track_path, cache_root, picture)
+    cache_embedded_picture_with_options(track_path, cache_root, picture, force_refresh_art)
 }
 
-fn cache_embedded_picture(track_path: &Path, cache_root: &Path, picture: &Picture) -> Option<PathBuf> {
+fn cache_embedded_picture_with_options(
+    track_path: &Path,
+    cache_root: &Path,
+    picture: &Picture,
+    force_refresh_art: bool,
+) -> Option<PathBuf> {
     let image_bytes = picture.data();
     if image_bytes.is_empty() {
         return None;
@@ -1988,9 +2171,10 @@ fn cache_embedded_picture(track_path: &Path, cache_root: &Path, picture: &Pictur
     let extension = picture_extension(picture, image_bytes)?;
     let cache_path = embedded_cover_cache_path(track_path, cache_root, extension);
 
-    if std::fs::metadata(&cache_path)
-        .ok()
-        .is_some_and(|metadata| metadata.len() > 0)
+    if !force_refresh_art
+        && std::fs::metadata(&cache_path)
+            .ok()
+            .is_some_and(|metadata| metadata.len() > 0)
     {
         return Some(cache_path);
     }
@@ -2118,10 +2302,11 @@ mod tests {
         parse_mp4_freeform_ident, scan_library, scan_single_track, write_values_to_id3v2_tag,
         write_values_to_ilst_tag, write_values_to_vorbis_tag, LibraryService,
     };
+    use crate::LibraryError;
     use std::{
         borrow::Cow,
         collections::BTreeMap,
-        path::Path,
+        path::{Path, PathBuf},
         time::{SystemTime, UNIX_EPOCH},
     };
 
@@ -2978,5 +3163,231 @@ mod tests {
         assert_eq!(discovered.len(), 1);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rescan_tracks_reimports_external_tag_and_art_changes() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after unix epoch")
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("aria-rescan-album-test-{unique}"));
+        let cache_root = temp_root.join("cache");
+        std::fs::create_dir_all(&temp_root).expect("temp directory should be created");
+
+        let track1_path = temp_root.join("01-prelude.flac");
+        let track2_path = temp_root.join("02-fugue.flac");
+        let initial_art = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xAA, 0xFF, 0xD9];
+        let updated_art = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xBB, 0xCC, 0xFF, 0xD9];
+
+        write_minimal_flac(
+            &track1_path,
+            &[
+                ("ALBUM", "Old Album Title"),
+                ("TITLE", "Prelude in C major"),
+                ("COMPOSER", "Bach"),
+            ],
+            Some(
+                Picture::unchecked(initial_art.clone())
+                    .pic_type(PictureType::CoverFront)
+                    .mime_type(MimeType::Jpeg)
+                    .build(),
+            ),
+        );
+        write_minimal_flac(
+            &track2_path,
+            &[
+                ("ALBUM", "Old Album Title"),
+                ("TITLE", "Fugue in C major"),
+                ("COMPOSER", "Bach"),
+            ],
+            None,
+        );
+
+        let mappings = aria_domain::default_field_mappings();
+        let catalog_rules = compile_catalog_rules(&default_catalog_rules());
+        let initial_t1 = scan_single_track(&track1_path, &mappings, &catalog_rules, &cache_root)
+            .expect("initial track 1 scan should succeed");
+        let initial_t2 = scan_single_track(&track2_path, &mappings, &catalog_rules, &cache_root)
+            .expect("initial track 2 scan should succeed");
+
+        let art_path = PathBuf::from(
+            initial_t1
+                .album_art_path
+                .clone()
+                .expect("expected initial embedded art"),
+        );
+        assert_eq!(std::fs::read(&art_path).unwrap(), initial_art);
+
+        let service = LibraryService::with_snapshot(LibrarySnapshot {
+            field_mappings: mappings,
+            catalog_rules: default_catalog_rules(),
+            tracks: vec![initial_t1, initial_t2],
+            ..Default::default()
+        });
+
+        // Simulate external tagger editing track 1 (tags + embedded cover art) and track 2
+        write_minimal_flac(
+            &track1_path,
+            &[
+                ("ALBUM", "Well-Tempered Clavier Book I"),
+                ("TITLE", "Prelude No. 1 in C major, BWV 846"),
+                ("COMPOSER", "Johann Sebastian Bach"),
+                ("SOLOIST", "Sviatoslav Richter"),
+            ],
+            Some(
+                Picture::unchecked(updated_art.clone())
+                    .pic_type(PictureType::CoverFront)
+                    .mime_type(MimeType::Jpeg)
+                    .build(),
+            ),
+        );
+        write_minimal_flac(
+            &track2_path,
+            &[
+                ("ALBUM", "Well-Tempered Clavier Book I"),
+                ("TITLE", "Fugue No. 1 in C major, BWV 846"),
+                ("COMPOSER", "Johann Sebastian Bach"),
+                ("SOLOIST", "Sviatoslav Richter"),
+            ],
+            None,
+        );
+
+        let refreshed = service
+            .rescan_tracks_with_cache_root(
+                vec![
+                    track1_path.to_string_lossy().into_owned(),
+                    track2_path.to_string_lossy().into_owned(),
+                ],
+                cache_root.clone(),
+            )
+            .await
+            .expect("rescanning album tracks should succeed");
+
+        let t1 = refreshed
+            .tracks
+            .iter()
+            .find(|t| t.path == track1_path.to_string_lossy())
+            .expect("track 1 should still be present");
+        let t2 = refreshed
+            .tracks
+            .iter()
+            .find(|t| t.path == track2_path.to_string_lossy())
+            .expect("track 2 should still be present");
+
+        assert_eq!(
+            t1.mapped_fields.get("album"),
+            Some(&vec!["Well-Tempered Clavier Book I".to_string()])
+        );
+        assert_eq!(
+            t1.mapped_fields.get("composer"),
+            Some(&vec!["Johann Sebastian Bach".to_string()])
+        );
+        assert_eq!(
+            t1.mapped_fields.get("soloist"),
+            Some(&vec!["Sviatoslav Richter".to_string()])
+        );
+        assert_eq!(
+            t1.mapped_fields.get("catalog"),
+            Some(&vec!["BWV 846".to_string()])
+        );
+        assert_eq!(
+            t2.mapped_fields.get("soloist"),
+            Some(&vec!["Sviatoslav Richter".to_string()])
+        );
+        assert_eq!(
+            std::fs::read(&art_path).unwrap(),
+            updated_art,
+            "rescan should overwrite stale cached embedded artwork"
+        );
+        assert!(
+            refreshed
+                .tag_inventory
+                .iter()
+                .any(|entry| entry.tag == "SOLOIST" && entry.occurrences == 2),
+            "tag inventory should reflect newly imported tags"
+        );
+
+        // Remote-only selection should be rejected cleanly
+        let remote_err = service
+            .rescan_tracks_with_cache_root(
+                vec!["remote://target-1/Bach/01.flac".into()],
+                cache_root.clone(),
+            )
+            .await
+            .expect_err("remote-only rescan should fail");
+        assert!(matches!(remote_err, LibraryError::EmptyRescanSelection));
+
+        // Missing file reports TrackRescanFailure while still updating readable sibling tracks
+        std::fs::remove_file(&track2_path).expect("track 2 should be removable");
+        write_minimal_flac(
+            &track1_path,
+            &[
+                ("ALBUM", "Well-Tempered Clavier Book I (Revised)"),
+                ("TITLE", "Prelude No. 1 in C major, BWV 846"),
+                ("COMPOSER", "Johann Sebastian Bach"),
+            ],
+            None,
+        );
+        let partial_err = service
+            .rescan_tracks_with_cache_root(
+                vec![
+                    track1_path.to_string_lossy().into_owned(),
+                    track2_path.to_string_lossy().into_owned(),
+                ],
+                cache_root.clone(),
+            )
+            .await
+            .expect_err("missing file should report rescan failure");
+        assert!(matches!(partial_err, LibraryError::TrackRescanFailure { .. }));
+        let after_partial = service.snapshot().await;
+        let t1_after_partial = after_partial
+            .tracks
+            .iter()
+            .find(|t| t.path == track1_path.to_string_lossy())
+            .expect("track 1 should still exist");
+        assert_eq!(
+            t1_after_partial.mapped_fields.get("album"),
+            Some(&vec!["Well-Tempered Clavier Book I (Revised)".to_string()])
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn merge_remote_tracks_prunes_superseded_ids_in_refreshed_folders() {
+        let old_track = ScannedTrack {
+            id: "trk_old".into(),
+            path: "remote://t1/Bach/Goldberg/01 - Old Title.flac".into(),
+            ..Default::default()
+        };
+        let other_album_track = ScannedTrack {
+            id: "trk_other".into(),
+            path: "remote://t1/Mozart/Requiem/01 - Introitus.flac".into(),
+            ..Default::default()
+        };
+        let local_track = ScannedTrack {
+            id: "C:\\Music\\local.flac".into(),
+            path: "C:\\Music\\local.flac".into(),
+            ..Default::default()
+        };
+
+        let service = LibraryService::with_snapshot(LibrarySnapshot {
+            tracks: vec![old_track, other_album_track, local_track],
+            ..Default::default()
+        });
+
+        let renamed_track = ScannedTrack {
+            id: "trk_new".into(),
+            path: "remote://t1/Bach/Goldberg/01 - New Title.flac".into(),
+            ..Default::default()
+        };
+
+        let merged = service.merge_remote_tracks(vec![renamed_track]).await;
+        let ids: Vec<&str> = merged.tracks.iter().map(|t| t.id.as_str()).collect();
+        assert!(!ids.contains(&"trk_old"), "superseded remote track ID in refreshed folder should be removed");
+        assert!(ids.contains(&"trk_new"), "new remote track ID should be added");
+        assert!(ids.contains(&"trk_other"), "remote tracks in other folders must remain");
+        assert!(ids.contains(&"C:\\Music\\local.flac"), "local tracks must remain");
     }
 }

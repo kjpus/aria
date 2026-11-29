@@ -950,3 +950,269 @@ async fn test_upload_album_does_not_wipe_master_index_on_transient_read_error() 
 
     let _ = tokio::fs::remove_dir_all(&temp_root).await;
 }
+
+#[tokio::test]
+async fn test_metadata_only_tag_edit_updates_manifest_and_index_without_reuploading_audio() {
+    use std::sync::Arc;
+    use aria_domain::{RemoteBackendType, RemoteTarget};
+    use aria_remote_storage::{upload_album, UploadOptions};
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "aria_meta_update_test_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let library_root = temp_root.join("Music");
+    let album_dir = library_root.join("Bach - Goldberg");
+    let remote_dir = temp_root.join("remote");
+    tokio::fs::create_dir_all(&album_dir).await.unwrap();
+    tokio::fs::create_dir_all(&remote_dir).await.unwrap();
+
+    let t1_path = album_dir.join("01.flac");
+    let t2_path = album_dir.join("02.flac");
+    tokio::fs::write(&t1_path, b"SAME_SIZE_AUDIO_PAYLOAD_1").await.unwrap();
+    tokio::fs::write(&t2_path, b"SAME_SIZE_AUDIO_PAYLOAD_2").await.unwrap();
+
+    let backend = Arc::new(FilesystemBackend::new(&remote_dir));
+    let target = RemoteTarget {
+        id: "target_meta".into(),
+        name: "Metadata Test".into(),
+        backend_type: RemoteBackendType::Filesystem,
+        is_enabled: true,
+        storage_limit_bytes: None,
+        config_json: String::new(),
+    };
+
+    let make_track = |id: &str, path: &std::path::Path, file_name: &str, title: &str, num: &str, album: &str, composer: &str, conductor: &str| {
+        let mut mapped = BTreeMap::new();
+        mapped.insert("album".into(), vec![album.into()]);
+        mapped.insert("title".into(), vec![title.into()]);
+        mapped.insert("track_number".into(), vec![num.into()]);
+        mapped.insert("composer".into(), vec![composer.into()]);
+        mapped.insert("conductor".into(), vec![conductor.into()]);
+        ScannedTrack {
+            id: id.into(),
+            path: path.to_string_lossy().into_owned(),
+            file_name: file_name.into(),
+            album_art_path: None,
+            audio: AudioPropertiesSnapshot {
+                duration_ms: 120_000,
+                sample_rate: Some(44100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                format: "FLAC".into(),
+            },
+            raw_tags: BTreeMap::from([
+                ("ALBUM".into(), vec![album.into()]),
+                ("COMPOSER".into(), vec![composer.into()]),
+                ("CONDUCTOR".into(), vec![conductor.into()]),
+            ]),
+            mapped_fields: mapped,
+        }
+    };
+
+    let initial_tracks = vec![
+        make_track("t1", &t1_path, "01.flac", "Aria", "1", "Goldberg", "Bach", "Old Conductor"),
+        make_track("t2", &t2_path, "02.flac", "Variation 1", "2", "Goldberg", "Bach", "Old Conductor"),
+    ];
+
+    let options = UploadOptions {
+        compute_checksums: false,
+        current_target_usage_bytes: 0,
+        library_roots: vec![library_root.to_string_lossy().into_owned()],
+    };
+
+    let first = upload_album(backend.clone(), &target, "Goldberg", &initial_tracks, options.clone(), None)
+        .await
+        .expect("initial upload should succeed");
+    assert_eq!(first.new_tracks_uploaded, 2);
+    assert!(first.metadata_updated);
+
+    // Re-uploading completely unchanged album hits fast-path with metadata_updated = false
+    let noop = upload_album(backend.clone(), &target, "Goldberg", &initial_tracks, options.clone(), None)
+        .await
+        .expect("unchanged upload should succeed");
+    assert_eq!(noop.new_tracks_uploaded, 0);
+    assert_eq!(noop.already_synced_tracks, 2);
+    assert!(!noop.metadata_updated);
+
+    // Edit album/composer/conductor tags without changing file sizes or track titles
+    let updated_tracks = vec![
+        make_track(
+            "t1",
+            &t1_path,
+            "01.flac",
+            "Aria",
+            "1",
+            "Goldberg Variations, BWV 988",
+            "Johann Sebastian Bach",
+            "New Conductor",
+        ),
+        make_track(
+            "t2",
+            &t2_path,
+            "02.flac",
+            "Variation 1",
+            "2",
+            "Goldberg Variations, BWV 988",
+            "Johann Sebastian Bach",
+            "New Conductor",
+        ),
+    ];
+
+    let second = upload_album(
+        backend.clone(),
+        &target,
+        "Goldberg Variations, BWV 988",
+        &updated_tracks,
+        options,
+        None,
+    )
+    .await
+    .expect("metadata-only resync should succeed");
+
+    assert_eq!(second.new_tracks_uploaded, 0, "audio files should not be re-uploaded");
+    assert_eq!(second.already_synced_tracks, 2);
+    assert!(second.metadata_updated, "manifest metadata should be refreshed");
+
+    let manifest_bytes = backend
+        .read_bytes("Bach - Goldberg/aria-manifest.json")
+        .await
+        .expect("read updated manifest");
+    let manifest = deserialize_manifest(std::str::from_utf8(&manifest_bytes).unwrap()).unwrap();
+    assert_eq!(manifest.title, "Goldberg Variations, BWV 988");
+    assert_eq!(manifest.composers, vec!["Johann Sebastian Bach".to_string()]);
+    assert_eq!(manifest.conductors, vec!["New Conductor".to_string()]);
+    assert_eq!(manifest.tracks.len(), 2);
+    assert_eq!(
+        manifest.tracks[0].mapped_fields.get("conductor"),
+        Some(&vec!["New Conductor".to_string()])
+    );
+
+    let index_bytes = backend
+        .read_bytes("aria-library-index.json")
+        .await
+        .expect("read updated master index");
+    let index = deserialize_master_index(std::str::from_utf8(&index_bytes).unwrap()).unwrap();
+    assert_eq!(index.albums.len(), 1, "master index must not duplicate album for same folder");
+    assert_eq!(index.albums[0].title, "Goldberg Variations, BWV 988");
+    assert_eq!(index.albums[0].composers, vec!["Johann Sebastian Bach".to_string()]);
+    assert_eq!(index.albums[0].conductors, vec!["New Conductor".to_string()]);
+
+    let _ = tokio::fs::remove_dir_all(&temp_root).await;
+}
+
+#[tokio::test]
+async fn test_renamed_track_replaces_manifest_entry_and_deletes_old_remote_file() {
+    use std::sync::Arc;
+    use aria_domain::{RemoteBackendType, RemoteTarget};
+    use aria_remote_storage::{upload_album, UploadOptions};
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "aria_rename_cleanup_test_{}",
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let library_root = temp_root.join("Music");
+    let disc1_dir = library_root.join("Vivaldi - Four Seasons").join("Disc 1");
+    let disc2_dir = library_root.join("Vivaldi - Four Seasons").join("Disc 2");
+    let remote_dir = temp_root.join("remote");
+    tokio::fs::create_dir_all(&disc1_dir).await.unwrap();
+    tokio::fs::create_dir_all(&disc2_dir).await.unwrap();
+    tokio::fs::create_dir_all(&remote_dir).await.unwrap();
+
+    // Both discs use the same local filename "01.flac" to verify disambiguation
+    let t1_path = disc1_dir.join("01.flac");
+    let t2_path = disc2_dir.join("01.flac");
+    tokio::fs::write(&t1_path, b"DISC_1_TRACK_1_AUDIO_DATA").await.unwrap();
+    tokio::fs::write(&t2_path, b"DISC_2_TRACK_1_AUDIO_DATA").await.unwrap();
+
+    let backend = Arc::new(FilesystemBackend::new(&remote_dir));
+    let target = RemoteTarget {
+        id: "target_rename".into(),
+        name: "Rename Test".into(),
+        backend_type: RemoteBackendType::Filesystem,
+        is_enabled: true,
+        storage_limit_bytes: None,
+        config_json: String::new(),
+    };
+
+    let make_track = |id: &str, path: &std::path::Path, disc: &str, track_num: &str, title: &str, duration_ms: u64| {
+        let mut mapped = BTreeMap::new();
+        mapped.insert("album".into(), vec!["Four Seasons".into()]);
+        mapped.insert("composer".into(), vec!["Antonio Vivaldi".into()]);
+        mapped.insert("disk_number".into(), vec![disc.into()]);
+        mapped.insert("track_number".into(), vec![track_num.into()]);
+        mapped.insert("title".into(), vec![title.into()]);
+        ScannedTrack {
+            id: id.into(),
+            path: path.to_string_lossy().into_owned(),
+            file_name: "01.flac".into(),
+            album_art_path: None,
+            audio: AudioPropertiesSnapshot {
+                duration_ms,
+                sample_rate: Some(44100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                format: "FLAC".into(),
+            },
+            raw_tags: BTreeMap::from([("TITLE".into(), vec![title.into()])]),
+            mapped_fields: mapped,
+        }
+    };
+
+    let options = UploadOptions {
+        compute_checksums: false,
+        current_target_usage_bytes: 0,
+        library_roots: vec![library_root.to_string_lossy().into_owned()],
+    };
+
+    let initial_tracks = vec![
+        make_track("d1_t1", &t1_path, "1", "1", "Spring - I. Allegro", 180_000),
+        make_track("d2_t1", &t2_path, "2", "1", "Summer - I. Allegro", 200_000),
+    ];
+
+    let first = upload_album(backend.clone(), &target, "Four Seasons", &initial_tracks, options.clone(), None)
+        .await
+        .expect("initial multi-disc upload should succeed");
+    assert_eq!(first.new_tracks_uploaded, 2);
+
+    let old_remote_file = remote_dir
+        .join("Vivaldi - Four Seasons")
+        .join("01 - Spring - I. Allegro.flac");
+    let disc2_remote_file = remote_dir
+        .join("Vivaldi - Four Seasons")
+        .join("2-01 - Summer - I. Allegro.flac");
+    assert!(old_remote_file.exists());
+    assert!(disc2_remote_file.exists());
+
+    // Rename Disc 1 Track 1 via tag edit (title changed)
+    let updated_tracks = vec![
+        make_track("d1_t1", &t1_path, "1", "1", "La Primavera - I. Allegro", 180_000),
+        make_track("d2_t1", &t2_path, "2", "1", "Summer - I. Allegro", 200_000),
+    ];
+
+    let second = upload_album(backend.clone(), &target, "Four Seasons", &updated_tracks, options, None)
+        .await
+        .expect("resync after title rename should succeed");
+
+    assert_eq!(second.new_tracks_uploaded, 1, "only the renamed track should be uploaded");
+    assert_eq!(second.already_synced_tracks, 1, "unchanged disc 2 track should be skipped");
+    assert!(second.metadata_updated);
+
+    let new_remote_file = remote_dir
+        .join("Vivaldi - Four Seasons")
+        .join("01 - La Primavera - I. Allegro.flac");
+    assert!(new_remote_file.exists(), "new remote filename should be uploaded");
+    assert!(!old_remote_file.exists(), "old remote filename should be deleted");
+    assert!(disc2_remote_file.exists(), "disc 2 track must remain untouched");
+
+    let manifest_bytes = backend
+        .read_bytes("Vivaldi - Four Seasons/aria-manifest.json")
+        .await
+        .expect("read manifest");
+    let manifest = deserialize_manifest(std::str::from_utf8(&manifest_bytes).unwrap()).unwrap();
+    assert_eq!(manifest.tracks.len(), 2, "manifest must not keep stale renamed track entry");
+    assert_eq!(manifest.tracks[0].relative_file_name, "01 - La Primavera - I. Allegro.flac");
+    assert_eq!(manifest.tracks[1].relative_file_name, "2-01 - Summer - I. Allegro.flac");
+
+    let _ = tokio::fs::remove_dir_all(&temp_root).await;
+}

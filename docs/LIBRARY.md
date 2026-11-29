@@ -158,6 +158,10 @@ Aria supports editing raw tags directly in local audio files (`edit_track_tags`)
 - **Supported writable containers:** FLAC/Vorbis/Opus (`VorbisComments`), MP3/WAV/AIFF (`Id3v2Tag`), and MP4/M4A (`Ilst`).
 - **Concurrency & safety:** Tag writes acquire a service-level `write_lock`, batch all field updates per track into a single file save, close open read handles before rewriting on Windows, remove legacy uppercased duplicate MP4 freeform atoms (`----:COM.APPLE.ITUNES:*`), and refresh already-succeeded tracks even if a later file in a batch fails.
 
+## Per-Album Tag Rescanning
+
+Right-clicking an album's cover art (or header) in the `Album` pane offers **Rescan / import tags** (`rescan_tracks`), which re-reads raw tags, audio properties, mapped fields, catalog numbers, and artwork (refreshing cached embedded covers) from disk for that album's local tracks without running a full library scan.
+
 ## Persistence In SQLite
 
 Library and remote sync state are stored in SQLite tables:

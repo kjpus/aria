@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshIcon } from '../../components/RefreshIcon';
 import { SectionCard } from '../../components/SectionCard';
 import { TrackRawTagsDialog } from '../../components/TrackRawTagsDialog';
-import { fetchContextNotes, openUrl, readTrackRawTags } from '../../lib/aria';
+import { cancelContextNotes, fetchContextNotes, openUrl, readTrackRawTags } from '../../lib/aria';
 import { toLocalImageSrc } from '../../lib/runtime';
 import type {
   AiNotesSettings,
@@ -288,6 +288,7 @@ export function PlayerPane({
       if (aiAutoTimerRef.current !== null) {
         window.clearTimeout(aiAutoTimerRef.current);
       }
+      void cancelContextNotes('all');
     };
   }, []);
 
@@ -311,6 +312,8 @@ export function PlayerPane({
   ) {
     clearAiAutoTimer();
     if (!compositionQueryTitle) {
+      compositionRequestIdRef.current += 1;
+      void cancelContextNotes('composition');
       setCompositionNotes(null);
       setCompositionError(null);
       setCompositionLoading(false);
@@ -398,7 +401,11 @@ export function PlayerPane({
           scheduleAiAutoGeneration(requestId);
         }
       }
-      setCompositionError(formatContextError(err));
+      const formatted = formatContextError(err);
+      if (formatted === 'Context lookup cancelled.') {
+        return;
+      }
+      setCompositionError(formatted);
     } finally {
       if (compositionRequestIdRef.current === requestId) {
         setCompositionLoading(false);
@@ -415,6 +422,8 @@ export function PlayerPane({
     forceRefresh: boolean,
   ) {
     if (!entity) {
+      artistRequestIdRef.current += 1;
+      void cancelContextNotes('artist');
       setArtistNotes(null);
       setArtistError(null);
       setArtistLoading(false);
@@ -437,7 +446,11 @@ export function PlayerPane({
       setArtistNotes(response);
     } catch (err) {
       if (artistRequestIdRef.current !== requestId) return;
-      setArtistError(formatContextError(err));
+      const formatted = formatContextError(err);
+      if (formatted === 'Context lookup cancelled.') {
+        return;
+      }
+      setArtistError(formatted);
     } finally {
       if (artistRequestIdRef.current === requestId) {
         setArtistLoading(false);
@@ -732,7 +745,7 @@ export function PlayerPane({
                   <div className="player-pane__note-header-actions">
                     <button
                       className="ghost-button player-pane__note-ai-button"
-                      disabled={compositionLoading}
+                      disabled={compositionLoading && compositionSource === 'ai'}
                       onClick={() => {
                         const isViewingAi =
                           compositionSource === 'ai' && Boolean(compositionNotes?.found);
@@ -760,7 +773,6 @@ export function PlayerPane({
                     {compositionSource === 'ai' && (
                       <button
                         className="ghost-button player-pane__note-refresh"
-                        disabled={compositionLoading}
                         onClick={() => {
                           setCompositionSource('wiki');
                           void loadCompositionNotes('wiki', {

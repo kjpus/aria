@@ -3,6 +3,7 @@ import { AlbumPane } from '../features/albums/AlbumPane';
 import { LibraryPane } from '../features/library/LibraryPane';
 import { PlayerPane } from '../features/now-playing/PlayerPane';
 import {
+  albumIdForTrack,
   tracksForAlbum,
   buildAlbumCards,
   buildAlbumTrackRequests,
@@ -50,6 +51,7 @@ import {
   regeneratePlaylistIcon,
   reportDebugMessage,
   replaceQueue,
+  rescanTracks,
   renamePlaylist,
   removeLibraryRoot,
   removeTracksFromPlaylist,
@@ -234,6 +236,18 @@ export function App() {
   const [isSyncingRemote, setIsSyncingRemote] = useState(false);
   const [activeSyncProgress, setActiveSyncProgress] = useState<RemoteSyncProgressEvent | null>(null);
   const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(null);
+  const [rescanningAlbumTitle, setRescanningAlbumTitle] = useState<string | null>(null);
+  const [rescanStatusMessage, setRescanStatusMessage] = useState<string | null>(null);
+  const [artRefreshVersion, setArtRefreshVersion] = useState(0);
+  const rescanStatusTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (rescanStatusTimerRef.current !== null) {
+        window.clearTimeout(rescanStatusTimerRef.current);
+      }
+    };
+  }, []);
 
   const [selectedMappingFormat, setSelectedMappingFormat] = useState<FieldMappingFormat>(
     DEFAULT_FIELD_MAPPING_FORMAT,
@@ -317,7 +331,9 @@ export function App() {
               setError(`Upload incomplete: ${completed.failedItems.length} track(s) failed`);
             }
           } else if (completed.success) {
-            if (completed.newTracksCount === 0 && (completed.alreadySyncedTracksCount ?? 0) > 0) {
+            if (completed.newTracksCount === 0 && completed.metadataUpdated) {
+              setUploadStatusMessage(`Updated metadata for "${completed.albumTitle}" on remote.`);
+            } else if (completed.newTracksCount === 0 && (completed.alreadySyncedTracksCount ?? 0) > 0) {
               setUploadStatusMessage(`${completed.albumTitle} is up to date (all ${completed.alreadySyncedTracksCount} tracks already on remote).`);
             } else {
               setUploadStatusMessage(`Uploaded "${completed.albumTitle}" successfully!`);
@@ -602,6 +618,64 @@ export function App() {
       setError(null);
     } catch (reason) {
       setError(String(reason));
+    }
+  }
+
+  async function handleRescanAlbum(albumId: string) {
+    if (!bootstrap || bootstrap.library.isScanning || rescanningAlbumTitle) {
+      return;
+    }
+
+    const albumTracksToRescan = tracksForAlbum(visibleTracks, albumId).filter(
+      (track) => !track.path.startsWith('remote://'),
+    );
+    if (albumTracksToRescan.length === 0) {
+      return;
+    }
+
+    const albumTitle =
+      albumCards.find((album) => album.id === albumId)?.title ?? 'album';
+    const trackPaths = albumTracksToRescan.map((track) => track.path);
+    const primaryTrackPath = trackPaths[0];
+
+    if (rescanStatusTimerRef.current !== null) {
+      window.clearTimeout(rescanStatusTimerRef.current);
+      rescanStatusTimerRef.current = null;
+    }
+
+    setRescanningAlbumTitle(albumTitle);
+    setRescanStatusMessage(null);
+    setError(null);
+
+    try {
+      const library = await rescanTracks(trackPaths);
+      setBootstrap((current) => (current ? { ...current, library } : current));
+      setArtRefreshVersion((current) => current + 1);
+
+      const refreshedPrimaryTrack = library.tracks.find(
+        (track) => track.path === primaryTrackPath,
+      );
+      if (refreshedPrimaryTrack) {
+        const nextAlbumId = albumIdForTrack(refreshedPrimaryTrack);
+        if (nextAlbumId !== albumId) {
+          setSelectedAlbumId(nextAlbumId);
+        }
+      }
+
+      const refreshedTitle =
+        refreshedPrimaryTrack?.mappedFields.album?.[0] || albumTitle;
+      const count = trackPaths.length;
+      setRescanStatusMessage(
+        `Rescanned tags for "${refreshedTitle}" (${count} ${count === 1 ? 'track' : 'tracks'}).`,
+      );
+      rescanStatusTimerRef.current = window.setTimeout(() => {
+        setRescanStatusMessage(null);
+        rescanStatusTimerRef.current = null;
+      }, 4000);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setRescanningAlbumTitle(null);
     }
   }
 
@@ -1886,6 +1960,14 @@ export function App() {
                     })()}
                   </span>
                 </div>
+              ) : rescanningAlbumTitle ? (
+                <div
+                  className="device-chip workspace__status-chip workspace__status-chip--active"
+                  title={`Rescanning tags for ${rescanningAlbumTitle}`}
+                >
+                  <RefreshIcon className="aria-spinning" />
+                  <span>Rescanning tags: {rescanningAlbumTitle}...</span>
+                </div>
               ) : uploadStatusMessage ? (
                 <div
                   className="device-chip workspace__status-chip workspace__status-chip--success"
@@ -1897,6 +1979,12 @@ export function App() {
                   className="device-chip workspace__status-chip workspace__status-chip--success"
                 >
                   <span>{syncStatusMessage}</span>
+                </div>
+              ) : rescanStatusMessage ? (
+                <div
+                  className="device-chip workspace__status-chip workspace__status-chip--success"
+                >
+                  <span>{rescanStatusMessage}</span>
                 </div>
               ) : null}
             </div>
@@ -1928,6 +2016,10 @@ export function App() {
 
             {activePane === 'album' ? (
               <AlbumPane
+                artRefreshVersion={artRefreshVersion}
+                isRescanningAlbum={
+                  Boolean(rescanningAlbumTitle) || bootstrap.library.isScanning
+                }
                 mappings={bootstrap.library.fieldMappings}
                 onAddAlbumToPlaylist={handleAddAlbumToPlaylist}
                 onAddTracksToPlaylist={handleAddTracksToPlaylist}
@@ -1940,6 +2032,7 @@ export function App() {
                 onPlayTracks={handlePlayTracks}
                 onRememberExportTag={rememberSessionExportTag}
                 onReplaceQueue={(albumId) => handleReplaceQueue(albumId, false)}
+                onRescanAlbum={handleRescanAlbum}
                 onShowInExplorer={handleShowTrackInExplorer}
                 onTrackTableChange={handleAlbumTrackTableChange}
                 onUploadAlbum={(albumTitle, albumId) => {

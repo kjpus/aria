@@ -77,3 +77,11 @@ pub async fn edit_track_tags(
 ) -> Result<LibrarySnapshot, CommandError> {
     Ok(state.core.edit_track_tags(request).await?)
 }
+
+#[tauri::command]
+pub async fn rescan_tracks(
+    state: State<'_, AppState>,
+    track_paths: Vec<String>,
+) -> Result<LibrarySnapshot, CommandError> {
+    Ok(state.core.rescan_tracks(track_paths).await?)
+}

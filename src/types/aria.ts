@@ -342,6 +342,7 @@ export type UploadCompletedEvent = {
   failedItems?: UploadFailedItem[];
   newTracksCount?: number;
   alreadySyncedTracksCount?: number;
+  metadataUpdated?: boolean;
 };
 
 export type RemoteCacheStatus = {

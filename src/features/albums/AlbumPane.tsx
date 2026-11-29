@@ -57,6 +57,9 @@ type AlbumPaneProps = {
   onReplaceQueue: (albumId: string) => void | Promise<void>;
   onPlayAlbum: (albumId: string) => void | Promise<void>;
   onGoToDirectory: (albumId: string) => void | Promise<void>;
+  onRescanAlbum?: (albumId: string) => void | Promise<void>;
+  isRescanningAlbum?: boolean;
+  artRefreshVersion?: number;
   onUploadAlbum?: (albumTitle: string, albumId?: string) => void;
   sessionExportTags: string[];
 };
@@ -116,6 +119,9 @@ export function AlbumPane({
   onReplaceQueue,
   onPlayAlbum,
   onGoToDirectory,
+  onRescanAlbum,
+  isRescanningAlbum = false,
+  artRefreshVersion = 0,
   onUploadAlbum,
   onBackToLibrary,
   sessionExportTags,
@@ -426,8 +432,15 @@ export function AlbumPane({
     );
   }
 
-  const art = toLocalImageSrc(selectedAlbum.artPath);
+  const baseArt = toLocalImageSrc(selectedAlbum.artPath);
+  const art =
+    baseArt && artRefreshVersion > 0
+      ? `${baseArt}?v=${artRefreshVersion}`
+      : baseArt;
   const selectedAlbumKey = selectedAlbum.id;
+  const hasLocalTracks = albumTracks.some(
+    (track) => !track.path.startsWith('remote://'),
+  );
 
   function handleTrackClick(
     event: ReactMouseEvent<HTMLTableRowElement>,
@@ -771,6 +784,15 @@ export function AlbumPane({
               <button onClick={() => runAlbumExportField()} type="button">
                 Export field
               </button>
+              {onRescanAlbum && hasLocalTracks ? (
+                <button
+                  disabled={isRescanningAlbum}
+                  onClick={() => void runContextAction(onRescanAlbum)}
+                  type="button"
+                >
+                  {isRescanningAlbum ? 'Rescanning tags...' : 'Rescan / import tags'}
+                </button>
+              ) : null}
               {onUploadAlbum ? (
                 <button
                   onClick={() => {

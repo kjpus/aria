@@ -220,6 +220,15 @@ impl AppCore {
             .map_err(AppCoreError::Custom)
     }
 
+    pub fn cancel_context_notes(&self, slot: Option<&str>) {
+        let target = match slot.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("composition") => context::ContextCancelSlot::Composition,
+            Some("artist") => context::ContextCancelSlot::Artist,
+            _ => context::ContextCancelSlot::All,
+        };
+        self.context.cancel_in_flight(target);
+    }
+
     pub async fn update_ai_notes_settings(
         &self,
         update: AiNotesSettingsUpdate,
@@ -572,6 +581,17 @@ impl AppCore {
         request: TrackTagEditRequest,
     ) -> Result<LibrarySnapshot, AppCoreError> {
         let snapshot = self.library.edit_track_tags(request).await?;
+        self.emit(AppEvent::Library(LibraryEvent::SnapshotChanged(
+            snapshot.clone(),
+        )));
+        Ok(snapshot)
+    }
+
+    pub async fn rescan_tracks(
+        &self,
+        track_paths: Vec<String>,
+    ) -> Result<LibrarySnapshot, AppCoreError> {
+        let snapshot = self.library.rescan_tracks(track_paths).await?;
         self.emit(AppEvent::Library(LibraryEvent::SnapshotChanged(
             snapshot.clone(),
         )));
@@ -1184,6 +1204,8 @@ impl AppCore {
     }
 
     pub async fn stop(&self) -> PlaybackSnapshot {
+        self.context
+            .cancel_in_flight(context::ContextCancelSlot::All);
         let snapshot = self.playback.stop().await;
         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
             snapshot.clone(),
@@ -1962,6 +1984,7 @@ impl AppCore {
                             failed_items: result.failed_items,
                             new_tracks_count: result.new_tracks_uploaded,
                             already_synced_tracks_count: result.already_synced_tracks,
+                            metadata_updated: result.metadata_updated,
                         },
                     )));
 
@@ -2000,6 +2023,7 @@ impl AppCore {
                             failed_items,
                             new_tracks_count: 0,
                             already_synced_tracks_count: 0,
+                            metadata_updated: false,
                         },
                     )));
                 }
@@ -2096,6 +2120,7 @@ impl AppCore {
                 std::collections::HashMap::new();
             let mut total_new_tracks_uploaded = 0usize;
             let mut total_already_synced_tracks = 0usize;
+            let mut any_metadata_updated = false;
 
             let total_albums = album_groups.len();
             for (album_idx, (album_title, tracks_to_upload)) in album_groups.into_iter().enumerate() {
@@ -2205,6 +2230,7 @@ impl AppCore {
                         }
                         total_new_tracks_uploaded += result.new_tracks_uploaded;
                         total_already_synced_tracks += result.already_synced_tracks;
+                        any_metadata_updated |= result.metadata_updated;
                         all_failed_items.extend(result.failed_items);
                     }
                     Err(e) => {
@@ -2284,6 +2310,7 @@ impl AppCore {
                     failed_items: all_failed_items,
                     new_tracks_count: total_new_tracks_uploaded,
                     already_synced_tracks_count: total_already_synced_tracks,
+                    metadata_updated: any_metadata_updated,
                 },
             )));
         });
@@ -2493,7 +2520,7 @@ impl AppCore {
                             current_usage = usage;
                         }
                         total_new_tracks_uploaded += result.new_tracks_uploaded;
-                        if result.new_tracks_uploaded > 0 {
+                        if result.new_tracks_uploaded > 0 || result.metadata_updated {
                             total_new_albums_uploaded += 1;
                         }
                     }

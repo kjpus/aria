@@ -986,6 +986,15 @@ export async function getAiCacheStats(): Promise<AiCacheStats> {
   return invoke<AiCacheStats>('get_ai_cache_stats');
 }
 
+export async function cancelContextNotes(
+  slot: 'composition' | 'artist' | 'all' = 'all',
+): Promise<void> {
+  if (!isTauriRuntime) {
+    return;
+  }
+  await invoke<void>('cancel_context_notes', { slot });
+}
+
 export async function clearAiCache(): Promise<AiCacheStats> {
   if (!isTauriRuntime) {
     return { entryCount: 0 };
@@ -1071,6 +1080,16 @@ export async function editTrackTags(
   }
 
   return invoke<LibrarySnapshot>('edit_track_tags', { request });
+}
+
+export async function rescanTracks(
+  trackPaths: string[],
+): Promise<LibrarySnapshot> {
+  if (!isTauriRuntime) {
+    return previewBootstrap.library;
+  }
+
+  return invoke<LibrarySnapshot>('rescan_tracks', { trackPaths });
 }
 
 export async function updateTheme(

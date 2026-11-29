@@ -1829,9 +1829,14 @@ button:disabled {
   font-weight: 600;
 }
 
-.album-context-menu button:hover {
+.album-context-menu button:hover:not(:disabled) {
   background: var(--context-menu-hover);
   filter: none;
+}
+
+.album-context-menu button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .album-detail {

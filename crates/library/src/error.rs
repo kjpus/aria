@@ -16,6 +16,8 @@ pub enum LibraryError {
     EmptyFieldExportSelection,
     #[error("select at least one track to edit")]
     EmptyTrackTagEditSelection,
+    #[error("select at least one local track to rescan")]
+    EmptyRescanSelection,
     #[error("the selected field could not be exported")]
     InvalidFieldExportField,
     #[error("tag names cannot be empty")]
@@ -30,6 +32,8 @@ pub enum LibraryError {
     FieldExportRefreshFailure,
     #[error("could not refresh tags for {path} after writing")]
     FieldExportTrackRefreshFailure { path: String },
+    #[error("could not rescan tags for {path}")]
+    TrackRescanFailure { path: String },
     #[error("invalid catalog rule for {label}: {message}")]
     InvalidCatalogRule { label: String, message: String },
 }

@@ -1010,15 +1010,96 @@ impl RemoteStorageBackend for GoogleDriveBackend {
             .map_err(RemoteStorageError::Io)?
             .len();
 
-        // 1. Initiate Resumable Upload Session
-        let init_url = format!("{DRIVE_UPLOAD_BASE}?uploadType=resumable&supportsAllDrives=true");
-        let metadata_body = serde_json::json!({
-            "name": file_name,
-            "parents": [parent_id]
-        });
+        let file_cache_key = format!("__FILE__:{parent_id}:{file_name}");
 
-        let init_res = self
-            .send_with_retry("Failed to initiate resumable upload", |token| {
+        // 1. Initiate Resumable Upload Session (PATCH in place if file already exists, POST otherwise)
+        let existing_file_id = self.find_file_in_parent(&parent_id, file_name).await?;
+
+        let init_res = if let Some(existing_id) = existing_file_id {
+            let patch_url = format!(
+                "{DRIVE_UPLOAD_BASE}/{existing_id}?uploadType=resumable&supportsAllDrives=true"
+            );
+            let patch_metadata = serde_json::json!({
+                "name": file_name
+            });
+            match self
+                .send_with_retry("Failed to initiate resumable update", |token| {
+                    let u = patch_url.clone();
+                    let m = patch_metadata.clone();
+                    let c = self.client.clone();
+                    async move {
+                        c.patch(&u)
+                            .bearer_auth(&token)
+                            .header("X-Upload-Content-Length", file_len.to_string())
+                            .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
+                            .json(&m)
+                            .send()
+                            .await
+                    }
+                })
+                .await
+            {
+                Ok(res) => res,
+                Err(RemoteStorageError::NotFound(_)) => {
+                    // Cached file ID was deleted externally; invalidate and fall back to creating a new file
+                    self.remove_cached_folder(&file_cache_key).await;
+                    let create_url =
+                        format!("{DRIVE_UPLOAD_BASE}?uploadType=resumable&supportsAllDrives=true");
+                    let create_metadata = serde_json::json!({
+                        "name": file_name,
+                        "parents": [parent_id]
+                    });
+                    self.send_with_retry("Failed to initiate resumable upload", |token| {
+                        let u = create_url.clone();
+                        let m = create_metadata.clone();
+                        let c = self.client.clone();
+                        async move {
+                            c.post(&u)
+                                .bearer_auth(&token)
+                                .header("X-Upload-Content-Length", file_len.to_string())
+                                .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
+                                .json(&m)
+                                .send()
+                                .await
+                        }
+                    })
+                    .await?
+                }
+                Err(RemoteStorageError::ProviderError(ref msg)) if msg.contains("404") => {
+                    self.remove_cached_folder(&file_cache_key).await;
+                    let create_url =
+                        format!("{DRIVE_UPLOAD_BASE}?uploadType=resumable&supportsAllDrives=true");
+                    let create_metadata = serde_json::json!({
+                        "name": file_name,
+                        "parents": [parent_id]
+                    });
+                    self.send_with_retry("Failed to initiate resumable upload", |token| {
+                        let u = create_url.clone();
+                        let m = create_metadata.clone();
+                        let c = self.client.clone();
+                        async move {
+                            c.post(&u)
+                                .bearer_auth(&token)
+                                .header("X-Upload-Content-Length", file_len.to_string())
+                                .header(header::CONTENT_TYPE, "application/json; charset=UTF-8")
+                                .json(&m)
+                                .send()
+                                .await
+                        }
+                    })
+                    .await?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            let init_url =
+                format!("{DRIVE_UPLOAD_BASE}?uploadType=resumable&supportsAllDrives=true");
+            let metadata_body = serde_json::json!({
+                "name": file_name,
+                "parents": [parent_id]
+            });
+
+            self.send_with_retry("Failed to initiate resumable upload", |token| {
                 let u = init_url.clone();
                 let m = metadata_body.clone();
                 let c = self.client.clone();
@@ -1032,7 +1113,8 @@ impl RemoteStorageBackend for GoogleDriveBackend {
                         .await
                 }
             })
-            .await?;
+            .await?
+        };
 
         let session_uri = init_res
             .headers()
@@ -1098,6 +1180,9 @@ impl RemoteStorageBackend for GoogleDriveBackend {
             .json()
             .await
             .map_err(|e| RemoteStorageError::Serialization(e.to_string()))?;
+
+        self.set_cached_folder(&file_cache_key, &uploaded_entry.id)
+            .await;
 
         if let Some(ref p) = progress {
             let _ = p
@@ -1280,6 +1365,9 @@ impl RemoteStorageBackend for GoogleDriveBackend {
                 Err(RemoteStorageError::ProviderError(ref msg)) if msg.contains("404") => {}
                 Err(e) => return Err(e),
             }
+
+            let file_cache_key = format!("__FILE__:{parent_id}:{file_name}");
+            self.remove_cached_folder(&file_cache_key).await;
         }
 
         Ok(())

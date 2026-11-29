@@ -15,6 +15,11 @@ pub async fn fetch_context_notes(
 }
 
 #[tauri::command]
+pub fn cancel_context_notes(state: State<'_, AppState>, slot: Option<String>) {
+    state.core.cancel_context_notes(slot.as_deref());
+}
+
+#[tauri::command]
 pub async fn update_ai_notes_settings(
     state: State<'_, AppState>,
     update: AiNotesSettingsUpdate,

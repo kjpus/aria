@@ -38,6 +38,8 @@ pub struct UploadAlbumResult {
     pub failed_items: Vec<UploadFailedItem>,
     pub new_tracks_uploaded: usize,
     pub already_synced_tracks: usize,
+    #[serde(default)]
+    pub metadata_updated: bool,
 }
 
 /// Executes the full upload pipeline for an album to a remote target.
@@ -128,21 +130,27 @@ pub async fn upload_album(
         }
     }
 
-    // 5. Check each track: has it already been uploaded with the same content?
+    // 5. Match each local track 1-to-1 against the remote manifest and check whether audio upload is needed
+    let track_matches = match existing_manifest {
+        Some(ref ex) => match_tracks_to_existing_manifest(&manifest.tracks, &ex.tracks),
+        None => vec![None; manifest.tracks.len()],
+    };
+
     let mut tracks_need_upload = Vec::with_capacity(tracks.len());
     let mut resolved_sizes = Vec::with_capacity(tracks.len());
 
-    for (track, manifest_track) in tracks.iter().zip(manifest.tracks.iter()) {
+    for (idx, (track, manifest_track)) in tracks.iter().zip(manifest.tracks.iter()).enumerate() {
         let is_from_target = track.path.starts_with(&format!("remote://{}/", target.id));
         let mut needs_upload = true;
         let mut track_size = manifest_track.file_size_bytes;
 
         if is_from_target {
             needs_upload = false;
-        } else if let Some(ref ex) = existing_manifest {
-            if let Some(matching) = ex.tracks.iter().find(|t| {
-                t.track_id == manifest_track.track_id || t.relative_file_name == manifest_track.relative_file_name
-            }) {
+        } else if let (Some(ref ex), Some(ref track_match)) = (&existing_manifest, &track_matches[idx]) {
+            let matching = &ex.tracks[track_match.existing_index];
+            // If the remote filename changed (e.g. title / track# / disc# edited), upload under the new filename
+            // and clean up the old remote filename once the upload succeeds.
+            if track_match.old_relative_file_name.is_none() {
                 let local_path = Path::new(&track.path);
                 let local_size = manifest_track.file_size_bytes;
                 let size_matches = local_size > 0 && local_size == matching.file_size_bytes;
@@ -207,18 +215,42 @@ pub async fn upload_album(
     let mut completed_files = 0usize;
     let mut completed_bytes = 0u64;
 
-    // Fast-path: if all tracks and cover are already on remote and manifest is current, skip uploading
+    // Detect metadata-only changes (e.g. composer/conductor/album/catalog/year tag edits where audio bytes
+    // stayed identical or stayed within FLAC padding) so aria-manifest.json and aria-library-index.json
+    // still refresh without re-uploading unchanged audio files.
     let any_new_tracks_for_manifest = match existing_manifest {
         None => !manifest.tracks.is_empty(),
-        Some(ref ex) => manifest.tracks.iter().any(|mt| {
-            !ex.tracks.iter().any(|et| et.track_id == mt.track_id || et.relative_file_name == mt.relative_file_name)
-        }),
+        Some(_) => track_matches.iter().any(Option::is_none),
     };
 
+    let manifest_metadata_changed = match existing_manifest {
+        None => false,
+        Some(ref ex) => {
+            let album_header_changed = ex.album_id != manifest.album_id
+                || ex.title != manifest.title
+                || ex.album_path != manifest.album_path
+                || (manifest.artwork_file_name.is_some()
+                    && ex.artwork_file_name != manifest.artwork_file_name);
+
+            let any_track_metadata_changed = manifest
+                .tracks
+                .iter()
+                .enumerate()
+                .any(|(idx, mt)| match &track_matches[idx] {
+                    Some(m) => manifest_track_metadata_changed(&ex.tracks[m.existing_index], mt),
+                    None => true,
+                });
+
+            album_header_changed || any_track_metadata_changed
+        }
+    };
+
+    // Fast-path: if all tracks, cover, and manifest metadata are already current on remote, skip uploading
     let all_already_synced = !cover_needs_upload
         && tracks_need_upload.iter().all(|&needs| !needs)
         && existing_manifest.is_some()
-        && !any_new_tracks_for_manifest;
+        && !any_new_tracks_for_manifest
+        && !manifest_metadata_changed;
 
     if all_already_synced {
         let now = Utc::now().to_rfc3339();
@@ -270,6 +302,7 @@ pub async fn upload_album(
             failed_items: Vec::new(),
             new_tracks_uploaded: 0,
             already_synced_tracks: tracks.len(),
+            metadata_updated: false,
         });
     }
 
@@ -295,6 +328,7 @@ pub async fn upload_album(
             failed_items,
             new_tracks_uploaded: 0,
             already_synced_tracks: 0,
+            metadata_updated: false,
         });
     }
 
@@ -347,6 +381,8 @@ pub async fn upload_album(
     let mut synced_items = Vec::new();
     let mut failed_items = Vec::new();
     let mut successful_manifest_track_ids = HashSet::new();
+    let mut replaced_existing_indices = HashSet::new();
+    let mut stale_remote_file_names = Vec::new();
     let mut new_tracks_uploaded = 0usize;
     let mut already_synced_tracks = 0usize;
     let now = Utc::now().to_rfc3339();
@@ -396,6 +432,12 @@ pub async fn upload_album(
                     );
 
                     successful_manifest_track_ids.insert(manifest_track.track_id.clone());
+                    if let Some(ref track_match) = track_matches[idx] {
+                        replaced_existing_indices.insert(track_match.existing_index);
+                        if let Some(ref old_name) = track_match.old_relative_file_name {
+                            stale_remote_file_names.push(old_name.clone());
+                        }
+                    }
                     synced_items.push(RemoteSyncedItem {
                         item_id: manifest_track.track_id.clone(),
                         remote_target_id: target.id.clone(),
@@ -458,6 +500,9 @@ pub async fn upload_album(
             );
 
             successful_manifest_track_ids.insert(manifest_track.track_id.clone());
+            if let Some(ref track_match) = track_matches[idx] {
+                replaced_existing_indices.insert(track_match.existing_index);
+            }
             synced_items.push(RemoteSyncedItem {
                 item_id: manifest_track.track_id.clone(),
                 remote_target_id: target.id.clone(),
@@ -475,25 +520,28 @@ pub async fn upload_album(
     // Only keep tracks in this run that actually succeeded or were already synced
     manifest.tracks.retain(|t| successful_manifest_track_ids.contains(&t.track_id));
 
-    // 10. Merge with existing remote manifest to preserve previously-uploaded tracks from other playlists/syncs
-    let any_files_uploaded = cover_needs_upload || tracks_need_upload.iter().any(|&b| b);
-    let any_new_tracks_for_manifest = match existing_manifest {
-        None => !manifest.tracks.is_empty(),
-        Some(ref ex) => manifest.tracks.iter().any(|mt| {
-            !ex.tracks.iter().any(|et| et.track_id == mt.track_id || et.relative_file_name == mt.relative_file_name)
-        }),
-    };
+    // 10. Merge with existing remote manifest to preserve previously-uploaded tracks from other playlists/syncs,
+    // while replacing any matched tracks whose tags or filenames changed.
+    let any_files_uploaded = cover_needs_upload || new_tracks_uploaded > 0;
     let any_tracks_remotely = !manifest.tracks.is_empty()
         || existing_manifest.as_ref().map(|ex| !ex.tracks.is_empty()).unwrap_or(false);
 
-    let should_update_manifest = any_tracks_remotely && (existing_manifest.is_none() || any_files_uploaded || any_new_tracks_for_manifest);
+    let should_update_manifest = any_tracks_remotely
+        && (existing_manifest.is_none()
+            || any_files_uploaded
+            || any_new_tracks_for_manifest
+            || manifest_metadata_changed);
 
     if let Some(ref ex) = existing_manifest {
-        if ex.album_id == manifest.album_id {
+        if ex.album_id == manifest.album_id || !replaced_existing_indices.is_empty() {
             let mut merged_tracks = manifest.tracks.clone();
-            for ex_track in &ex.tracks {
+            for (ex_idx, ex_track) in ex.tracks.iter().enumerate() {
+                if replaced_existing_indices.contains(&ex_idx) {
+                    continue;
+                }
                 let already_present = merged_tracks.iter().any(|t| {
-                    t.track_id == ex_track.track_id || t.relative_file_name == ex_track.relative_file_name
+                    t.track_id == ex_track.track_id
+                        || t.relative_file_name == ex_track.relative_file_name
                 });
                 if !already_present {
                     merged_tracks.push(ex_track.clone());
@@ -521,37 +569,50 @@ pub async fn upload_album(
             if manifest.artwork_file_name.is_none() {
                 manifest.artwork_file_name = ex.artwork_file_name.clone();
             }
-            for c in &ex.composers {
-                if !manifest.composers.contains(c) {
-                    manifest.composers.push(c.clone());
-                }
+
+            // Recompute album-level credits from the merged track set so tag corrections
+            // cleanly replace outdated values instead of accumulating stale ones.
+            manifest.composers = extract_unique_manifest_fields(&manifest.tracks, "composer");
+            manifest.conductors = extract_unique_manifest_fields(&manifest.tracks, "conductor");
+            manifest.ensembles = extract_unique_manifest_fields(&manifest.tracks, "ensemble");
+            manifest.soloists = extract_unique_manifest_fields(&manifest.tracks, "soloist");
+            manifest.catalog_numbers = extract_unique_manifest_fields(&manifest.tracks, "catalog");
+            manifest.year = extract_unique_manifest_fields(&manifest.tracks, "year")
+                .into_iter()
+                .next()
+                .or_else(|| ex.year.clone());
+        }
+    }
+
+    // Clean up old remote audio files whose systematic filename changed (only after the new file succeeded
+    // and only if no track in the merged manifest still references the old filename).
+    if !stale_remote_file_names.is_empty() {
+        let active_relative_names: HashSet<&str> = manifest
+            .tracks
+            .iter()
+            .map(|t| t.relative_file_name.as_str())
+            .collect();
+        let mut deleted_names = HashSet::new();
+        for old_name in stale_remote_file_names {
+            if active_relative_names.contains(old_name.as_str())
+                || !deleted_names.insert(old_name.clone())
+            {
+                continue;
             }
-            for c in &ex.conductors {
-                if !manifest.conductors.contains(c) {
-                    manifest.conductors.push(c.clone());
+            let stale_path = format!("{relative_folder}/{old_name}");
+            if let Err(e) = backend.delete_file(&stale_path).await {
+                if !matches!(e, RemoteStorageError::NotFound(_)) {
+                    tracing::warn!(
+                        stale_path = %stale_path,
+                        error = %e,
+                        "Failed to remove superseded remote track file after rename"
+                    );
                 }
-            }
-            for e in &ex.ensembles {
-                if !manifest.ensembles.contains(e) {
-                    manifest.ensembles.push(e.clone());
-                }
-            }
-            for s in &ex.soloists {
-                if !manifest.soloists.contains(s) {
-                    manifest.soloists.push(s.clone());
-                }
-            }
-            for cat in &ex.catalog_numbers {
-                if !manifest.catalog_numbers.contains(cat) {
-                    manifest.catalog_numbers.push(cat.clone());
-                }
-            }
-            if manifest.year.is_none() && ex.year.is_some() {
-                manifest.year = ex.year.clone();
             }
         }
     }
 
+    let mut metadata_updated = false;
     if should_update_manifest {
         emit_progress(
             progress_tx.as_ref(),
@@ -578,6 +639,8 @@ pub async fn upload_album(
                     path: remote_manifest_path.clone(),
                     error: format!("Failed to write manifest: {e}"),
                 });
+            } else {
+                metadata_updated = true;
             }
         }
 
@@ -608,7 +671,12 @@ pub async fn upload_album(
         };
 
         let summary = build_master_album_summary(&manifest, &relative_folder);
-        master_index.albums.retain(|a| a.album_id != manifest.album_id);
+        let old_album_id = existing_manifest.as_ref().map(|ex| ex.album_id.as_str());
+        master_index.albums.retain(|a| {
+            a.album_id != manifest.album_id
+                && old_album_id != Some(a.album_id.as_str())
+                && !a.relative_folder.eq_ignore_ascii_case(&relative_folder)
+        });
         master_index.albums.push(summary);
         master_index.updated_at = now.clone();
 
@@ -662,7 +730,193 @@ pub async fn upload_album(
         failed_items,
         new_tracks_uploaded,
         already_synced_tracks,
+        metadata_updated,
     })
+}
+
+#[derive(Debug, Clone)]
+struct TrackMatch {
+    existing_index: usize,
+    old_relative_file_name: Option<String>,
+}
+
+fn first_mapped_field<'a>(track: &'a ManifestTrack, key: &str) -> Option<&'a str> {
+    track
+        .mapped_fields
+        .get(key)
+        .and_then(|values| values.first())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn audio_identity_compatible(existing: &ManifestTrack, current: &ManifestTrack) -> bool {
+    let format_matches = existing.audio.format.is_empty()
+        || current.audio.format.is_empty()
+        || existing.audio.format.eq_ignore_ascii_case(&current.audio.format);
+    let duration_matches = existing.audio.duration_ms == 0
+        || current.audio.duration_ms == 0
+        || existing.audio.duration_ms == current.audio.duration_ms;
+    let sample_rate_matches = existing.audio.sample_rate == current.audio.sample_rate;
+    let channels_matches = existing.audio.channels == current.audio.channels;
+    format_matches && duration_matches && sample_rate_matches && channels_matches
+}
+
+fn manifest_track_metadata_changed(existing: &ManifestTrack, current: &ManifestTrack) -> bool {
+    existing.track_id != current.track_id
+        || existing.relative_file_name != current.relative_file_name
+        || existing.file_name != current.file_name
+        || existing.audio != current.audio
+        || existing.raw_tags != current.raw_tags
+        || existing.mapped_fields != current.mapped_fields
+}
+
+fn extract_unique_manifest_fields(tracks: &[ManifestTrack], field_key: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    for track in tracks {
+        if let Some(entries) = track.mapped_fields.get(field_key) {
+            for entry in entries {
+                let trimmed = entry.trim();
+                if !trimmed.is_empty() && !values.iter().any(|existing: &String| existing == trimmed)
+                {
+                    values.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    values
+}
+
+fn match_tracks_to_existing_manifest(
+    manifest_tracks: &[ManifestTrack],
+    existing_tracks: &[ManifestTrack],
+) -> Vec<Option<TrackMatch>> {
+    let mut matches: Vec<Option<TrackMatch>> = (0..manifest_tracks.len()).map(|_| None).collect();
+    let mut used_existing = vec![false; existing_tracks.len()];
+
+    // Pass 1a: exact track_id match
+    for (idx, mt) in manifest_tracks.iter().enumerate() {
+        if let Some((ex_idx, et)) = existing_tracks
+            .iter()
+            .enumerate()
+            .find(|(j, et)| !used_existing[*j] && et.track_id == mt.track_id)
+        {
+            used_existing[ex_idx] = true;
+            let old_relative_file_name = (et.relative_file_name != mt.relative_file_name)
+                .then(|| et.relative_file_name.clone());
+            matches[idx] = Some(TrackMatch {
+                existing_index: ex_idx,
+                old_relative_file_name,
+            });
+        }
+    }
+
+    // Pass 1b: exact relative_file_name match
+    for (idx, mt) in manifest_tracks.iter().enumerate() {
+        if matches[idx].is_some() {
+            continue;
+        }
+        if let Some((ex_idx, _)) = existing_tracks
+            .iter()
+            .enumerate()
+            .find(|(j, et)| !used_existing[*j] && et.relative_file_name == mt.relative_file_name)
+        {
+            used_existing[ex_idx] = true;
+            matches[idx] = Some(TrackMatch {
+                existing_index: ex_idx,
+                old_relative_file_name: None,
+            });
+        }
+    }
+
+    // Pass 2: match renamed tracks (where title/track#/disc# changed relative_file_name) via original
+    // local file_name + compatible audio properties, with disc/track/size disambiguation for multi-disc albums.
+    for (idx, mt) in manifest_tracks.iter().enumerate() {
+        if matches[idx].is_some() {
+            continue;
+        }
+
+        let mut candidates: Vec<usize> = if !mt.file_name.is_empty() {
+            existing_tracks
+                .iter()
+                .enumerate()
+                .filter(|(j, et)| {
+                    !used_existing[*j]
+                        && et.file_name.eq_ignore_ascii_case(&mt.file_name)
+                        && audio_identity_compatible(et, mt)
+                })
+                .map(|(j, _)| j)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if candidates.len() > 1 {
+            let cur_disc = first_mapped_field(mt, "disk_number");
+            let by_disc: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&j| first_mapped_field(&existing_tracks[j], "disk_number") == cur_disc)
+                .collect();
+            if !by_disc.is_empty() {
+                candidates = by_disc;
+            }
+        }
+        if candidates.len() > 1 {
+            let cur_track = first_mapped_field(mt, "track_number");
+            let by_track: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&j| first_mapped_field(&existing_tracks[j], "track_number") == cur_track)
+                .collect();
+            if !by_track.is_empty() {
+                candidates = by_track;
+            }
+        }
+        if candidates.len() > 1 && mt.file_size_bytes > 0 {
+            let by_size: Vec<usize> = candidates
+                .iter()
+                .copied()
+                .filter(|&j| existing_tracks[j].file_size_bytes == mt.file_size_bytes)
+                .collect();
+            if !by_size.is_empty() {
+                candidates = by_size;
+            }
+        }
+
+        // Fallback if the local file itself was also renamed on disk: match uniquely by exact size + audio + disc/track
+        if candidates.is_empty() && mt.file_size_bytes > 0 {
+            let cur_disc = first_mapped_field(mt, "disk_number");
+            let cur_track = first_mapped_field(mt, "track_number");
+            if cur_disc.is_some() || cur_track.is_some() {
+                candidates = existing_tracks
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, et)| {
+                        !used_existing[*j]
+                            && et.file_size_bytes == mt.file_size_bytes
+                            && audio_identity_compatible(et, mt)
+                            && first_mapped_field(et, "disk_number") == cur_disc
+                            && first_mapped_field(et, "track_number") == cur_track
+                    })
+                    .map(|(j, _)| j)
+                    .collect();
+            }
+        }
+
+        if candidates.len() == 1 {
+            let ex_idx = candidates[0];
+            used_existing[ex_idx] = true;
+            let et = &existing_tracks[ex_idx];
+            let old_relative_file_name = (et.relative_file_name != mt.relative_file_name)
+                .then(|| et.relative_file_name.clone());
+            matches[idx] = Some(TrackMatch {
+                existing_index: ex_idx,
+                old_relative_file_name,
+            });
+        }
+    }
+
+    matches
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1090,7 +1344,7 @@ pub async fn sync_remote_library(
                     }
                 };
 
-                // Download and cache cover art locally if present
+                // Download and cache cover art locally if present (refreshing when the album manifest updated)
                 let mut local_art_path: Option<String> = None;
                 if let Some(ref art_file_name) = summary.artwork_file_name {
                     let clean_album_id: String = manifest
@@ -1099,16 +1353,14 @@ pub async fn sync_remote_library(
                         .map(|ch| if ch.is_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
                         .collect();
                     let target_art_file = artwork_cache_dir.join(format!("{clean_album_id}.jpg"));
+                    let remote_art_path = format!("{rel_folder}/{art_file_name}");
 
-                    if target_art_file.exists() {
-                        local_art_path = Some(target_art_file.to_string_lossy().to_string());
-                    } else {
-                        let remote_art_path = format!("{rel_folder}/{art_file_name}");
-                        if let Ok(art_bytes) = backend.read_bytes(&remote_art_path).await {
-                            if let Ok(()) = tokio::fs::write(&target_art_file, &art_bytes).await {
-                                local_art_path = Some(target_art_file.to_string_lossy().to_string());
-                            }
+                    if let Ok(art_bytes) = backend.read_bytes(&remote_art_path).await {
+                        if let Ok(()) = tokio::fs::write(&target_art_file, &art_bytes).await {
+                            local_art_path = Some(target_art_file.to_string_lossy().to_string());
                         }
+                    } else if target_art_file.exists() {
+                        local_art_path = Some(target_art_file.to_string_lossy().to_string());
                     }
                 }
 
