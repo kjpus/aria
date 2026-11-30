@@ -71,6 +71,8 @@ struct PlaybackBackend {
     output_device: OutputDeviceSnapshot,
     active: Option<ActivePlayback>,
     prewarmed: Option<ActivePlayback>,
+    #[cfg(target_os = "android")]
+    prewarming_track_id: Option<String>,
     last_request: Option<PlayTrackRequest>,
     saved_position: Option<Duration>,
     queue: Vec<PlayTrackRequest>,
@@ -175,6 +177,8 @@ impl Default for PlaybackBackend {
             output_device,
             active: None,
             prewarmed: None,
+            #[cfg(target_os = "android")]
+            prewarming_track_id: None,
             last_request: None,
             saved_position: None,
             queue: Vec::new(),
@@ -236,6 +240,8 @@ impl PlaybackService {
                 output_device,
                 active: None,
                 prewarmed: None,
+                #[cfg(target_os = "android")]
+                prewarming_track_id: None,
                 last_request: normalized_session
                     .current_queue_index
                     .and_then(|index| normalized_session.queue.get(index))
@@ -263,6 +269,16 @@ impl PlaybackService {
             ordered_queue: backend.ordered_queue.clone(),
             current_queue_index: backend.current_queue_index,
         }
+    }
+
+    pub fn next_queue_remote_track_id(&self) -> Option<String> {
+        let backend = self.backend.lock().expect("playback backend poisoned");
+        let next_idx = backend.current_queue_index?.checked_add(1)?;
+        let next_req = backend.queue.get(next_idx)?;
+        next_req
+            .path
+            .starts_with("remote://")
+            .then(|| next_req.queue_item.id.clone())
     }
 
     pub fn list_output_devices(&self) -> Result<Vec<OutputDeviceSnapshot>, PlaybackError> {
@@ -821,7 +837,7 @@ impl PlaybackService {
                 let duration_ms = request.queue_item.duration_ms;
                 let remaining_ms = duration_ms.saturating_sub(position_ms);
                 if remaining_ms <= 15_000 || position_ms >= 3_000 {
-                    maybe_prewarm_next_track(&mut backend);
+                    maybe_prewarm_next_track(&mut backend, &self.backend);
                 }
             }
             return;
@@ -1103,13 +1119,26 @@ fn find_cached_file_in_dir(cache_dir: &std::path::Path, track_id: &str) -> Optio
     None
 }
 
-fn maybe_prewarm_next_track(backend: &mut PlaybackBackend) {
+#[cfg(not(target_os = "android"))]
+fn maybe_prewarm_next_track(
+    _backend: &mut PlaybackBackend,
+    _backend_arc: &Arc<Mutex<PlaybackBackend>>,
+) {
+    // Pre-warming is only used for Android AudioTrack gapless handover.
+}
+
+#[cfg(target_os = "android")]
+fn maybe_prewarm_next_track(
+    backend: &mut PlaybackBackend,
+    backend_arc: &Arc<Mutex<PlaybackBackend>>,
+) {
     let next_index = match backend
         .current_queue_index
         .and_then(|idx| (idx + 1 < backend.queue.len()).then_some(idx + 1))
     {
         Some(idx) => idx,
         None => {
+            backend.prewarming_track_id = None;
             if let Some(stale) = backend.prewarmed.take() {
                 std::thread::spawn(move || drop(stale));
             }
@@ -1127,69 +1156,120 @@ fn maybe_prewarm_next_track(backend: &mut PlaybackBackend) {
             return;
         }
     }
+    if backend.prewarming_track_id.as_deref() == Some(next_request.queue_item.id.as_str()) {
+        return;
+    }
 
     if let Some(stale) = backend.prewarmed.take() {
         std::thread::spawn(move || drop(stale));
     }
 
-    let is_local_playable = !next_request.path.starts_with("remote://")
-        && std::path::Path::new(&next_request.path).exists();
+    // Offload file lookup, Symphonia probing, and Android AudioTrack pre-buffering onto a
+    // background thread so `PlaybackService::snapshot()` / `refresh_state()` never stalls
+    // the playback publisher or UI while holding `backend` and `state` locks.
+    let target_track_id = next_request.queue_item.id.clone();
+    backend.prewarming_track_id = Some(target_track_id.clone());
+    let preferences = backend.preferences.clone();
+    let backend_arc = Arc::clone(backend_arc);
 
-    let mut next_request = next_request;
-    if !is_local_playable {
-        if let Some(local_path) = find_local_cached_file(&next_request.queue_item.id) {
-            if let Some(req) = backend.queue.get_mut(next_index) {
-                req.path = local_path.clone();
-            }
-            next_request.path = local_path;
-        } else {
-            return;
-        }
-    }
+    let _ = std::thread::Builder::new()
+        .name("aria-prewarm".into())
+        .spawn(move || {
+            let mut next_request = next_request;
+            let is_local_playable = !next_request.path.starts_with("remote://")
+                && std::path::Path::new(&next_request.path).exists();
 
-    #[cfg(not(target_os = "android"))]
-    let _ = next_request;
+            if !is_local_playable {
+                if let Some(local_path) = find_local_cached_file(&target_track_id) {
+                    if let Ok(mut guard) = backend_arc.lock() {
+                        if let Some(req) = guard
+                            .queue
+                            .iter_mut()
+                            .find(|r| r.queue_item.id == target_track_id)
+                        {
+                            req.path = local_path.clone();
+                        }
+                    }
+                    next_request.path = local_path;
+                } else {
+                    if let Ok(mut guard) = backend_arc.lock() {
+                        if guard.prewarming_track_id.as_deref() == Some(target_track_id.as_str()) {
+                            guard.prewarming_track_id = None;
+                        }
+                    }
+                    return;
+                }
+            }
 
-    #[cfg(target_os = "android")]
-    {
-        let preferences = backend.preferences.clone();
-        match resolve_output_target(&preferences, false).and_then(|target| {
-            ExclusivePlayer::open_prewarmed(
-                &target.snapshot.id,
-                &next_request.path,
-                preferences.volume,
-            )
-            .map(|player| (player, target.snapshot))
-        }) {
-            Ok((player, _snapshot)) => {
-                aria_domain::log_diagnostic(
-                    aria_domain::DiagnosticSubsystem::Playback,
-                    aria_domain::DiagnosticLogLevel::Info,
-                    format!(
-                        "Successfully pre-warmed next track in lookahead buffer: '{}' ({})",
-                        next_request.queue_item.title,
-                        player.audio_spec_string()
-                    ),
-                    None,
-                );
-                backend.prewarmed = Some(ActivePlayback::Exclusive {
-                    player,
-                    request: next_request,
-                });
+            let prewarm_result = resolve_output_target(&preferences, false).and_then(|target| {
+                ExclusivePlayer::open_prewarmed(
+                    &target.snapshot.id,
+                    &next_request.path,
+                    preferences.volume,
+                )
+                .map(|player| (player, target.snapshot))
+            });
+
+            match prewarm_result {
+                Ok((player, _snapshot)) => {
+                    let audio_spec = player.audio_spec_string();
+                    let title = next_request.queue_item.title.clone();
+                    let mut discarded: Option<ActivePlayback> = None;
+
+                    if let Ok(mut guard) = backend_arc.lock() {
+                        if guard.prewarming_track_id.as_deref() == Some(target_track_id.as_str()) {
+                            guard.prewarming_track_id = None;
+                        }
+                        let still_next = guard
+                            .current_queue_index
+                            .and_then(|idx| guard.queue.get(idx + 1))
+                            .is_some_and(|req| req.queue_item.id == target_track_id);
+                        if still_next {
+                            aria_domain::log_diagnostic(
+                                aria_domain::DiagnosticSubsystem::Playback,
+                                aria_domain::DiagnosticLogLevel::Info,
+                                format!(
+                                    "Successfully pre-warmed next track in lookahead buffer: '{title}' ({audio_spec})"
+                                ),
+                                None,
+                            );
+                            discarded = guard.prewarmed.replace(ActivePlayback::Exclusive {
+                                player,
+                                request: next_request,
+                            });
+                        } else {
+                            discarded = Some(ActivePlayback::Exclusive {
+                                player,
+                                request: next_request,
+                            });
+                        }
+                    } else {
+                        discarded = Some(ActivePlayback::Exclusive {
+                            player,
+                            request: next_request,
+                        });
+                    }
+
+                    drop(discarded);
+                }
+                Err(error) => {
+                    if let Ok(mut guard) = backend_arc.lock() {
+                        if guard.prewarming_track_id.as_deref() == Some(target_track_id.as_str()) {
+                            guard.prewarming_track_id = None;
+                        }
+                    }
+                    aria_domain::log_diagnostic(
+                        aria_domain::DiagnosticSubsystem::Playback,
+                        aria_domain::DiagnosticLogLevel::Debug,
+                        format!(
+                            "Pre-warming next track '{}' deferred: {error}",
+                            next_request.queue_item.title
+                        ),
+                        None,
+                    );
+                }
             }
-            Err(error) => {
-                aria_domain::log_diagnostic(
-                    aria_domain::DiagnosticSubsystem::Playback,
-                    aria_domain::DiagnosticLogLevel::Debug,
-                    format!(
-                        "Pre-warming next track '{}' deferred: {error}",
-                        next_request.queue_item.title
-                    ),
-                    None,
-                );
-            }
-        }
-    }
+        });
 }
 
 fn current_queue_request(backend: &PlaybackBackend) -> Option<&PlayTrackRequest> {

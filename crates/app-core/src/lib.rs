@@ -619,7 +619,7 @@ impl AppCore {
         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
             snapshot.clone(),
         )));
-        self.trigger_sliding_window_prefetch().await;
+        self.spawn_sliding_window_prefetch();
         Ok(snapshot)
     }
 
@@ -634,7 +634,7 @@ impl AppCore {
         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
             snapshot.clone(),
         )));
-        self.trigger_sliding_window_prefetch().await;
+        self.spawn_sliding_window_prefetch();
         Ok(snapshot)
     }
 
@@ -643,7 +643,7 @@ impl AppCore {
         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
             snapshot.clone(),
         )));
-        self.trigger_sliding_window_prefetch().await;
+        self.spawn_sliding_window_prefetch();
         snapshot
     }
 
@@ -700,7 +700,7 @@ impl AppCore {
             snapshot.clone(),
         )));
         if start_playing {
-            self.trigger_sliding_window_prefetch().await;
+            self.spawn_sliding_window_prefetch();
         }
         Ok(snapshot)
     }
@@ -720,7 +720,7 @@ impl AppCore {
         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
             snapshot.clone(),
         )));
-        self.trigger_sliding_window_prefetch().await;
+        self.spawn_sliding_window_prefetch();
         Ok(snapshot)
     }
 
@@ -735,7 +735,7 @@ impl AppCore {
         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
             snapshot.clone(),
         )));
-        self.trigger_sliding_window_prefetch().await;
+        self.spawn_sliding_window_prefetch();
         Ok(snapshot)
     }
 
@@ -792,7 +792,7 @@ impl AppCore {
                             self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
                                 snapshot.clone(),
                             )));
-                            self.trigger_sliding_window_prefetch().await;
+                            self.spawn_sliding_window_prefetch();
                             return Ok(snapshot);
                         }
                         Err(playback_err) => {
@@ -838,6 +838,12 @@ impl AppCore {
         request: &mut PlayTrackRequest,
         active_window_ids: &[String],
     ) -> Result<bool, AppCoreError> {
+        let is_remote_uri = request.path.starts_with("remote://");
+        // Fast path: existing local files need no cache lookup, library scan, or remote resolution.
+        if !is_remote_uri && std::path::Path::new(&request.path).exists() {
+            return Ok(false);
+        }
+
         let track_id = &request.queue_item.id;
 
         // 1. If already cached locally, update path to local cached path
@@ -857,37 +863,25 @@ impl AppCore {
 
         // 2. Fast check: if this is a remote track but an identical local file exists on disk,
         // play it directly with zero network delay and bit-perfect playback.
-        let library = self.library.snapshot().await;
-        let queue_track_meta = library.tracks.iter().find(|t| t.id == *track_id);
-
-        if request.path.starts_with("remote://") {
-            if let Some(remote_meta) = queue_track_meta {
-                if let Some(local_track) = library.tracks.iter().find(|t| {
-                    !t.path.starts_with("remote://")
-                        && (t.file_name == remote_meta.file_name
-                            || (t.mapped_fields.get("title") == remote_meta.mapped_fields.get("title")
-                                && t.mapped_fields.get("album") == remote_meta.mapped_fields.get("album")
-                                && t.mapped_fields.get("track_number") == remote_meta.mapped_fields.get("track_number")
-                                && t.mapped_fields.get("disk_number") == remote_meta.mapped_fields.get("disk_number")))
-                        && std::path::Path::new(&t.path).exists()
-                }) {
-                    let local_path_str = local_track.path.clone();
-                    aria_domain::log_diagnostic(
-                        aria_domain::DiagnosticSubsystem::Download,
-                        aria_domain::DiagnosticLogLevel::Info,
-                        format!("Remote track '{track_id}' matched identical local file: {local_path_str}"),
-                        None,
-                    );
-                    request.path = local_path_str.clone();
-                    self.playback
-                        .update_queue_track_path(track_id, local_path_str);
-                    return Ok(true);
-                }
+        if is_remote_uri {
+            if let Some(local_path_str) = self.library.find_local_equivalent_path(track_id).await {
+                aria_domain::log_diagnostic(
+                    aria_domain::DiagnosticSubsystem::Download,
+                    aria_domain::DiagnosticLogLevel::Info,
+                    format!(
+                        "Remote track '{track_id}' matched identical local file: {local_path_str}"
+                    ),
+                    None,
+                );
+                request.path = local_path_str.clone();
+                self.playback
+                    .update_queue_track_path(track_id, local_path_str);
+                return Ok(true);
             }
         }
 
         // 3. Identify if this is a remote track
-        let (target_id, mut rel_path, checksum) = if request.path.starts_with("remote://") {
+        let (target_id, mut rel_path, checksum) = if is_remote_uri {
             let stripped = &request.path["remote://".len()..];
             if let Some((t_id, r_path)) = stripped.split_once('/') {
                 let chk = self
@@ -910,10 +904,12 @@ impl AppCore {
             return Ok(false);
         };
 
+        let queue_track_meta = self.library.track_by_id(track_id).await;
+
         // 4. Self-heal: If rel_path is from an older folder layout, check remote_synced_items
         if let Some(filename) = std::path::Path::new(&rel_path).file_name().and_then(|f| f.to_str()) {
             let mut hints: Vec<&str> = Vec::new();
-            if let Some(remote_meta) = queue_track_meta {
+            if let Some(ref remote_meta) = queue_track_meta {
                 if let Some(album_vals) = remote_meta.mapped_fields.get("album") {
                     for a in album_vals {
                         hints.push(a.as_str());
@@ -1075,6 +1071,15 @@ impl AppCore {
         Ok(true)
     }
 
+    fn spawn_sliding_window_prefetch(&self) {
+        let core = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                core.trigger_sliding_window_prefetch().await;
+            });
+        }
+    }
+
     async fn trigger_sliding_window_prefetch(&self) {
         let session = self.playback.persisted_session();
         let Some(current_idx) = session.current_queue_index else {
@@ -1082,6 +1087,16 @@ impl AppCore {
         };
 
         let n = self.cache_manager.window_size();
+        let upcoming: Vec<&PlayTrackRequest> = (1..n)
+            .filter_map(|i| session.queue.get(current_idx + i))
+            .filter(|req| {
+                req.path.starts_with("remote://") || !std::path::Path::new(&req.path).exists()
+            })
+            .collect();
+        if upcoming.is_empty() {
+            return;
+        }
+
         let mut active_window_ids = Vec::new();
         for i in 0..n {
             if let Some(item) = session.queue.get(current_idx + i) {
@@ -1093,82 +1108,93 @@ impl AppCore {
             Ok(t) => t,
             Err(_) => return,
         };
+        if targets.is_empty() {
+            return;
+        }
 
-        let library = self.library.snapshot().await;
         let mut candidates = Vec::new();
-        for i in 1..n {
-            if let Some(req) = session.queue.get(current_idx + i) {
-                let track_id = &req.queue_item.id;
-                if let Some(cached_path) = self.cache_manager.get_cached_path(track_id).await {
-                    let local_path_str = cached_path.to_string_lossy().to_string();
-                    if req.path.starts_with("remote://") {
-                        self.playback.update_queue_track_path(track_id, local_path_str);
-                    }
-                    continue;
+        for req in upcoming {
+            let track_id = &req.queue_item.id;
+            if let Some(cached_path) = self.cache_manager.get_cached_path(track_id).await {
+                let local_path_str = cached_path.to_string_lossy().to_string();
+                if req.path.starts_with("remote://") {
+                    self.playback.update_queue_track_path(track_id, local_path_str);
                 }
+                continue;
+            }
 
-                let (target_id, mut rel_path, checksum) = if req.path.starts_with("remote://") {
-                    let stripped = &req.path["remote://".len()..];
-                    if let Some((t_id, r_path)) = stripped.split_once('/') {
-                        let chk = self
-                            .database
-                            .find_remote_synced_item(track_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|s| s.checksum);
-                        (t_id.to_string(), r_path.to_string(), chk)
-                    } else {
-                        continue;
-                    }
-                } else if !std::path::Path::new(&req.path).exists() {
-                    if let Ok(Some(synced)) = self.database.find_remote_synced_item(track_id) {
-                        (synced.remote_target_id, synced.remote_path, synced.checksum)
-                    } else {
-                        continue;
-                    }
+            let (target_id, mut rel_path, checksum) = if req.path.starts_with("remote://") {
+                let stripped = &req.path["remote://".len()..];
+                if let Some((t_id, r_path)) = stripped.split_once('/') {
+                    let chk = self
+                        .database
+                        .find_remote_synced_item(track_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.checksum);
+                    (t_id.to_string(), r_path.to_string(), chk)
                 } else {
                     continue;
-                };
+                }
+            } else if !std::path::Path::new(&req.path).exists() {
+                if let Ok(Some(synced)) = self.database.find_remote_synced_item(track_id) {
+                    (synced.remote_target_id, synced.remote_path, synced.checksum)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
 
-                if let Some(filename) = std::path::Path::new(&rel_path).file_name().and_then(|f| f.to_str()) {
-                    let mut hints: Vec<&str> = Vec::new();
-                    if let Some(meta) = library.tracks.iter().find(|t| t.id == *track_id) {
-                        if let Some(album_vals) = meta.mapped_fields.get("album") {
-                            for a in album_vals {
-                                hints.push(a.as_str());
-                            }
-                        }
-                        if let Some(artist_vals) = meta.mapped_fields.get("soloist")
-                            .or_else(|| meta.mapped_fields.get("artist"))
-                            .or_else(|| meta.mapped_fields.get("conductor"))
-                        {
-                            for a in artist_vals {
-                                hints.push(a.as_str());
-                            }
+            if let Some(filename) = std::path::Path::new(&rel_path).file_name().and_then(|f| f.to_str()) {
+                let meta = self.library.track_by_id(track_id).await;
+                let mut hints: Vec<&str> = Vec::new();
+                if let Some(ref meta) = meta {
+                    if let Some(album_vals) = meta.mapped_fields.get("album") {
+                        for a in album_vals {
+                            hints.push(a.as_str());
                         }
                     }
-                    if !req.queue_item.subtitle.is_empty() {
-                        hints.push(&req.queue_item.subtitle);
-                    }
-                    if let Ok(Some(synced)) = self.database.find_remote_synced_track_by_hints(&target_id, filename, &hints) {
-                        if synced.remote_path != rel_path {
-                            let new_full_path = format!("remote://{target_id}/{}", synced.remote_path);
-                            let _ = self.database.update_scanned_track_path(track_id, &new_full_path);
-                            self.library.update_track_path(track_id, &new_full_path).await;
-                            rel_path = synced.remote_path;
+                    if let Some(artist_vals) = meta
+                        .mapped_fields
+                        .get("soloist")
+                        .or_else(|| meta.mapped_fields.get("artist"))
+                        .or_else(|| meta.mapped_fields.get("conductor"))
+                    {
+                        for a in artist_vals {
+                            hints.push(a.as_str());
                         }
                     }
                 }
-
-                if let Some(target) = targets.iter().find(|t| t.id == target_id) {
-                    candidates.push(PrefetchCandidate {
-                        track_id: track_id.clone(),
-                        title: req.queue_item.title.clone(),
-                        remote_path: rel_path,
-                        expected_checksum: checksum,
-                        target: target.clone(),
-                    });
+                if !req.queue_item.subtitle.is_empty() {
+                    hints.push(&req.queue_item.subtitle);
                 }
+                if let Ok(Some(synced)) =
+                    self.database
+                        .find_remote_synced_track_by_hints(&target_id, filename, &hints)
+                {
+                    if synced.remote_path != rel_path {
+                        let new_full_path =
+                            format!("remote://{target_id}/{}", synced.remote_path);
+                        let _ = self
+                            .database
+                            .update_scanned_track_path(track_id, &new_full_path);
+                        self.library
+                            .update_track_path(track_id, &new_full_path)
+                            .await;
+                        rel_path = synced.remote_path;
+                    }
+                }
+            }
+
+            if let Some(target) = targets.iter().find(|t| t.id == target_id) {
+                candidates.push(PrefetchCandidate {
+                    track_id: track_id.clone(),
+                    title: req.queue_item.title.clone(),
+                    remote_path: rel_path,
+                    expected_checksum: checksum,
+                    target: target.clone(),
+                });
             }
         }
 
@@ -1425,22 +1451,34 @@ impl AppCore {
             .name("aria-playback-publisher".into())
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_current_thread()
+                // Multi-thread runtime so spawned prefetch / buffering-resolution tasks
+                // (which do SQLite / network / disk work) can never starve the 150ms
+                // playback position & track-change polling loop.
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .thread_name("aria-playback-pub-worker")
+                    .thread_stack_size(2 * 1024 * 1024)
                     .enable_all()
                     .build()
                     .expect("failed to create playback publisher runtime");
 
                 runtime.block_on(async move {
-                    let mut last_snapshot = playback.snapshot().await;
+                    let mut last_polled_snapshot = playback.snapshot().await;
+                    let mut last_emitted_snapshot = last_polled_snapshot.clone();
+                    let mut last_emit_at = std::time::Instant::now();
                     let resolving_index: Arc<tokio::sync::Mutex<Option<usize>>> =
                         Arc::new(tokio::sync::Mutex::new(None));
 
                     loop {
-                        let poll_delay = if last_snapshot.status == PlaybackStatus::Playing {
-                            let remaining_ms = last_snapshot
+                        let poll_delay = if last_polled_snapshot.status == PlaybackStatus::Playing {
+                            let remaining_ms = last_polled_snapshot
                                 .current_track
                                 .as_ref()
-                                .map(|track| track.duration_ms.saturating_sub(last_snapshot.position_ms))
+                                .map(|track| {
+                                    track
+                                        .duration_ms
+                                        .saturating_sub(last_polled_snapshot.position_ms)
+                                })
                                 .unwrap_or(u64::MAX);
 
                             if remaining_ms <= 2500 {
@@ -1457,25 +1495,36 @@ impl AppCore {
                         tokio::time::sleep(poll_delay).await;
 
                         let snapshot = playback.snapshot().await;
-                        if snapshot != last_snapshot {
-                            let track_changed = snapshot.current_track != last_snapshot.current_track;
-                            last_snapshot = snapshot.clone();
-                            let _ = events
-                                .send(AppEvent::Playback(PlaybackEvent::SnapshotChanged(snapshot.clone())));
+                        last_polled_snapshot = snapshot.clone();
+
+                        let now = std::time::Instant::now();
+                        if should_emit_playback_snapshot(
+                            &last_emitted_snapshot,
+                            &snapshot,
+                            now.duration_since(last_emit_at),
+                        ) {
+                            let track_changed =
+                                snapshot.current_track != last_emitted_snapshot.current_track;
+                            last_emitted_snapshot = snapshot.clone();
+                            last_emit_at = now;
+                            let _ = events.send(AppEvent::Playback(
+                                PlaybackEvent::SnapshotChanged(snapshot.clone()),
+                            ));
                             if track_changed {
-                                core.trigger_sliding_window_prefetch().await;
+                                core.spawn_sliding_window_prefetch();
                             }
                         }
 
                         if snapshot.status == PlaybackStatus::Playing {
-                            if let Some(current_idx) = snapshot.current_queue_index {
-                                let session = playback.persisted_session();
-                                if let Some(next_req) = session.queue.get(current_idx + 1) {
-                                    if next_req.path.starts_with("remote://") {
-                                        if let Some(cached) = core.cache_manager.get_cached_path(&next_req.queue_item.id).await {
-                                            playback.update_queue_track_path(&next_req.queue_item.id, cached.to_string_lossy().to_string());
-                                        }
-                                    }
+                            if let Some(next_remote_id) = playback.next_queue_remote_track_id() {
+                                if let Some(cached) = core
+                                    .cache_manager
+                                    .try_get_cached_path_in_memory(&next_remote_id)
+                                {
+                                    playback.update_queue_track_path(
+                                        &next_remote_id,
+                                        cached.to_string_lossy().to_string(),
+                                    );
                                 }
                             }
                         }
@@ -1529,7 +1578,7 @@ impl AppCore {
                 {
                     if let Ok(new_snapshot) = self.playback.play().await {
                         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(new_snapshot)));
-                        self.trigger_sliding_window_prefetch().await;
+                        self.spawn_sliding_window_prefetch();
                     }
                 }
             }
@@ -1547,7 +1596,7 @@ impl AppCore {
             eprintln!("[app-core] Advancing past unavailable track {failed_index} to index {next_idx}");
             if let Ok(snapshot) = self.play_queue_index(next_idx).await {
                 self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(snapshot)));
-                self.trigger_sliding_window_prefetch().await;
+                self.spawn_sliding_window_prefetch();
             }
         } else {
             eprintln!("[app-core] Reached end of queue after unavailable track {failed_index}");
@@ -3036,6 +3085,39 @@ pub fn group_local_tracks_by_album(
     album_groups
 }
 
+const PLAYBACK_POSITION_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+
+fn should_emit_playback_snapshot(
+    last_emitted: &PlaybackSnapshot,
+    current: &PlaybackSnapshot,
+    elapsed_since_last_emit: std::time::Duration,
+) -> bool {
+    if current == last_emitted {
+        return false;
+    }
+
+    let structural_change = last_emitted.status != current.status
+        || last_emitted.current_track != current.current_track
+        || last_emitted.current_queue_index != current.current_queue_index
+        || last_emitted.queue_depth != current.queue_depth
+        || last_emitted.output_device != current.output_device
+        || last_emitted.queue != current.queue;
+
+    if structural_change {
+        return true;
+    }
+
+    // Emit immediately on backward seeks or large jumps, otherwise throttle pure position ticks
+    // so 25ms end-of-track gapless polling doesn't flood the WebView IPC at 40 Hz.
+    if current.position_ms < last_emitted.position_ms
+        || current.position_ms.abs_diff(last_emitted.position_ms) >= 500
+    {
+        return true;
+    }
+
+    elapsed_since_last_emit >= PLAYBACK_POSITION_EMIT_INTERVAL
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3597,5 +3679,91 @@ Version=2
             merged_rotated.get("password"),
             Some(&serde_json::Value::String("new-password".into()))
         );
+    }
+
+    #[test]
+    fn test_should_emit_playback_snapshot_throttles_position_only_ticks() {
+        let track_a = aria_domain::QueueItem {
+            id: "track-a".into(),
+            title: "Movement I".into(),
+            subtitle: "Bach".into(),
+            duration_ms: 180_000,
+        };
+        let track_b = aria_domain::QueueItem {
+            id: "track-b".into(),
+            title: "Movement II".into(),
+            subtitle: "Bach".into(),
+            duration_ms: 210_000,
+        };
+
+        let base = PlaybackSnapshot {
+            status: PlaybackStatus::Playing,
+            current_track: Some(track_a),
+            queue: Vec::new(),
+            current_queue_index: Some(0),
+            queue_depth: 2,
+            position_ms: 178_000,
+            output_device: OutputDeviceSnapshot::default(),
+        };
+
+        // Identical snapshot should not emit
+        assert!(!should_emit_playback_snapshot(
+            &base,
+            &base,
+            std::time::Duration::from_millis(500),
+        ));
+
+        // 25ms position-only tick within 150ms throttle window should be suppressed
+        let pos_tick = PlaybackSnapshot {
+            position_ms: 178_025,
+            ..base.clone()
+        };
+        assert!(!should_emit_playback_snapshot(
+            &base,
+            &pos_tick,
+            std::time::Duration::from_millis(25),
+        ));
+
+        // Position-only tick once 150ms has elapsed should emit
+        assert!(should_emit_playback_snapshot(
+            &base,
+            &pos_tick,
+            std::time::Duration::from_millis(150),
+        ));
+
+        // Track advance must emit immediately even 1ms after last emit
+        let advanced = PlaybackSnapshot {
+            current_track: Some(track_b),
+            current_queue_index: Some(1),
+            position_ms: 0,
+            ..base.clone()
+        };
+        assert!(should_emit_playback_snapshot(
+            &base,
+            &advanced,
+            std::time::Duration::from_millis(1),
+        ));
+
+        // Status change must emit immediately even 1ms after last emit
+        let paused = PlaybackSnapshot {
+            status: PlaybackStatus::Paused,
+            ..base.clone()
+        };
+        assert!(should_emit_playback_snapshot(
+            &base,
+            &paused,
+            std::time::Duration::from_millis(1),
+        ));
+
+        // Backward seek must emit immediately
+        let seeked = PlaybackSnapshot {
+            position_ms: 10_000,
+            ..base
+        };
+        assert!(should_emit_playback_snapshot(
+            &pos_tick,
+            &seeked,
+            std::time::Duration::from_millis(5),
+        ));
     }
 }

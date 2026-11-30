@@ -2,7 +2,7 @@ import type {
   MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
 } from 'react';
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { resolveContextMenuPosition } from '../library/track-table-utils';
 import { ClearableInput } from '../../components/ClearableInput';
 import { EditTrackTagsDialog } from '../../components/EditTrackTagsDialog';
@@ -136,7 +136,7 @@ type VirtualizedTrackTable = {
   totalHeight: number;
 };
 
-export function TrackPane({
+function TrackPaneImpl({
   isActive,
   tracks,
   mappings,
@@ -1576,6 +1576,20 @@ export function TrackPane({
     </div>
   );
 }
+
+// Keep hidden TrackPane mounted to preserve scroll/filter/expanded state, while skipping
+// re-renders driven by high-frequency playback ticks in App while another pane is active.
+export const TrackPane = memo(
+  TrackPaneImpl,
+  (prev, next) =>
+    !prev.isActive &&
+    !next.isActive &&
+    prev.tracks === next.tracks &&
+    prev.mappings === next.mappings &&
+    prev.settings === next.settings &&
+    prev.sessionExportTags === next.sessionExportTags &&
+    prev.highlightTrackId === next.highlightTrackId,
+);
 
 function compareTracks(
   left: ScannedTrack,

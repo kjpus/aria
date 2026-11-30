@@ -129,6 +129,37 @@ impl LibraryService {
         self.state.read().await.clone()
     }
 
+    pub async fn track_by_id(&self, track_id: &str) -> Option<ScannedTrack> {
+        self.state
+            .read()
+            .await
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .cloned()
+    }
+
+    pub async fn find_local_equivalent_path(&self, remote_track_id: &str) -> Option<String> {
+        let state = self.state.read().await;
+        let remote_meta = state.tracks.iter().find(|t| t.id == remote_track_id)?;
+        state
+            .tracks
+            .iter()
+            .find(|t| {
+                !t.path.starts_with("remote://")
+                    && (t.file_name == remote_meta.file_name
+                        || (t.mapped_fields.get("title") == remote_meta.mapped_fields.get("title")
+                            && t.mapped_fields.get("album")
+                                == remote_meta.mapped_fields.get("album")
+                            && t.mapped_fields.get("track_number")
+                                == remote_meta.mapped_fields.get("track_number")
+                            && t.mapped_fields.get("disk_number")
+                                == remote_meta.mapped_fields.get("disk_number")))
+                    && Path::new(&t.path).exists()
+            })
+            .map(|t| t.path.clone())
+    }
+
     pub async fn add_root(&self, path: String) -> Result<LibrarySnapshot, LibraryError> {
         let normalized = normalize_root_path(&path);
         if normalized.is_empty() {

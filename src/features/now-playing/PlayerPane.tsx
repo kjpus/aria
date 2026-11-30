@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshIcon } from '../../components/RefreshIcon';
 import { SectionCard } from '../../components/SectionCard';
 import { TrackRawTagsDialog } from '../../components/TrackRawTagsDialog';
@@ -40,7 +40,7 @@ type PlayerPaneProps = {
   onSeek?: (positionMs: number) => void;
 };
 
-export function PlayerPane({
+function PlayerPaneImpl({
   playback,
   currentTrack,
   mappings: _mappings,
@@ -603,8 +603,8 @@ export function PlayerPane({
                 <img
                   alt={`${title} artwork`}
                   className="player-pane__art"
-                  loading="lazy"
                   decoding="async"
+                  key={art}
                   src={art}
                 />
               ) : (
@@ -1106,3 +1106,26 @@ export function PlayerPane({
     </div>
   );
 }
+
+function arePlayerPanePropsEqual(
+  prev: PlayerPaneProps,
+  next: PlayerPaneProps,
+): boolean {
+  return (
+    prev.currentTrack === next.currentTrack &&
+    prev.mappings === next.mappings &&
+    prev.aiNotesSettings === next.aiNotesSettings &&
+    prev.isMobile === next.isMobile &&
+    prev.onClose === next.onClose &&
+    prev.playback.status === next.playback.status &&
+    prev.playback.currentTrack?.id === next.playback.currentTrack?.id &&
+    prev.playback.currentTrack?.title === next.playback.currentTrack?.title &&
+    prev.playback.currentQueueIndex === next.playback.currentQueueIndex &&
+    prev.playback.queueDepth === next.playback.queueDepth &&
+    prev.playback.outputDevice?.id === next.playback.outputDevice?.id &&
+    prev.playback.outputDevice?.name === next.playback.outputDevice?.name &&
+    prev.playback.outputDevice?.backend === next.playback.outputDevice?.backend
+  );
+}
+
+export const PlayerPane = memo(PlayerPaneImpl, arePlayerPanePropsEqual);

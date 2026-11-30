@@ -219,15 +219,22 @@ impl ContextService {
         let cache_key = build_cache_key(&request);
 
         if !request.force_refresh {
-            if let Ok(Some(mut cached)) = self.database.get_cached_context_note(&cache_key) {
-                let cache_matches_entity = request.kind.is_composition()
-                    || !cached.found
-                    || request
-                        .musicbrainz_id
-                        .as_deref()
-                        .map(str::trim)
-                        .is_some_and(|s| !s.is_empty())
-                    || is_artist_name_compatible(&request.title, &cached.title, request.kind);
+            if let Some(mut cached) = self.load_cached_note_async(&cache_key).await {
+                let has_explicit_mbid = request
+                    .musicbrainz_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                let cache_matches_entity = if !cached.found || has_explicit_mbid {
+                    true
+                } else if request.kind.is_composition() {
+                    !looks_like_person_biography(
+                        cached.subtitle.as_deref(),
+                        cached.summary.as_deref().unwrap_or_default(),
+                    )
+                } else {
+                    is_artist_name_compatible(&request.title, &cached.title, request.kind)
+                };
                 if is_cache_fresh(&cached) && cache_matches_entity {
                     if let Some(remote_thumb) = cached
                         .thumbnail_url
@@ -236,7 +243,7 @@ impl ContextService {
                         .map(str::to_string)
                     {
                         cached.thumbnail_url = self.fetch_thumbnail_data_uri(&remote_thumb).await;
-                        let _ = self.database.save_cached_context_note(&cache_key, &cached);
+                        let _ = self.save_cached_note_async(&cache_key, &cached).await;
                     }
                     return Ok(cached);
                 }
@@ -377,6 +384,13 @@ impl ContextService {
             None
         };
 
+        let wiki_article = wiki_article.filter(|article| {
+            if !request.kind.is_composition() {
+                return true;
+            }
+            !looks_like_person_biography(article.description.as_deref(), &article.extract)
+        });
+
         if !had_network_success {
             let detail = last_error.unwrap_or_else(|| "network error".to_string());
             return Err(format!(
@@ -409,7 +423,7 @@ impl ContextService {
             response.thumbnail_url = self.fetch_thumbnail_data_uri(&remote_thumb).await;
         }
 
-        if let Err(err) = self.database.save_cached_context_note(&cache_key, &response) {
+        if let Err(err) = self.save_cached_note_async(&cache_key, &response).await {
             log_diagnostic(
                 DiagnosticSubsystem::General,
                 DiagnosticLogLevel::Warn,
@@ -419,6 +433,32 @@ impl ContextService {
         }
 
         Ok(response)
+    }
+
+    async fn load_cached_note_async(&self, cache_key: &str) -> Option<ContextNotesResponse> {
+        let database = self.database.clone();
+        let key = cache_key.to_string();
+        tokio::task::spawn_blocking(move || database.get_cached_context_note(&key).ok().flatten())
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn save_cached_note_async(
+        &self,
+        cache_key: &str,
+        response: &ContextNotesResponse,
+    ) -> Result<(), String> {
+        let database = self.database.clone();
+        let key = cache_key.to_string();
+        let response = response.clone();
+        tokio::task::spawn_blocking(move || {
+            database
+                .save_cached_context_note(&key, &response)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     pub async fn list_ai_models(
@@ -1298,6 +1338,7 @@ fn select_best_wikipedia_hit(
         let composer_surname_raw = request.composer.as_deref().and_then(extract_surname);
         let cleaned =
             clean_composition_title_with_composer(&request.title, composer_surname_raw.as_deref());
+        let cleaned_folded = fold_key(&cleaned);
         let composer_surname = composer_surname_raw
             .as_deref()
             .map(fold_key)
@@ -1308,38 +1349,115 @@ fn select_best_wikipedia_hit(
             .map(fold_key)
             .filter(|s| !s.is_empty());
 
-        let significant_words: Vec<String> = fold_key(&cleaned)
+        let significant_words: Vec<String> = cleaned_folded
             .split('-')
-            .filter(|w| w.len() >= 4 && !matches!(*w, "major" | "minor" | "opus"))
+            .filter(|w| {
+                w.len() >= 4
+                    && !matches!(
+                        *w,
+                        "major" | "minor" | "opus" | "from" | "with" | "into" | "over" | "part"
+                    )
+                    && *w != composer_surname.as_str()
+            })
             .map(str::to_string)
             .collect();
 
-        for hit in hits {
-            let title_folded = fold_key(&hit.title);
-            let snippet_folded = fold_key(&hit.snippet);
-            if title_folded.contains("disambiguation") || title_folded.starts_with("list-of-") {
-                continue;
-            }
-            let has_composer = composer_surname.is_empty()
-                || title_folded.contains(&composer_surname)
-                || snippet_folded.contains(&composer_surname);
-            let has_catalog = catalog_folded
-                .as_ref()
-                .map(|c| title_folded.contains(c) || snippet_folded.contains(c))
-                .unwrap_or(false);
-            let matching_words = significant_words
-                .iter()
-                .filter(|w| title_folded.contains(w.as_str()) || snippet_folded.contains(w.as_str()))
-                .count();
+        hits.iter()
+            .enumerate()
+            .filter_map(|(idx, hit)| {
+                if is_excluded_artist_wiki_title(&hit.title) {
+                    return None;
+                }
+                if looks_like_composer_relative_title(&hit.title, &composer_surname, &cleaned) {
+                    return None;
+                }
+                let plain_snippet = strip_html_tags(&hit.snippet);
+                if looks_like_person_biography(None, &plain_snippet) {
+                    return None;
+                }
 
-            if (has_composer && (has_catalog || matching_words >= 1))
-                || (has_catalog && matching_words >= 1)
-                || (composer_surname.is_empty() && matching_words >= 2)
-            {
-                return Some(hit.title.clone());
-            }
-        }
-        None
+                let (base_title, paren_hint) = strip_trailing_parenthetical(&hit.title);
+                let title_folded = fold_key(&hit.title);
+                let base_title_folded = fold_key(base_title);
+                let snippet_folded = fold_key(&plain_snippet);
+
+                let has_composer = composer_surname.is_empty()
+                    || paren_hint
+                        .map(|h| fold_key(h).contains(&composer_surname))
+                        .unwrap_or(false)
+                    || snippet_folded.contains(&composer_surname)
+                    || title_folded.contains(&composer_surname);
+
+                let catalog_in_title = catalog_folded
+                    .as_ref()
+                    .map(|c| title_folded.contains(c))
+                    .unwrap_or(false);
+                let catalog_in_snippet = catalog_folded
+                    .as_ref()
+                    .map(|c| snippet_folded.contains(c))
+                    .unwrap_or(false);
+
+                let title_word_matches = significant_words
+                    .iter()
+                    .filter(|w| base_title_folded.contains(w.as_str()))
+                    .count();
+                let snippet_word_matches = significant_words
+                    .iter()
+                    .filter(|w| snippet_folded.contains(w.as_str()))
+                    .count();
+
+                let has_work_parenthetical = paren_hint
+                    .map(|h| {
+                        let hl = h.to_lowercase();
+                        (!composer_surname.is_empty() && fold_key(h).contains(&composer_surname))
+                            || has_composition_keyword(&hl)
+                    })
+                    .unwrap_or(false);
+                let snippet_describes_work = snippet_describes_composition(&plain_snippet);
+                let exact_title_match =
+                    !cleaned_folded.is_empty() && base_title_folded == cleaned_folded;
+
+                let qualifies_by_title = exact_title_match
+                    || catalog_in_title
+                    || (title_word_matches >= 1
+                        && (has_composer
+                            || catalog_in_snippet
+                            || title_word_matches >= 2
+                            || has_work_parenthetical));
+                let qualifies_by_translation = has_composer
+                    && (catalog_in_snippet || snippet_word_matches >= 2)
+                    && (has_work_parenthetical || snippet_describes_work);
+
+                if !qualifies_by_title && !qualifies_by_translation {
+                    return None;
+                }
+
+                let mut rank = if qualifies_by_title { 40 } else { 10 };
+                if exact_title_match {
+                    rank += 150;
+                }
+                if catalog_in_title {
+                    rank += 45;
+                } else if catalog_in_snippet {
+                    rank += 25;
+                }
+                rank += (title_word_matches as i32) * 35;
+                rank += (snippet_word_matches.saturating_sub(title_word_matches) as i32) * 8;
+                if has_composer {
+                    rank += 25;
+                }
+                if has_work_parenthetical {
+                    rank += 35;
+                }
+                if snippet_describes_work {
+                    rank += 15;
+                }
+                rank -= (idx as i32) * 3;
+
+                Some((rank, std::cmp::Reverse(idx), hit.title.clone()))
+            })
+            .max_by_key(|(rank, rev_idx, _)| (*rank, *rev_idx))
+            .map(|(_, _, title)| title)
     } else {
         let normalized = normalize_artist_name(&request.title);
         hits.iter()
@@ -1406,6 +1524,203 @@ fn is_excluded_artist_wiki_title(title: &str) -> bool {
         || folded.ends_with("-bibliography")
         || folded.starts_with("works-by-")
         || folded.starts_with("compositions-by-")
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn has_composition_keyword(lower: &str) -> bool {
+    [
+        "symphony",
+        "concerto",
+        "sonata",
+        "quartet",
+        "quintet",
+        "trio",
+        "suite",
+        "partita",
+        "prelude",
+        "overture",
+        "idyll",
+        "opera",
+        "music drama",
+        "ballet",
+        "mass",
+        "requiem",
+        "cantata",
+        "oratorio",
+        "variations",
+        "etude",
+        "nocturne",
+        "ballade",
+        "scherzo",
+        "rhapsody",
+        "fantasia",
+        "fantasy",
+        "polonaise",
+        "mazurka",
+        "waltz",
+        "impromptu",
+        "lieder",
+        "song cycle",
+        "serenade",
+        "divertimento",
+        "fugue",
+        "toccata",
+        "passion",
+        "motet",
+        "aria",
+        "symphonic poem",
+        "tone poem",
+        "composition",
+        "musical work",
+        "piece by",
+        "work by",
+        "music)",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn snippet_describes_composition(plain_snippet: &str) -> bool {
+    let lower = plain_snippet.to_lowercase();
+    has_composition_keyword(&lower)
+        || lower.contains("composed by")
+        || lower.contains("written by")
+        || lower.contains("premiered")
+}
+
+/// Detects Wikipedia titles like "Cosima Wagner", "Richard Wagner", or "Siegfried Wagner"
+/// that are person names sharing the composer's surname rather than musical works.
+fn looks_like_composer_relative_title(
+    wiki_title: &str,
+    composer_surname: &str,
+    cleaned_work: &str,
+) -> bool {
+    if composer_surname.is_empty() {
+        return false;
+    }
+    let (base_title, paren_hint) = strip_trailing_parenthetical(wiki_title);
+    if paren_hint
+        .map(|h| has_composition_keyword(&h.to_lowercase()))
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let base_lower = base_title.to_lowercase();
+    if has_composition_keyword(&base_lower) {
+        return false;
+    }
+    let base_folded = fold_key(base_title);
+    let tokens: Vec<&str> = base_folded
+        .split('-')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if (2..=4).contains(&tokens.len()) && tokens.last() == Some(&composer_surname) {
+        // Allow only if the work title itself literally contains this full person name
+        // (e.g. a piece explicitly named after the person).
+        let work_folded = fold_key(cleaned_work);
+        return work_folded != base_folded && !work_folded.contains(&base_folded);
+    }
+    false
+}
+
+/// Returns true when a Wikipedia short description or opening extract clearly describes a
+/// person biography (e.g., "Cosima Wagner (née ...; 24 December 1837 – 1 April 1930) was the
+/// second wife of Richard Wagner") rather than a musical composition.
+pub(crate) fn looks_like_person_biography(description: Option<&str>, extract: &str) -> bool {
+    static DESC_LIFESPAN_RE: OnceLock<Regex> = OnceLock::new();
+    static INTRO_BIO_DATE_RE: OnceLock<Regex> = OnceLock::new();
+
+    let desc_lifespan_re = DESC_LIFESPAN_RE.get_or_init(|| {
+        Regex::new(r"(?i)\(\s*(?:(?:b\.|born|c\.|ca\.)\s*)?\d{4}\s*(?:[-–—]\s*(?:c\.|ca\.)?\s*\d{4})?\s*\)")
+            .expect("valid desc lifespan regex")
+    });
+    let intro_bio_date_re = INTRO_BIO_DATE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\([^)]{0,90}(?:née\b|born\s+\d{1,2}\s+[a-z]+\s+\d{4}|born\s+[a-z]+\s+\d{1,2},?\s+\d{4}|\d{1,2}\s+[a-z]+\s+\d{4}\s*[-–—]\s*\d{1,2}\s+[a-z]+\s+\d{4}|[a-z]+\s+\d{1,2},?\s+\d{4}\s*[-–—]\s*[a-z]+\s+\d{1,2},?\s+\d{4})[^)]{0,40}\)",
+        )
+        .expect("valid intro bio date regex")
+    });
+
+    const BIO_PHRASES: &[&str] = &[
+        "wife of ",
+        "second wife of ",
+        "first wife of ",
+        "husband of ",
+        "son of ",
+        "daughter of ",
+        "mother of ",
+        "father of ",
+        "sister of ",
+        "brother of ",
+        "mistress of ",
+        "patron of ",
+        "was a german composer",
+        "was an austrian composer",
+        "was a french composer",
+        "was an italian composer",
+        "was a russian composer",
+        "was a polish composer",
+        "was an english composer",
+        "was a british composer",
+        "was an american composer",
+        "was a czech composer",
+        "was a hungarian composer",
+        "was a bohemian composer",
+        "was a norwegian composer",
+        "was a finnish composer",
+        "was a spanish composer",
+        "was a conductor",
+        "was a pianist",
+        "was a violinist",
+        "was a soprano",
+        "was a musicologist",
+        "was the daughter of",
+        "was the son of",
+        "was the wife of",
+        "was the second wife",
+        "was the first wife",
+    ];
+
+    if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
+        let desc_lower = desc.to_lowercase();
+        if !has_composition_keyword(&desc_lower) {
+            if BIO_PHRASES.iter().any(|p| desc_lower.contains(p)) {
+                return true;
+            }
+            if desc_lifespan_re.is_match(desc) {
+                return true;
+            }
+        }
+    }
+
+    let head: String = extract.chars().take(320).collect();
+    if !head.is_empty() {
+        let head_lower = head.to_lowercase();
+        let first_sentence = head_lower.split('.').next().unwrap_or(&head_lower);
+        if !has_composition_keyword(first_sentence) {
+            if BIO_PHRASES.iter().any(|p| first_sentence.contains(p)) {
+                return true;
+            }
+            if intro_bio_date_re.is_match(&head) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn strip_trailing_parenthetical(title: &str) -> (&str, Option<&str>) {
@@ -2208,7 +2523,7 @@ struct WikiSearchQuery {
     search: Vec<WikiSearchHit>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct WikiSearchHit {
     title: String,
     #[serde(default)]
@@ -2640,5 +2955,83 @@ mod tests {
             .expect("cancelled receiver should wake immediately");
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn composition_wikipedia_selection_rejects_composer_wife_and_family_biographies() {
+        let hits = vec![
+            WikiSearchHit {
+                title: "Cosima Wagner".to_string(),
+                snippet: "Cosima Wagner (née Francesca Gaetana Cosima Liszt; 24 December 1837 – 1 April 1930) was the second wife of Richard Wagner; he composed the Siegfried Idyll for her birthday.".to_string(),
+            },
+            WikiSearchHit {
+                title: "Siegfried Wagner".to_string(),
+                snippet: "Siegfried Wagner (6 June 1869 – 4 August 1930) was a German composer and conductor, son of Richard Wagner.".to_string(),
+            },
+            WikiSearchHit {
+                title: "Richard Wagner".to_string(),
+                snippet: "Wilhelm Richard Wagner (22 May 1813 – 13 February 1883) was a German composer who wrote Siegfried Idyll.".to_string(),
+            },
+            WikiSearchHit {
+                title: "Siegfried Idyll".to_string(),
+                snippet: "The <span class=\"searchmatch\">Siegfried Idyll</span>, WWV 103, is a symphonic poem for chamber orchestra by Richard Wagner.".to_string(),
+            },
+        ];
+
+        let req = ContextLookupRequest {
+            kind: ContextEntityKind::Composition,
+            title: "Siegfried Idyll".to_string(),
+            composer: Some("Richard Wagner".to_string()),
+            catalog: Some("WWV 103".to_string()),
+            movement: None,
+            album: None,
+            musicbrainz_id: None,
+            force_refresh: false,
+            source_mode: ContextSourceMode::Auto,
+            cache_only: false,
+        };
+
+        assert_eq!(
+            select_best_wikipedia_hit(&hits, &req).as_deref(),
+            Some("Siegfried Idyll")
+        );
+        // When only biographies appear in search hits, must return None instead of Cosima Wagner.
+        assert!(select_best_wikipedia_hit(&hits[..3], &req).is_none());
+
+        // Translated title fallback still resolves when clearly a composition.
+        let translated_hits = vec![
+            hits[0].clone(),
+            WikiSearchHit {
+                title: "The Flying Dutchman (opera)".to_string(),
+                snippet: "The Flying Dutchman (German: Der fliegende Holländer) is an opera by Richard Wagner.".to_string(),
+            },
+        ];
+        let dutchman_req = ContextLookupRequest {
+            title: "Der fliegende Holländer".to_string(),
+            catalog: None,
+            ..req
+        };
+        assert_eq!(
+            select_best_wikipedia_hit(&translated_hits, &dutchman_req).as_deref(),
+            Some("The Flying Dutchman (opera)")
+        );
+
+        // Post-fetch / stale-cache biography guard.
+        assert!(looks_like_person_biography(
+            Some("Second wife of Richard Wagner (1837–1930)"),
+            "Cosima Wagner (24 December 1837 – 1 April 1930) was the daughter of Franz Liszt."
+        ));
+        assert!(looks_like_person_biography(
+            Some("German composer and theatre director (1813–1883)"),
+            "Wilhelm Richard Wagner (22 May 1813 – 13 February 1883) was a German composer."
+        ));
+        assert!(!looks_like_person_biography(
+            Some("Symphonic poem by Richard Wagner"),
+            "The Siegfried Idyll, WWV 103, is a symphonic poem for chamber orchestra by Richard Wagner."
+        ));
+        assert!(!looks_like_person_biography(
+            Some("Symphony by Anton Bruckner (1865–1866)"),
+            "Symphony No. 1 in C minor, WAB 101, was completed by Anton Bruckner in 1866."
+        ));
     }
 }

@@ -84,6 +84,15 @@ impl RemoteCacheManager {
         self.get_cached_path(track_id).await.is_some()
     }
 
+    /// Non-blocking in-memory lookup for hot paths (e.g. playback publisher loop).
+    /// Returns `None` without waiting if the entry map is currently write-locked or
+    /// the track has not yet been indexed in memory.
+    pub fn try_get_cached_path_in_memory(&self, track_id: &str) -> Option<PathBuf> {
+        let entries = self.entries.try_read().ok()?;
+        let entry = entries.get(track_id)?;
+        Some(entry.file_path.clone())
+    }
+
     /// Returns the cached file path for a track if available.
     pub async fn get_cached_path(&self, track_id: &str) -> Option<PathBuf> {
         {

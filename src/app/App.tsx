@@ -38,6 +38,7 @@ import {
   editTrackTags,
   exportFieldToTag,
   exportPlaylistM3u,
+  getPlaybackSnapshot,
   listOutputDevices,
   refreshOutputDevices,
   listenToAppEvents,
@@ -204,6 +205,10 @@ export function App() {
     return TOP_LEVEL_PANES;
   }, [isAndroidPlatform]);
 
+  const handleClosePlayerPane = useCallback(() => {
+    setActivePane(previousPane);
+  }, [previousPane]);
+
   function handleTogglePlayerPane() {
     if (activePane === 'player') {
       setActivePane(previousPane);
@@ -240,6 +245,28 @@ export function App() {
   const [rescanStatusMessage, setRescanStatusMessage] = useState<string | null>(null);
   const [artRefreshVersion, setArtRefreshVersion] = useState(0);
   const rescanStatusTimerRef = useRef<number | null>(null);
+  const lastPlaybackEventAtRef = useRef<number>(Date.now());
+  const playbackResyncInFlightRef = useRef<boolean>(false);
+
+  const resyncPlaybackSnapshot = useCallback(() => {
+    if (playbackResyncInFlightRef.current) {
+      return;
+    }
+    playbackResyncInFlightRef.current = true;
+    void getPlaybackSnapshot()
+      .then((snapshot) => {
+        lastPlaybackEventAtRef.current = Date.now();
+        setBootstrap((current) =>
+          current ? { ...current, playback: snapshot } : current,
+        );
+      })
+      .catch(() => {
+        // Ignore transient resync errors; regular playback events will continue updating.
+      })
+      .finally(() => {
+        playbackResyncInFlightRef.current = false;
+      });
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -366,15 +393,58 @@ export function App() {
         }
       }
 
+      if (
+        event.topic === 'playback' &&
+        event.payload.kind === 'snapshot_changed'
+      ) {
+        lastPlaybackEventAtRef.current = Date.now();
+      }
+
       setBootstrap((current) => applyEvent(current, event));
     });
 
+    const handleResumeSync = () => {
+      if (document.visibilityState === 'visible') {
+        resyncPlaybackSnapshot();
+      }
+    };
+    const handleWindowFocus = () => {
+      resyncPlaybackSnapshot();
+    };
+    document.addEventListener('visibilitychange', handleResumeSync);
+    window.addEventListener('focus', handleWindowFocus);
+
     return () => {
       active = false;
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      window.removeEventListener('focus', handleWindowFocus);
       window.removeEventListener('aria-audio-devices-changed', handleAudioDevicesChanged);
       void unlistenPromise.then((unlisten) => unlisten());
     };
-  }, []);
+  }, [resyncPlaybackSnapshot]);
+
+  const playbackStatus = bootstrap?.playback.status ?? 'stopped';
+
+  useEffect(() => {
+    if (activePane === 'player') {
+      resyncPlaybackSnapshot();
+    }
+  }, [activePane, resyncPlaybackSnapshot]);
+
+  useEffect(() => {
+    if (playbackStatus !== 'playing' && playbackStatus !== 'buffering') {
+      return undefined;
+    }
+    const timer = window.setInterval(() => {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - lastPlaybackEventAtRef.current > 1500
+      ) {
+        resyncPlaybackSnapshot();
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [playbackStatus, resyncPlaybackSnapshot]);
 
   useEffect(() => {
     if (!import.meta.env.DEV) {
@@ -2052,7 +2122,7 @@ export function App() {
                 currentTrack={currentTrackDetails}
                 isMobile={isAndroidPlatform}
                 mappings={bootstrap.library.fieldMappings}
-                onClose={() => setActivePane(previousPane)}
+                onClose={handleClosePlayerPane}
                 onNext={handleNextTrack}
                 onOpenAlbum={handleOpenAlbum}
                 onPlay={handlePlay}

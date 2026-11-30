@@ -231,6 +231,9 @@ impl AppDatabase {
 
     fn migrate(&self) -> Result<(), StorageError> {
         let connection = self.connect()?;
+        // Enable WAL mode once at initialization so concurrent readers (e.g. context cache
+        // lookups, prefetch) do not contend with background playback/library writers.
+        let _ = connection.execute_batch("pragma journal_mode = wal;");
         connection.execute_batch(include_str!("../migrations/0001_initial.sql"))?;
         connection.execute_batch(include_str!("../migrations/0002_remote_storage.sql"))?;
         connection.execute_batch(include_str!("../migrations/0003_context_cache.sql"))?;
@@ -261,7 +264,7 @@ impl AppDatabase {
     fn connect(&self) -> Result<Connection, StorageError> {
         let connection = Connection::open(&self.path)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        connection.execute_batch("pragma foreign_keys = on;")?;
+        connection.execute_batch("pragma foreign_keys = on; pragma synchronous = normal;")?;
         Ok(connection)
     }
 

@@ -107,11 +107,35 @@ export function PlayerBar({
     setShowArtPopup(false);
   }, [playback.currentTrack?.id]);
 
+  const scrubPositionRef = useRef<number | null>(null);
+  const isScrubbingRef = useRef(false);
+  scrubPositionRef.current = scrubPositionMs;
+
   useEffect(() => {
+    isScrubbingRef.current = isScrubbing;
     if (!isScrubbing) {
       setScrubPositionMs(null);
+      return undefined;
     }
-  }, [isScrubbing, playback.positionMs]);
+    const handleGlobalPointerEnd = () => {
+      if (!isScrubbingRef.current) return;
+      commitScrub(scrubPositionRef.current ?? undefined);
+    };
+    const handleGlobalPointerCancel = () => {
+      if (!isScrubbingRef.current) return;
+      isScrubbingRef.current = false;
+      setIsScrubbing(false);
+      setScrubPositionMs(null);
+      setPreviewPositionMs(null);
+    };
+    window.addEventListener('pointerup', handleGlobalPointerEnd);
+    window.addEventListener('pointercancel', handleGlobalPointerCancel);
+    return () => {
+      window.removeEventListener('pointerup', handleGlobalPointerEnd);
+      window.removeEventListener('pointercancel', handleGlobalPointerCancel);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isScrubbing]);
 
   useEffect(() => {
     setDraftVolumePercent(Math.round(normalizedVolume * 100));
@@ -163,6 +187,7 @@ export function PlayerBar({
   }
 
   function commitScrub(nextPositionMs?: number) {
+    isScrubbingRef.current = false;
     if (duration <= 0) {
       setIsScrubbing(false);
       setScrubPositionMs(null);
@@ -390,6 +415,11 @@ export function PlayerBar({
               onPointerDown={(event) => {
                 beginScrub();
                 handlePreviewMove(event.clientX);
+              }}
+              onPointerCancel={() => {
+                setIsScrubbing(false);
+                setScrubPositionMs(null);
+                setPreviewPositionMs(null);
               }}
               onPointerUp={(event) => {
                 updateScrub(Number(event.currentTarget.value));

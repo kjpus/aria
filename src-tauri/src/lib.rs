@@ -60,6 +60,7 @@ pub fn run() {
                 let _ = asset_scope.allow_directory(&root.path, true);
             }
             let mut events = setup_core.subscribe();
+            let forwarder_core = setup_core.clone();
 
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -68,7 +69,14 @@ pub fn run() {
                             let _ = app_handle.emit("aria://app-event", event);
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
-                            eprintln!("[tauri] app-event forwarder lagged by {missed} events; continuing");
+                            eprintln!("[tauri] app-event forwarder lagged by {missed} events; resyncing playback snapshot");
+                            let snapshot = forwarder_core.playback_snapshot().await;
+                            let _ = app_handle.emit(
+                                "aria://app-event",
+                                aria_domain::AppEvent::Playback(
+                                    aria_domain::PlaybackEvent::SnapshotChanged(snapshot),
+                                ),
+                            );
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                             break;
@@ -103,6 +111,7 @@ pub fn run() {
             commands::library::export_field_to_tag,
             commands::library::edit_track_tags,
             commands::library::rescan_tracks,
+            commands::playback::get_playback_snapshot,
             commands::playback::play,
             commands::playback::play_track,
             commands::playback::add_to_queue,

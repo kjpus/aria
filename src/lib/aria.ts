@@ -647,6 +647,13 @@ export async function setCatalogRules(
   return invoke<LibrarySnapshot>('set_catalog_rules', { rules });
 }
 
+export async function getPlaybackSnapshot(): Promise<PlaybackSnapshot> {
+  if (!isTauriRuntime) {
+    return previewBootstrap.playback;
+  }
+  return invoke<PlaybackSnapshot>('get_playback_snapshot');
+}
+
 export async function play(): Promise<PlaybackSnapshot> {
   if (!isTauriRuntime) {
     return previewBootstrap.playback;

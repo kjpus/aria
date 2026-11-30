@@ -4,6 +4,13 @@ use tauri::State;
 use crate::{error::CommandError, AppState};
 
 #[tauri::command]
+pub async fn get_playback_snapshot(
+    state: State<'_, AppState>,
+) -> Result<PlaybackSnapshot, CommandError> {
+    Ok(state.core.playback_snapshot().await)
+}
+
+#[tauri::command]
 pub async fn play(state: State<'_, AppState>) -> Result<PlaybackSnapshot, CommandError> {
     Ok(state.core.play().await?)
 }

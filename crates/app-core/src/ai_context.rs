@@ -139,7 +139,11 @@ pub async fn fetch_ai_composition_notes(
     let cache_key = build_ai_composition_cache_key(request);
 
     if !request.force_refresh {
-        if let Ok(Some(cached)) = database.get_cached_context_note(&cache_key) {
+        let db = database.clone();
+        let key = cache_key.clone();
+        if let Ok(Ok(Some(cached))) =
+            tokio::task::spawn_blocking(move || db.get_cached_context_note(&key)).await
+        {
             if cached.found {
                 return Ok(cached);
             }
@@ -171,7 +175,13 @@ pub async fn fetch_ai_composition_notes(
     let mut effective = ai_settings.clone();
     sanitize_ai_notes_settings(&mut effective);
 
-    let Some((api_key, key_source)) = resolve_gemini_api_key(database, None) else {
+    let db_for_key = database.clone();
+    let Some((api_key, key_source)) = tokio::task::spawn_blocking(move || {
+        resolve_gemini_api_key(&db_for_key, None)
+    })
+    .await
+    .ok()
+    .flatten() else {
         return Err(
             "No Gemini API key configured. Set GEMINI_API_KEY (or ARIA_GEMINI_API_KEY) in your environment, or save a key in Settings → AI Composition Notes."
                 .to_string(),
@@ -247,13 +257,29 @@ pub async fn fetch_ai_composition_notes(
     };
 
     if response.found {
-        if let Err(err) = database.save_cached_context_note(&cache_key, &response) {
-            log_diagnostic(
-                DiagnosticSubsystem::General,
-                DiagnosticLogLevel::Warn,
-                format!("Failed to cache AI composition note '{cache_key}': {err}"),
-                None,
-            );
+        let db = database.clone();
+        let key = cache_key.clone();
+        let to_save = response.clone();
+        let save_result =
+            tokio::task::spawn_blocking(move || db.save_cached_context_note(&key, &to_save)).await;
+        match save_result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                log_diagnostic(
+                    DiagnosticSubsystem::General,
+                    DiagnosticLogLevel::Warn,
+                    format!("Failed to cache AI composition note '{cache_key}': {err}"),
+                    None,
+                );
+            }
+            Err(err) => {
+                log_diagnostic(
+                    DiagnosticSubsystem::General,
+                    DiagnosticLogLevel::Warn,
+                    format!("Failed to join AI cache save task '{cache_key}': {err}"),
+                    None,
+                );
+            }
         }
     }
 
