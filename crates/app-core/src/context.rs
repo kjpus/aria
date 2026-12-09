@@ -1535,7 +1535,7 @@ fn is_valid_direct_artist_article(
     let combined = format!(
         "{} {}",
         article.description.as_deref().unwrap_or_default(),
-        &article.extract
+        article.extract
     );
     has_music_context(&combined, request.kind)
 }
@@ -2189,14 +2189,10 @@ fn given_token_matches(a: &str, b: &str) -> bool {
             return true;
         }
     }
-    if a.len() >= 5
+    a.len() >= 5
         && b.len() >= 5
         && a.as_bytes().get(..3) == b.as_bytes().get(..3)
         && levenshtein_le(a, b, 1)
-    {
-        return true;
-    }
-    false
 }
 
 fn levenshtein_le(a: &str, b: &str, max_dist: usize) -> bool {

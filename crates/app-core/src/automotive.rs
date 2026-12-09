@@ -286,7 +286,7 @@ pub fn group_library_albums(tracks: &[ScannedTrack]) -> Vec<AlbumGroup> {
     }
 
     // Sort albums alphabetically by title
-    groups.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+    groups.sort_by_key(|a| a.title.to_lowercase());
     groups
 }
 
