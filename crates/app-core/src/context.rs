@@ -65,7 +65,10 @@ impl Drop for SlotGuard {
             } else {
                 &mut guard.artist
             };
-            if slot.as_ref().is_some_and(|h| h.generation == self.generation) {
+            if slot
+                .as_ref()
+                .is_some_and(|h| h.generation == self.generation)
+            {
                 *slot = None;
             }
         }
@@ -104,7 +107,9 @@ impl ContextService {
                 log_diagnostic(
                     DiagnosticSubsystem::General,
                     DiagnosticLogLevel::Warn,
-                    format!("ContextService reqwest client builder failed; using default client: {err}"),
+                    format!(
+                        "ContextService reqwest client builder failed; using default client: {err}"
+                    ),
                     None,
                 );
                 Client::new()
@@ -155,7 +160,10 @@ impl ContextService {
             .active_slots
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if matches!(slot, ContextCancelSlot::Composition | ContextCancelSlot::All) {
+        if matches!(
+            slot,
+            ContextCancelSlot::Composition | ContextCancelSlot::All
+        ) {
             if let Some(prev) = guard.composition.take() {
                 let _ = prev.cancel_tx.send(true);
             }
@@ -263,7 +271,10 @@ impl ContextService {
                     log_diagnostic(
                         DiagnosticSubsystem::General,
                         DiagnosticLogLevel::Warn,
-                        format!("Context MusicBrainz work lookup failed for '{}': {err}", trimmed_title),
+                        format!(
+                            "Context MusicBrainz work lookup failed for '{}': {err}",
+                            trimmed_title
+                        ),
                         None,
                     );
                     last_error = Some(err);
@@ -280,7 +291,10 @@ impl ContextService {
                     log_diagnostic(
                         DiagnosticSubsystem::General,
                         DiagnosticLogLevel::Warn,
-                        format!("Context MusicBrainz artist lookup failed for '{}': {err}", trimmed_title),
+                        format!(
+                            "Context MusicBrainz artist lookup failed for '{}': {err}",
+                            trimmed_title
+                        ),
                         None,
                     );
                     last_error = Some(err);
@@ -353,7 +367,10 @@ impl ContextService {
                     log_diagnostic(
                         DiagnosticSubsystem::General,
                         DiagnosticLogLevel::Warn,
-                        format!("Context Wikipedia search failed for '{}': {err}", trimmed_title),
+                        format!(
+                            "Context Wikipedia search failed for '{}': {err}",
+                            trimmed_title
+                        ),
                         None,
                     );
                     last_error = Some(err);
@@ -521,7 +538,10 @@ impl ContextService {
             return None;
         }
 
-        Some(format!("data:{content_type};base64,{}", encode_base64(&bytes)))
+        Some(format!(
+            "data:{content_type};base64,{}",
+            encode_base64(&bytes)
+        ))
     }
 
     async fn throttle_musicbrainz(&self) {
@@ -587,7 +607,8 @@ impl ContextService {
             let mut candidates = self.search_mb_works(&strict_query).await?;
 
             if candidates.is_empty() && (!composer_surname.is_empty() || catalog.is_some()) {
-                let fallback_query = build_mb_work_fallback_query(&cleaned, catalog, &composer_surname);
+                let fallback_query =
+                    build_mb_work_fallback_query(&cleaned, catalog, &composer_surname);
                 if fallback_query != strict_query {
                     candidates = self.search_mb_works(&fallback_query).await?;
                 }
@@ -872,7 +893,10 @@ fn assemble_context_response(
     let summary = wiki_article.as_ref().map(|w| w.extract.clone());
     let thumbnail_url = wiki_article.as_ref().and_then(|w| w.thumbnail_url.clone());
 
-    let facts = mb_info.as_ref().map(|m| m.facts.clone()).unwrap_or_default();
+    let facts = mb_info
+        .as_ref()
+        .map(|m| m.facts.clone())
+        .unwrap_or_default();
 
     let mut links = Vec::new();
     if let Some(ref wiki) = wiki_article {
@@ -943,10 +967,8 @@ pub fn build_cache_key(request: &ContextLookupRequest) -> String {
     if request.kind.is_composition() {
         let composer = request.composer.as_deref().unwrap_or_default();
         let composer_surname = extract_surname(composer);
-        let cleaned = clean_composition_title_with_composer(
-            &request.title,
-            composer_surname.as_deref(),
-        );
+        let cleaned =
+            clean_composition_title_with_composer(&request.title, composer_surname.as_deref());
         let catalog = request.catalog.as_deref().unwrap_or_default();
         format!(
             "composition:{}:{}:{}",
@@ -1011,7 +1033,8 @@ pub fn clean_composition_title_with_composer(raw: &str, composer_surname: Option
         if let Some((prefix, rest)) = current.split_once(':') {
             let prefix_folded = fold_key(prefix);
             if !lower_surname.is_empty()
-                && (prefix_folded == lower_surname || prefix_folded.ends_with(&format!("-{lower_surname}")))
+                && (prefix_folded == lower_surname
+                    || prefix_folded.ends_with(&format!("-{lower_surname}")))
                 && rest.trim().len() >= 4
             {
                 current = rest.trim().to_string();
@@ -1113,7 +1136,24 @@ fn escape_lucene(input: &str) -> String {
     for ch in input.chars() {
         if matches!(
             ch,
-            '+' | '-' | '&' | '|' | '!' | '(' | ')' | '{' | '}' | '[' | ']' | '^' | '"' | '~' | '*' | '?' | ':' | '\\' | '/'
+            '+' | '-'
+                | '&'
+                | '|'
+                | '!'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '^'
+                | '"'
+                | '~'
+                | '*'
+                | '?'
+                | ':'
+                | '\\'
+                | '/'
         ) {
             out.push(' ');
         } else {
@@ -1123,16 +1163,16 @@ fn escape_lucene(input: &str) -> String {
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn build_mb_work_query(cleaned_title: &str, catalog: Option<&str>, composer_surname: &str) -> String {
+fn build_mb_work_query(
+    cleaned_title: &str,
+    catalog: Option<&str>,
+    composer_surname: &str,
+) -> String {
     let escaped_title = escape_lucene(cleaned_title);
     let mut parts = vec![format!("work:\"{escaped_title}\"")];
     if let Some(cat) = catalog {
         let escaped_cat = escape_lucene(cat);
-        if !escaped_cat.is_empty()
-            && !cleaned_title
-                .to_lowercase()
-                .contains(&cat.to_lowercase())
-        {
+        if !escaped_cat.is_empty() && !cleaned_title.to_lowercase().contains(&cat.to_lowercase()) {
             parts.push(format!("work:\"{escaped_cat}\""));
         }
     }
@@ -1298,10 +1338,7 @@ fn select_best_mb_artist<'a>(
 
             let mut rank = hit.score as i32 + name_score;
             if let Some(ref artist_type) = hit.artist_type {
-                let is_group = matches!(
-                    artist_type.as_str(),
-                    "Group" | "Orchestra" | "Choir"
-                );
+                let is_group = matches!(artist_type.as_str(), "Group" | "Orchestra" | "Choir");
                 let is_person = artist_type == "Person";
                 if expects_group {
                     if is_group {
@@ -1623,10 +1660,7 @@ fn looks_like_composer_relative_title(
         return false;
     }
     let base_folded = fold_key(base_title);
-    let tokens: Vec<&str> = base_folded
-        .split('-')
-        .filter(|t| !t.is_empty())
-        .collect();
+    let tokens: Vec<&str> = base_folded.split('-').filter(|t| !t.is_empty()).collect();
     if (2..=4).contains(&tokens.len()) && tokens.last() == Some(&composer_surname) {
         // Allow only if the work title itself literally contains this full person name
         // (e.g. a piece explicitly named after the person).
@@ -1741,7 +1775,9 @@ fn role_keyword_bonus(text: &str, kind: ContextEntityKind) -> i32 {
     let lower = text.to_lowercase();
     let primary: &[&str] = match kind {
         ContextEntityKind::Composer => &["composer", "baroque", "classical", "symphon", "opera"],
-        ContextEntityKind::Conductor => &["conductor", "music director", "kapellmeister", "orchestra"],
+        ContextEntityKind::Conductor => {
+            &["conductor", "music director", "kapellmeister", "orchestra"]
+        }
         ContextEntityKind::Ensemble => &[
             "orchestra",
             "philharmonic",
@@ -1865,7 +1901,9 @@ fn score_ensemble_name_match(q_folded: &str, c_folded: &str) -> Option<i32> {
     if c_folded.contains(q_folded) || q_folded.contains(c_folded) {
         return Some(85);
     }
-    let stop_words = ["the", "of", "in", "and", "de", "la", "le", "des", "der", "die", "das"];
+    let stop_words = [
+        "the", "of", "in", "and", "de", "la", "le", "des", "der", "die", "das",
+    ];
     let q_tokens: Vec<&str> = q_folded
         .split('-')
         .filter(|t| !t.is_empty() && !stop_words.contains(t))
@@ -1880,9 +1918,9 @@ fn score_ensemble_name_match(q_folded: &str, c_folded: &str) -> Option<i32> {
     let matched = q_tokens
         .iter()
         .filter(|qt| {
-            c_tokens
-                .iter()
-                .any(|ct| ct == *qt || (qt.len() >= 5 && ct.len() >= 5 && levenshtein_le(qt, ct, 2)))
+            c_tokens.iter().any(|ct| {
+                ct == *qt || (qt.len() >= 5 && ct.len() >= 5 && levenshtein_le(qt, ct, 2))
+            })
         })
         .count();
     let ratio = (matched * 100) / q_tokens.len();
@@ -2016,7 +2054,12 @@ fn match_given_tokens(q_given: &[&str], c_given: &[String]) -> Option<i32> {
                 } else {
                     0
                 };
-                Some((token_score + order_bonus, std::cmp::Reverse(i), i, token_score))
+                Some((
+                    token_score + order_bonus,
+                    std::cmp::Reverse(i),
+                    i,
+                    token_score,
+                ))
             })
             .max_by_key(|(rank, rev_i, _, _)| (*rank, *rev_i));
 
@@ -2072,9 +2115,7 @@ fn normalize_generational_suffix(token: &str) -> Option<String> {
 
 fn extract_raw_uppercase_initial_tokens(raw: &str) -> Vec<String> {
     raw.split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| {
-            (2..=3).contains(&tok.len()) && tok.chars().all(|c| c.is_ascii_uppercase())
-        })
+        .filter(|tok| (2..=3).contains(&tok.len()) && tok.chars().all(|c| c.is_ascii_uppercase()))
         .map(|tok| tok.to_ascii_lowercase())
         .collect()
 }
@@ -2082,8 +2123,25 @@ fn extract_raw_uppercase_initial_tokens(raw: &str) -> Vec<String> {
 fn is_name_particle(token: &str) -> bool {
     matches!(
         token,
-        "van" | "von" | "de" | "di" | "da" | "del" | "della" | "des" | "du" | "la" | "le"
-            | "der" | "den" | "ter" | "ten" | "zu" | "zur" | "al" | "el"
+        "van"
+            | "von"
+            | "de"
+            | "di"
+            | "da"
+            | "del"
+            | "della"
+            | "des"
+            | "du"
+            | "la"
+            | "le"
+            | "der"
+            | "den"
+            | "ter"
+            | "ten"
+            | "zu"
+            | "zur"
+            | "al"
+            | "el"
     )
 }
 
@@ -2154,9 +2212,7 @@ fn levenshtein_le(a: &str, b: &str, max_dist: usize) -> bool {
         let mut row_min = curr[0];
         for (j, &cb) in b_bytes.iter().enumerate() {
             let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
             row_min = row_min.min(curr[j + 1]);
         }
         if row_min > max_dist {
@@ -2225,7 +2281,11 @@ fn extract_mb_artist_info(detail: MbArtistDetail) -> MusicBrainzEntityInfo {
     }
 
     if let Some(span) = detail.life_span {
-        let begin = span.begin.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let begin = span
+            .begin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let end = span.end.as_deref().map(str::trim).filter(|s| !s.is_empty());
         match (begin, end) {
             (Some(b), Some(e)) => facts.push(ContextFact {
@@ -2605,10 +2665,7 @@ mod tests {
 
     #[test]
     fn normalize_artist_name_handles_last_first_and_lifespan_parens() {
-        assert_eq!(
-            normalize_artist_name("Bruckner, Anton"),
-            "Anton Bruckner"
-        );
+        assert_eq!(normalize_artist_name("Bruckner, Anton"), "Anton Bruckner");
         assert_eq!(
             normalize_artist_name("Anton Bruckner (1824–1896)"),
             "Anton Bruckner"
@@ -2656,7 +2713,8 @@ mod tests {
             },
             MbRelation {
                 url: Some(MbUrlResource {
-                    resource: "https://en.wikipedia.org/wiki/Symphony_No._5_(Beethoven)".to_string(),
+                    resource: "https://en.wikipedia.org/wiki/Symphony_No._5_(Beethoven)"
+                        .to_string(),
                 }),
                 artist: None,
             },
@@ -2787,8 +2845,9 @@ mod tests {
             "Bach",
         ] {
             let normalized = normalize_artist_name(query);
-            let picked = select_best_mb_artist(&candidates, &normalized, ContextEntityKind::Composer)
-                .expect("should match J. S. Bach");
+            let picked =
+                select_best_mb_artist(&candidates, &normalized, ContextEntityKind::Composer)
+                    .expect("should match J. S. Bach");
             assert_eq!(picked.id, "js-bach", "query '{query}' picked wrong Bach");
         }
 
@@ -2796,16 +2855,22 @@ mod tests {
             .expect("should match C. P. E. Bach");
         assert_eq!(cpe.id, "cpe-bach");
 
-        let jc = select_best_mb_artist(&candidates, "Johann Christian Bach", ContextEntityKind::Composer)
-            .expect("should match Johann Christian Bach");
+        let jc = select_best_mb_artist(
+            &candidates,
+            "Johann Christian Bach",
+            ContextEntityKind::Composer,
+        )
+        .expect("should match Johann Christian Bach");
         assert_eq!(jc.id, "jc-bach");
 
         // When only Johann Christian Bach is present, querying Johann Sebastian Bach must NOT match it.
         let only_jc = &candidates[2..];
-        assert!(
-            select_best_mb_artist(only_jc, "Johann Sebastian Bach", ContextEntityKind::Composer)
-                .is_none()
-        );
+        assert!(select_best_mb_artist(
+            only_jc,
+            "Johann Sebastian Bach",
+            ContextEntityKind::Composer
+        )
+        .is_none());
         assert!(
             select_best_mb_artist(only_jc, "J. S. Bach", ContextEntityKind::Composer).is_none()
         );

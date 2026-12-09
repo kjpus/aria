@@ -83,11 +83,7 @@ pub fn hydrate_ai_notes_settings(database: &AppDatabase, settings: &mut AiNotesS
         settings.has_env_api_key = false;
         settings.env_var_name = None;
     }
-    settings.has_stored_api_key = database
-        .get_ai_notes_api_key()
-        .ok()
-        .flatten()
-        .is_some();
+    settings.has_stored_api_key = database.get_ai_notes_api_key().ok().flatten().is_some();
 }
 
 pub fn resolve_gemini_api_key(
@@ -176,12 +172,12 @@ pub async fn fetch_ai_composition_notes(
     sanitize_ai_notes_settings(&mut effective);
 
     let db_for_key = database.clone();
-    let Some((api_key, key_source)) = tokio::task::spawn_blocking(move || {
-        resolve_gemini_api_key(&db_for_key, None)
-    })
-    .await
-    .ok()
-    .flatten() else {
+    let Some((api_key, key_source)) =
+        tokio::task::spawn_blocking(move || resolve_gemini_api_key(&db_for_key, None))
+            .await
+            .ok()
+            .flatten()
+    else {
         return Err(
             "No Gemini API key configured. Set GEMINI_API_KEY (or ARIA_GEMINI_API_KEY) in your environment, or save a key in Settings → AI Composition Notes."
                 .to_string(),
@@ -608,7 +604,10 @@ fn format_gemini_api_error(status: u16, raw_body: &str) -> String {
             .and_then(|e| e.get("message"))
             .and_then(|m| m.as_str())
         {
-            return format!("Gemini API error ({status}): {}", truncate_chars(msg.trim(), 240));
+            return format!(
+                "Gemini API error ({status}): {}",
+                truncate_chars(msg.trim(), 240)
+            );
         }
     }
     let snippet = truncate_chars(raw_body.trim(), 180);
