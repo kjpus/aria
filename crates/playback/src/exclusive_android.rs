@@ -1313,19 +1313,19 @@ fn apply_volume(bytes: &mut [u8], active_format: ActivePcmFormat, volume: f32) {
 
     match active_format {
         ActivePcmFormat::PcmFloat => {
-            for chunk in bytes.chunks_exact_mut(4) {
-                let sample = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for chunk in bytes.as_chunks_mut::<4>().0 {
+                let sample = f32::from_ne_bytes(*chunk);
                 let scaled = (sample * volume).clamp(-1.0, 1.0);
-                chunk.copy_from_slice(&scaled.to_ne_bytes());
+                *chunk = scaled.to_ne_bytes();
             }
         }
         ActivePcmFormat::Pcm16 => {
-            for chunk in bytes.chunks_exact_mut(2) {
-                let sample = i16::from_ne_bytes([chunk[0], chunk[1]]);
+            for chunk in bytes.as_chunks_mut::<2>().0 {
+                let sample = i16::from_ne_bytes(*chunk);
                 let scaled = (sample as f32 * volume)
                     .round()
                     .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-                chunk.copy_from_slice(&scaled.to_ne_bytes());
+                *chunk = scaled.to_ne_bytes();
             }
         }
         ActivePcmFormat::Pcm24Packed => {
@@ -1347,12 +1347,12 @@ fn apply_volume(bytes: &mut [u8], active_format: ActivePcmFormat, volume: f32) {
         }
         ActivePcmFormat::Pcm32 => {
             let factor = volume as f64;
-            for chunk in bytes.chunks_exact_mut(4) {
-                let sample = i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for chunk in bytes.as_chunks_mut::<4>().0 {
+                let sample = i32::from_ne_bytes(*chunk);
                 let scaled = (sample as f64 * factor)
                     .round()
                     .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
-                chunk.copy_from_slice(&scaled.to_ne_bytes());
+                *chunk = scaled.to_ne_bytes();
             }
         }
     }

@@ -13,6 +13,7 @@ use crate::PlaybackError;
 ///    -> If any supported rate > source_rate exists, choose the nearest higher rate.
 /// 3. Re-sample to the nearest supported sample rate.
 ///    -> If only lower supported rates exist, choose the nearest lower rate.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn select_resample_rate(source_rate: u32, supported_rates: &[u32]) -> u32 {
     if supported_rates.is_empty() {
         return source_rate;

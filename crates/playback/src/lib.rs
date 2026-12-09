@@ -7,6 +7,10 @@
 //! - `PlaybackService::shutdown` is idempotent and safe to invoke both inside
 //!   and outside a Tokio runtime context.
 
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "android")),
+    allow(dead_code)
+)]
 pub(crate) mod resample;
 mod service;
 
