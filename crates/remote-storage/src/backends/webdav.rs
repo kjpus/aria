@@ -48,22 +48,17 @@ impl WebDavBackend {
             return Ok(self.base_url.clone());
         }
 
-        // Validate that relative_path contains no parent traversal components
-        let rel_path = Path::new(trimmed.trim_start_matches(['/', '\\']));
-        for comp in rel_path.components() {
-            match comp {
-                std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_) => {
-                    return Err(RemoteStorageError::ProviderError(format!(
-                        "Path traversal attempt detected in WebDAV path: '{relative_path}'"
-                    )));
-                }
-                _ => {}
-            }
+        // Validate that relative_path contains no parent traversal or drive-prefix components
+        let clean_path = trimmed.trim_start_matches(['/', '\\']);
+        let bytes = clean_path.as_bytes();
+        let has_windows_drive_prefix =
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if has_windows_drive_prefix || clean_path.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(RemoteStorageError::ProviderError(format!(
+                "Path traversal attempt detected in WebDAV path: '{relative_path}'"
+            )));
         }
 
-        let clean_path = trimmed.trim_start_matches(['/', '\\']);
         Ok(format!("{}{}", self.base_url, clean_path))
     }
 

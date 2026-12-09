@@ -31,28 +31,31 @@ impl FilesystemBackend {
             return Ok(self.root_path.clone());
         }
 
-        // Reject leading slashes and drive letters
-        if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        // Reject leading slashes and Windows drive-letter prefixes (e.g. "C:\..." or "C:/...")
+        let bytes = trimmed.as_bytes();
+        let has_windows_drive_prefix =
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if trimmed.starts_with('/') || trimmed.starts_with('\\') || has_windows_drive_prefix {
             return Err(RemoteStorageError::ProviderError(format!(
                 "Absolute paths not allowed in remote path: '{relative_path}'"
             )));
         }
 
-        let rel_path = Path::new(trimmed);
-        for comp in rel_path.components() {
-            match comp {
-                std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_) => {
+        // Normalize both '/' and '\' separators so traversal checks behave identically on Unix and Windows
+        let mut resolved = self.root_path.clone();
+        for segment in trimmed.split(['/', '\\']) {
+            match segment {
+                "" | "." => {}
+                ".." => {
                     return Err(RemoteStorageError::ProviderError(format!(
                         "Path traversal attempt detected in path: '{relative_path}'"
                     )));
                 }
-                _ => {}
+                other => resolved.push(other),
             }
         }
 
-        Ok(self.root_path.join(rel_path))
+        Ok(resolved)
     }
 }
 
