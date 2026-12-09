@@ -1742,8 +1742,45 @@ fn list_output_devices() -> Result<Vec<OutputDeviceSnapshot>, PlaybackError> {
     Ok(devices)
 }
 
+#[cfg(target_os = "windows")]
+fn ensure_wasapi_com_mta_initialized() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        // cpal 0.17 caches a process-global IMMDeviceEnumerator in a static OnceLock
+        // initialized on whichever thread first queries WASAPI. If that thread uses
+        // cpal's thread-local STA and later exits (e.g., a Tokio worker or test thread),
+        // CoUninitialize() tears down the apartment and can leave the cached enumerator
+        // dangling (0xc0000005 STATUS_ACCESS_VIOLATION).
+        //
+        // Initialize cpal's enumerator once on a parked MTA thread so the COM MTA stays
+        // alive for the process lifetime and the free-threaded IMMDeviceEnumerator can
+        // be queried safely from any thread.
+        let (tx, rx) = std::sync::mpsc::sync_channel(0);
+        if std::thread::Builder::new()
+            .name("aria-wasapi-com".into())
+            .spawn(move || {
+                use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let _ = std::panic::catch_unwind(|| {
+                    let _ = cpal::default_host().default_output_device();
+                });
+                let _ = tx.send(());
+                loop {
+                    std::thread::park();
+                }
+            })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    });
+}
+
 #[cfg(not(target_os = "android"))]
 fn list_output_devices() -> Result<Vec<OutputDeviceSnapshot>, PlaybackError> {
+    #[cfg(target_os = "windows")]
+    ensure_wasapi_com_mta_initialized();
+
     let host = cpal::default_host();
     let default_device_id = host
         .default_output_device()
@@ -1859,6 +1896,9 @@ fn resolve_output_target(
     if preferences.exclusive_mode && !exclusive_capable_for_preferences(preferences) {
         return Err(PlaybackError::ExclusiveModeUnavailable);
     }
+
+    #[cfg(target_os = "windows")]
+    ensure_wasapi_com_mta_initialized();
 
     let host = cpal::default_host();
     let default_device_id = host

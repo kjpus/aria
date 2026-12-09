@@ -142,9 +142,6 @@ dependencies = [
 [[package]]
 name = "aria-platform-audio"
 version = "0.6.0"
-dependencies = [
- "aria-domain",
-]
 
 [[package]]
 name = "aria-playback"

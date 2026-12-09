@@ -19,25 +19,81 @@ pub(crate) fn sanitize_playlist_filename(name: &str) -> String {
     }
 }
 
-pub(crate) fn clean_path(path: &std::path::Path) -> std::path::PathBuf {
-    let mut result = std::path::PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                result.pop();
+fn is_windows_drive_prefix(segment: &str) -> bool {
+    segment.len() == 2
+        && segment.as_bytes()[0].is_ascii_alphabetic()
+        && segment.as_bytes()[1] == b':'
+}
+
+fn split_path_components(raw: &str) -> Vec<&str> {
+    let mut segments: Vec<&str> = Vec::new();
+    for part in raw.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let is_drive_root = segments.len() == 1 && is_windows_drive_prefix(segments[0]);
+                if !segments.is_empty() && !is_drive_root && segments.last() != Some(&"..") {
+                    segments.pop();
+                }
             }
-            std::path::Component::CurDir => {}
-            other => {
-                result.push(other.as_os_str());
-            }
+            other => segments.push(other),
         }
     }
-    result
+    segments
+}
+
+fn path_file_name(raw: &str) -> Option<&str> {
+    let mut segments = split_path_components(raw);
+    let last = segments.pop()?;
+    if segments.is_empty() && is_windows_drive_prefix(last) {
+        return None;
+    }
+    Some(last)
+}
+
+fn path_parent_name(raw: &str) -> Option<&str> {
+    let segments = split_path_components(raw);
+    if segments.len() < 2 {
+        return None;
+    }
+    let parent = segments[segments.len() - 2];
+    if segments.len() == 2 && is_windows_drive_prefix(parent) {
+        return None;
+    }
+    Some(parent)
 }
 
 pub(crate) fn normalize_for_comparison(path: &std::path::Path) -> String {
-    let cleaned = clean_path(path);
-    cleaned.to_string_lossy().replace('\\', "/").to_lowercase()
+    let raw = path.to_string_lossy();
+    let slash_path = raw.replace('\\', "/");
+    let has_unc_prefix = slash_path.starts_with("//");
+    let has_leading_slash = !has_unc_prefix && slash_path.starts_with('/');
+
+    let mut segments: Vec<&str> = Vec::new();
+    for part in slash_path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                let is_drive_root = segments.len() == 1 && is_windows_drive_prefix(segments[0]);
+                if !segments.is_empty() && !is_drive_root && segments.last() != Some(&"..") {
+                    segments.pop();
+                } else if !has_leading_slash && !has_unc_prefix && !is_drive_root {
+                    segments.push("..");
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+
+    let joined = segments.join("/");
+    let normalized = if has_unc_prefix {
+        format!("//{joined}")
+    } else if has_leading_slash {
+        format!("/{joined}")
+    } else {
+        joined
+    };
+    normalized.to_lowercase()
 }
 
 pub fn fold_for_matching(s: &str) -> String {
@@ -106,8 +162,7 @@ impl<'a> PlaylistTrackMatcher<'a> {
             let folded = fold_for_matching(&norm);
             folded_path.entry(folded).or_default().push(track.id.as_str());
 
-            let track_p = std::path::Path::new(&track.path);
-            if let Some(file_name) = track_p.file_name().and_then(|f| f.to_str()) {
+            if let Some(file_name) = path_file_name(&track.path) {
                 let fn_lower = file_name.to_lowercase();
                 by_filename.entry(fn_lower.clone()).or_default().push(track);
 
@@ -115,11 +170,7 @@ impl<'a> PlaylistTrackMatcher<'a> {
                 by_folded_filename.entry(fn_folded).or_default().push(track);
             }
 
-            if let Some(parent_name) = track_p
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|f| f.to_str())
-            {
+            if let Some(parent_name) = path_parent_name(&track.path) {
                 let folder_folded = fold_for_matching(parent_name).to_lowercase();
                 by_parent_folder.entry(folder_folded).or_default().push(track);
             }
@@ -150,8 +201,10 @@ impl<'a> PlaylistTrackMatcher<'a> {
             }
         }
 
+        let resolved_str = resolved.to_string_lossy();
+
         // Tier 3: Filename + Parent directory / Unique Filename match
-        if let Some(file_name) = resolved.file_name().and_then(|f| f.to_str()) {
+        if let Some(file_name) = path_file_name(&resolved_str) {
             let fn_lower = file_name.to_lowercase();
             let fn_folded = fold_for_matching(&fn_lower);
             let candidates = self
@@ -165,21 +218,13 @@ impl<'a> PlaylistTrackMatcher<'a> {
                 }
 
                 // If multiple candidate tracks share this filename, match on parent folder name
-                if let Some(playlist_parent) = resolved
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|f| f.to_str())
-                {
+                if let Some(playlist_parent) = path_parent_name(&resolved_str) {
                     let folded_parent = fold_for_matching(playlist_parent).to_lowercase();
                     let parent_matches: Vec<&ScannedTrack> = candidates
                         .iter()
                         .copied()
                         .filter(|c| {
-                            let track_path = std::path::Path::new(&c.path);
-                            track_path
-                                .parent()
-                                .and_then(|p| p.file_name())
-                                .and_then(|f| f.to_str())
+                            path_parent_name(&c.path)
                                 .map(|name| fold_for_matching(name).to_lowercase() == folded_parent)
                                 .unwrap_or(false)
                         })
@@ -194,23 +239,16 @@ impl<'a> PlaylistTrackMatcher<'a> {
 
         // Tier 4: Parent Folder + Track Number Prefix Match
         // Handles cases where track titles in filenames had punctuation or minor differences
-        if let Some(playlist_parent) = resolved
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|f| f.to_str())
-        {
+        if let Some(playlist_parent) = path_parent_name(&resolved_str) {
             let folded_parent = fold_for_matching(playlist_parent).to_lowercase();
             if let Some(folder_tracks) = self.by_parent_folder.get(&folded_parent) {
-                if let Some(file_name) = resolved.file_name().and_then(|f| f.to_str()) {
+                if let Some(file_name) = path_file_name(&resolved_str) {
                     if let Some(target_track_num) = extract_track_number_prefix(file_name) {
                         let num_matches: Vec<&ScannedTrack> = folder_tracks
                             .iter()
                             .copied()
                             .filter(|c| {
-                                std::path::Path::new(&c.path)
-                                    .file_name()
-                                    .and_then(|f| f.to_str())
-                                    .and_then(extract_track_number_prefix)
+                                path_file_name(&c.path).and_then(extract_track_number_prefix)
                                     == Some(target_track_num)
                             })
                             .collect();
@@ -233,10 +271,7 @@ impl<'a> PlaylistTrackMatcher<'a> {
                             let mut is_ambiguous = false;
 
                             for candidate in num_matches {
-                                if let Some(cand_name) = std::path::Path::new(&candidate.path)
-                                    .file_name()
-                                    .and_then(|f| f.to_str())
-                                {
+                                if let Some(cand_name) = path_file_name(&candidate.path) {
                                     let cand_folded = fold_for_matching(cand_name).to_lowercase();
                                     let cand_tokens: std::collections::HashSet<&str> = cand_folded
                                         .split(|c: char| !c.is_alphanumeric())

@@ -3173,13 +3173,18 @@ Version=2
         let rel_path = std::path::Path::new("..\\Bach\\toccata.flac");
         let resolved = base_path.join(rel_path);
 
-        assert_eq!(resolved.to_string_lossy(), "C:\\Music\\Playlists\\..\\Bach\\toccata.flac");
-
         let normalized = normalize_for_comparison(&resolved);
         assert_eq!(normalized, "c:/music/bach/toccata.flac");
 
+        // Mixed separators (as produced by Path::join on Unix with Windows playlist entries)
+        let mixed = std::path::Path::new("C:\\Music\\Playlists/..\\Bach\\toccata.flac");
+        assert_eq!(normalize_for_comparison(mixed), "c:/music/bach/toccata.flac");
+
         let dot_path = std::path::Path::new("D:\\Music\\.\\song.mp3");
         assert_eq!(normalize_for_comparison(dot_path), "d:/music/song.mp3");
+
+        let unix_path = std::path::Path::new("/Music/Playlists/../Bach/toccata.flac");
+        assert_eq!(normalize_for_comparison(unix_path), "/music/bach/toccata.flac");
     }
 
     #[test]
