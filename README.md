@@ -103,7 +103,7 @@ Typical Windows outputs:
 - Release executable: `target\release\aria.exe`
 - Installer bundles: `target\release\bundle\msi\` and `target\release\bundle\nsis\`
 
-Automated multi-platform desktop releases are built by [`.github/workflows/release.yml`](./.github/workflows/release.yml) when pushing a `v*` tag (for example `v0.5.0`). CI checks run on every push and pull request via [`.github/workflows/ci.yml`](./.github/workflows/ci.yml).
+Automated multi-platform desktop releases are built by [`.github/workflows/release.yml`](./.github/workflows/release.yml) when pushing a `v*` tag (for example `v0.6.0`). CI checks run on every push and pull request via [`.github/workflows/ci.yml`](./.github/workflows/ci.yml).
 
 ## First-Use Flow
 

@@ -23,7 +23,7 @@ use serde::Deserialize;
 use tokio::sync::{watch, Mutex};
 use url::Url;
 
-const USER_AGENT: &str = "AriaClassicalPlayer/0.5.0 (https://github.com/aria-player/aria)";
+const USER_AGENT: &str = "AriaClassicalPlayer/0.6.0 (https://github.com/aria-player/aria)";
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const MUSICBRAINZ_MIN_INTERVAL: Duration = Duration::from_millis(1050);

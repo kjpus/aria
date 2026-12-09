@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 
 use crate::context::{clean_composition_title_with_composer, extract_surname, fold_key};
 
-const USER_AGENT: &str = "AriaClassicalPlayer/0.5.0 (https://github.com/aria-player/aria)";
+const USER_AGENT: &str = "AriaClassicalPlayer/0.6.0 (https://github.com/aria-player/aria)";
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 const MIN_MAX_OUTPUT_TOKENS: u32 = 200;
