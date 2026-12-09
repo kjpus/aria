@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { ClearableInput } from '../../components/ClearableInput';
@@ -10,13 +10,19 @@ import {
   GridMediumIcon,
   GridSmallIcon,
   PlaySimpleIcon,
+  ShuffleIcon,
   SortIcon,
 } from '../../components/Icons';
 import { toLocalImageSrc } from '../../lib/runtime';
+import { compileSearchQuery, SEARCH_SYNTAX_HINT } from '../../lib/search-query';
 import type { ScannedTrack } from '../../types/aria';
 import type { AlbumGridSize } from '../../lib/ui-preferences';
 import { HoverScrollText } from '../albums/HoverScrollText';
-import { buildAlbumCards } from './view-models';
+import {
+  albumIdForTrack,
+  buildAlbumCards,
+  RANDOM_QUEUE_TRACK_LIMIT,
+} from './view-models';
 
 type LibraryPaneProps = {
   tracks: ScannedTrack[];
@@ -26,6 +32,7 @@ type LibraryPaneProps = {
   onAddToQueue: (albumIds: string[]) => void | Promise<void>;
   onReplaceQueue: (albumIds: string[]) => void | Promise<void>;
   onPlayAlbum: (albumIds: string[]) => void | Promise<void>;
+  onRandomPlayTracks?: (tracks: ScannedTrack[]) => void | Promise<void>;
   onGoToDirectory: (albumIds: string[]) => void | Promise<void>;
   onUploadAlbum?: (albumTitle: string, albumId?: string) => void;
   onRefreshRemote?: () => void;
@@ -54,6 +61,7 @@ export function LibraryPane({
   onAddToQueue,
   onReplaceQueue,
   onPlayAlbum,
+  onRandomPlayTracks,
   onGoToDirectory,
   onUploadAlbum,
   onRefreshRemote,
@@ -64,6 +72,7 @@ export function LibraryPane({
 }: LibraryPaneProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState('');
+  const deferredFilter = useDeferredValue(filter);
   const [sortBy, setSortBy] = useState<AlbumSortOption>('composer');
   const [contextMenu, setContextMenu] = useState<AlbumContextMenuState | null>(null);
   const [selectedAlbumIds, setSelectedAlbumIds] = useState<string[]>(
@@ -72,19 +81,65 @@ export function LibraryPane({
   const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(
     selectedAlbumId,
   );
+  const [isRandomPlayPending, setIsRandomPlayPending] = useState(false);
 
   const albums = useMemo(() => buildAlbumCards(tracks), [tracks]);
 
+  const albumSearchFieldsLookup = useMemo(() => {
+    const fieldSets = new Map<string, Set<string>>();
+
+    function addField(albumId: string, value: string) {
+      const trimmed = value.trim();
+      if (!trimmed) {
+        return;
+      }
+      let set = fieldSets.get(albumId);
+      if (!set) {
+        set = new Set<string>();
+        fieldSets.set(albumId, set);
+      }
+      set.add(trimmed.toLowerCase());
+    }
+
+    for (const album of albums) {
+      addField(album.id, album.title);
+      addField(album.id, album.composer);
+      addField(album.id, album.credit);
+      addField(album.id, album.year);
+    }
+
+    for (const track of tracks) {
+      const albumId = albumIdForTrack(track);
+      for (const [key, values] of Object.entries(track.mappedFields)) {
+        if (key === 'album_path') {
+          continue;
+        }
+        for (const value of values) {
+          addField(albumId, value);
+        }
+      }
+    }
+
+    const lookup = new Map<string, string[]>();
+    for (const [albumId, set] of fieldSets.entries()) {
+      lookup.set(albumId, Array.from(set));
+    }
+    return lookup;
+  }, [albums, tracks]);
+
+  const compiledQuery = useMemo(
+    () => compileSearchQuery(deferredFilter),
+    [deferredFilter],
+  );
+
   const filteredAlbums = useMemo(() => {
-    const query = filter.trim().toLowerCase();
-    const list = query
-      ? albums.filter((album) =>
-          [album.title, album.composer, album.credit, album.year]
-            .join(' ')
-            .toLowerCase()
-            .includes(query),
-        )
-      : [...albums];
+    const list = compiledQuery.isEmpty
+      ? [...albums]
+      : albums.filter((album) =>
+          compiledQuery.matchesLowercasedFields(
+            albumSearchFieldsLookup.get(album.id) ?? [],
+          ),
+        );
 
     switch (sortBy) {
       case 'composer':
@@ -113,12 +168,33 @@ export function LibraryPane({
       default:
         return list;
     }
-  }, [albums, filter, sortBy]);
+  }, [albums, albumSearchFieldsLookup, compiledQuery, sortBy]);
 
   const selectedAlbumSet = useMemo(
     () => new Set(selectedAlbumIds),
     [selectedAlbumIds],
   );
+
+  const filteredTracks = useMemo(() => {
+    if (compiledQuery.isEmpty) {
+      return tracks;
+    }
+    const matchingAlbumIds = new Set(filteredAlbums.map((album) => album.id));
+    return tracks.filter((track) => matchingAlbumIds.has(albumIdForTrack(track)));
+  }, [compiledQuery, filteredAlbums, tracks]);
+
+  async function handleRandomPlay() {
+    if (!onRandomPlayTracks || filteredTracks.length === 0 || isRandomPlayPending) {
+      return;
+    }
+
+    setIsRandomPlayPending(true);
+    try {
+      await onRandomPlayTracks(filteredTracks);
+    } finally {
+      setIsRandomPlayPending(false);
+    }
+  }
 
   useEffect(() => {
     if (!contextMenu) {
@@ -281,7 +357,8 @@ export function LibraryPane({
               id="album-filter"
               onChange={(e) => setFilter(e.target.value)}
               onClear={() => setFilter('')}
-              placeholder="Filter by composer, album, performer, or year..."
+              placeholder='Filter albums (e.g. beethoven karajan, "no. 9", NOT live, *?...)'
+              title={SEARCH_SYNTAX_HINT}
               value={filter}
             />
           </div>
@@ -336,6 +413,23 @@ export function LibraryPane({
                   <GridLargeIcon size={14} />
                 </button>
               </div>
+            ) : null}
+
+            {onRandomPlayTracks ? (
+              <button
+                className="ghost-button library-toolbar__button"
+                disabled={filteredTracks.length === 0 || isRandomPlayPending}
+                onClick={() => void handleRandomPlay()}
+                title={
+                  filter.trim()
+                    ? `Replace queue with up to ${RANDOM_QUEUE_TRACK_LIMIT} random tracks from matching albums and start playback`
+                    : `Replace queue with up to ${RANDOM_QUEUE_TRACK_LIMIT} random tracks from library and start playback`
+                }
+                type="button"
+              >
+                <ShuffleIcon size={14} />
+                <span>{isRandomPlayPending ? 'Starting…' : 'Random 100'}</span>
+              </button>
             ) : null}
 
             {onRefreshRemote ? (

@@ -53,6 +53,7 @@ struct ExclusiveState {
     paused: AtomicBool,
     finished: AtomicBool,
     position_ms: AtomicU64,
+    duration_ms: AtomicU64,
     volume_bits: AtomicU32,
 }
 
@@ -71,6 +72,7 @@ struct ExclusiveInit {
     buffer_frames: u32,
     output_format: WasapiPcmFormat,
     actual_start_position: Duration,
+    duration_ms: Option<u64>,
 }
 
 struct MmcssRegistration {
@@ -83,6 +85,7 @@ struct ExclusiveDecoder {
     track_id: u32,
     stream_spec: DecodedStreamSpec,
     actual_start_position: Duration,
+    duration_ms: Option<u64>,
 }
 
 enum DecodedChunk {
@@ -149,6 +152,7 @@ impl ExclusivePlayer {
             paused: AtomicBool::new(start_paused),
             finished: AtomicBool::new(false),
             position_ms: AtomicU64::new(start_position.as_millis() as u64),
+            duration_ms: AtomicU64::new(0),
             volume_bits: AtomicU32::new(normalize_volume(volume).to_bits()),
         });
         let (command_tx, command_rx) = mpsc::channel();
@@ -208,6 +212,11 @@ impl ExclusivePlayer {
 
     pub fn get_pos(&self) -> Duration {
         Duration::from_millis(self.state.position_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn duration_ms(&self) -> Option<u64> {
+        let ms = self.state.duration_ms.load(Ordering::Relaxed);
+        (ms > 0).then_some(ms)
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -285,6 +294,7 @@ impl ExclusiveDecoder {
                 "Unable to determine the decoded stream format for exclusive playback: {path}"
             ))
         })?;
+        let duration_ms = super::duration_ms_from_codec_params(&track.codec_params);
 
         Ok(Self {
             format,
@@ -292,6 +302,7 @@ impl ExclusiveDecoder {
             track_id: track.id,
             stream_spec,
             actual_start_position,
+            duration_ms,
         })
     }
 
@@ -301,6 +312,10 @@ impl ExclusiveDecoder {
 
     fn actual_start_position(&self) -> Duration {
         self.actual_start_position
+    }
+
+    fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
     }
 }
 
@@ -634,6 +649,9 @@ fn run_exclusive_thread(
     let init = initialize_exclusive_output(&endpoint_id, &path, start_position);
     let mut init = match init {
         Ok(init) => {
+            if let Some(duration_ms) = init.duration_ms {
+                state.duration_ms.store(duration_ms, Ordering::Relaxed);
+            }
             let _ = init_tx.send(Ok(()));
             init
         }
@@ -785,6 +803,7 @@ fn initialize_exclusive_output(
     let decoder = ExclusiveDecoder::open(path, start_position)?;
     let stream_spec = decoder.stream_spec();
     let actual_start_position = decoder.actual_start_position();
+    let duration_ms = decoder.duration_ms();
 
     let enumerator = unsafe {
         Com::CoCreateInstance::<_, Audio::IMMDeviceEnumerator>(
@@ -891,6 +910,7 @@ fn initialize_exclusive_output(
         buffer_frames,
         output_format,
         actual_start_position,
+        duration_ms,
     })
 }
 

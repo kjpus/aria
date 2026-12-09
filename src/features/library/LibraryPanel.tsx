@@ -7,6 +7,9 @@ type LibraryPanelProps = {
   onClearLibrary: () => void;
   onRemoveRoot: (path: string) => void;
   onRescanAll: () => void;
+  collapsible?: boolean;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
 };
 
 export function LibraryPanel({
@@ -15,9 +18,18 @@ export function LibraryPanel({
   onClearLibrary,
   onRemoveRoot,
   onRescanAll,
+  collapsible = false,
+  collapsed,
+  onCollapsedChange,
 }: LibraryPanelProps) {
   return (
-    <SectionCard eyebrow="Library" title="Classical collection">
+    <SectionCard
+      collapsed={collapsed}
+      collapsible={collapsible}
+      eyebrow="Library"
+      onCollapsedChange={onCollapsedChange}
+      title="Classical collection"
+    >
       <div className="inline-actions library-panel__actions">
         <button disabled={library.isScanning} onClick={onAddDirectory} type="button">
           Add directory

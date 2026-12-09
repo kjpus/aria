@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { SectionCard } from '../../components/SectionCard';
+import { compileSearchQuery, SEARCH_SYNTAX_HINT } from '../../lib/search-query';
 import type {
   DiagnosticLogEntry,
   DiagnosticLogLevel,
@@ -18,6 +19,9 @@ import {
 type DiagnosticLogsPanelProps = {
   loggingSettings?: LoggingSettings;
   onLoggingSettingsChange?: (settings: LoggingSettings) => void;
+  collapsible?: boolean;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
 };
 
 const DEFAULT_LOGGING_SETTINGS: LoggingSettings = {
@@ -32,6 +36,9 @@ const DEFAULT_LOGGING_SETTINGS: LoggingSettings = {
 export function DiagnosticLogsPanel({
   loggingSettings,
   onLoggingSettingsChange,
+  collapsible = false,
+  collapsed,
+  onCollapsedChange,
 }: DiagnosticLogsPanelProps) {
   const settings = loggingSettings ?? DEFAULT_LOGGING_SETTINGS;
   const [logs, setLogs] = useState<DiagnosticLogEntry[]>([]);
@@ -53,17 +60,18 @@ export function DiagnosticLogsPanel({
   };
 
   useEffect(() => {
+    if (collapsed) return;
     getDiagnosticLogPath().then(setLogFilePath).catch(console.warn);
     fetchLogs();
-  }, [selectedSubsystem]);
+  }, [collapsed, selectedSubsystem]);
 
   useEffect(() => {
-    if (!autoRefresh) return;
+    if (!autoRefresh || collapsed) return;
     const interval = setInterval(() => {
       fetchLogs();
     }, 1500);
     return () => clearInterval(interval);
-  }, [autoRefresh, selectedSubsystem]);
+  }, [autoRefresh, collapsed, selectedSubsystem]);
 
   const handleToggleEnabled = (enabled: boolean) => {
     const updated = { ...settings, enabled };
@@ -154,18 +162,33 @@ export function DiagnosticLogsPanel({
     }
   };
 
-  const filteredLogs = logs.filter((log) => {
-    if (!searchText) return true;
-    const q = searchText.toLowerCase();
-    return (
-      log.message.toLowerCase().includes(q) ||
-      (log.details && log.details.toLowerCase().includes(q)) ||
-      log.subsystem.toLowerCase().includes(q)
-    );
-  });
+  const compiledLogSearch = useMemo(
+    () => compileSearchQuery(searchText),
+    [searchText],
+  );
+
+  const filteredLogs = useMemo(
+    () =>
+      compiledLogSearch.isEmpty
+        ? logs
+        : logs.filter((log) =>
+            compiledLogSearch.matchesFields([
+              log.message,
+              log.details ?? '',
+              log.subsystem,
+            ]),
+          ),
+    [compiledLogSearch, logs],
+  );
 
   return (
-    <SectionCard eyebrow="Diagnostics" title="Downloading & playback logs">
+    <SectionCard
+      collapsed={collapsed}
+      collapsible={collapsible}
+      eyebrow="Diagnostics"
+      onCollapsedChange={onCollapsedChange}
+      title="Downloading & playback logs"
+    >
       <p className="dialog-section__note" style={{ marginBottom: 12 }}>
         Investigate streaming throughput, prefetching progress, cache hits/misses,
         and audio pipeline buffer underruns in real time on this device.
@@ -295,6 +318,7 @@ export function DiagnosticLogsPanel({
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <input
             placeholder="Search logs..."
+            title={SEARCH_SYNTAX_HINT}
             value={searchText}
             onChange={(e) => setSearchText(e.target.value)}
             style={{

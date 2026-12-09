@@ -56,10 +56,7 @@ impl RemoteCacheManager {
     /// `%LOCALAPPDATA%/Aria/remote_cache` on Windows, or standard cache on Linux/macOS.
     pub fn default_cache_dir() -> Result<PathBuf, RemoteStorageError> {
         #[cfg(target_os = "android")]
-        let base_dir = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/data/data/com.aria.player"))
-            .join("cache");
+        let base_dir = aria_domain::android_cache_dir();
 
         #[cfg(not(target_os = "android"))]
         let base_dir = dirs::data_local_dir()

@@ -1,10 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
+use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 
 use aria_domain::{PlaybackSnapshot, PlayTrackRequest, QueueItem, ScannedTrack};
 use aria_library::manifest::album_id_for_track;
+use aria_search::compile_search_query;
 
 use crate::{AppCore, AppCoreError};
+
+pub const AUTO_RANDOM_TRACK_COUNT: usize = 100;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +133,34 @@ pub fn create_play_request(track: &ScannedTrack) -> PlayTrackRequest {
     }
 }
 
+pub fn filter_track_refs_for_mode(
+    tracks: &[ScannedTrack],
+    remote_storage_only: bool,
+) -> Vec<&ScannedTrack> {
+    let filtered: Vec<&ScannedTrack> = tracks
+        .iter()
+        .filter(|t| t.path.starts_with("remote://") == remote_storage_only)
+        .collect();
+    if filtered.is_empty() {
+        tracks.iter().collect()
+    } else {
+        filtered
+    }
+}
+
+pub fn select_random_tracks<'a>(
+    tracks: &[&'a ScannedTrack],
+    limit: usize,
+) -> Vec<&'a ScannedTrack> {
+    if tracks.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let count = limit.min(tracks.len());
+    let mut indices: Vec<usize> = (0..tracks.len()).collect();
+    let (chosen, _) = indices.partial_shuffle(&mut rand::thread_rng(), count);
+    chosen.iter().map(|&idx| tracks[idx]).collect()
+}
+
 pub struct AlbumGroup {
     pub id: String,
     pub title: String,
@@ -137,6 +169,61 @@ pub struct AlbumGroup {
     pub artwork_path: Option<String>,
     pub total_duration_ms: u64,
     pub tracks: Vec<ScannedTrack>,
+}
+
+pub fn album_group_search_fields(grp: &AlbumGroup) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut push_unique = |value: &str| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lowered = trimmed.to_lowercase();
+        if !fields.contains(&lowered) {
+            fields.push(lowered);
+        }
+    };
+
+    push_unique(&grp.title);
+    push_unique(&grp.composer);
+    push_unique(&grp.credit);
+    for track in &grp.tracks {
+        for (key, values) in &track.mapped_fields {
+            if key == "album_path" {
+                continue;
+            }
+            for value in values {
+                push_unique(value);
+            }
+        }
+    }
+    fields
+}
+
+pub fn track_search_fields(track: &ScannedTrack, title: &str, subtitle: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut push_unique = |value: &str| {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let lowered = trimmed.to_lowercase();
+        if !fields.contains(&lowered) {
+            fields.push(lowered);
+        }
+    };
+
+    push_unique(title);
+    push_unique(subtitle);
+    for (key, values) in &track.mapped_fields {
+        if key == "album_path" {
+            continue;
+        }
+        for value in values {
+            push_unique(value);
+        }
+    }
+    fields
 }
 
 pub fn group_library_albums(tracks: &[ScannedTrack]) -> Vec<AlbumGroup> {
@@ -499,6 +586,29 @@ impl AppCore {
         self.restore_queue_order().await
     }
 
+    /// Replace the queue with up to `count` random tracks from the library and start playing
+    pub async fn auto_play_random_tracks(
+        &self,
+        count: usize,
+    ) -> Result<PlaybackSnapshot, AppCoreError> {
+        let library = self.library.snapshot().await;
+        let remote_storage_only = self.settings.snapshot().await.remote_storage_only;
+        let candidates = filter_track_refs_for_mode(&library.tracks, remote_storage_only);
+        let limit = if count == 0 {
+            AUTO_RANDOM_TRACK_COUNT
+        } else {
+            count
+        };
+        let chosen = select_random_tracks(&candidates, limit);
+        if chosen.is_empty() {
+            return Err(AppCoreError::Playback(aria_playback::PlaybackError::Output(
+                "Library has no tracks".into(),
+            )));
+        }
+        let requests: Vec<PlayTrackRequest> = chosen.into_iter().map(create_play_request).collect();
+        self.replace_queue(requests, true).await
+    }
+
     /// Get the most recently played item for Android Auto playback resumption (`EXTRA_RECENT`).
     pub async fn auto_get_recent(&self) -> Vec<AutoItem> {
         let snapshot = self.playback.snapshot().await;
@@ -560,11 +670,10 @@ impl AppCore {
 
     /// Search across composers, albums, playlists, and tracks for Android Auto `onSearch`.
     pub async fn auto_search(&self, query: &str) -> Vec<AutoItem> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
+        let compiled = compile_search_query(query);
+        if compiled.is_empty() {
             return Vec::new();
         }
-        let q_lower = trimmed.to_lowercase();
         let library = self.library.snapshot().await;
         let playlists_snapshot = self.playlists.snapshot().await;
         let groups = group_library_albums(&library.tracks);
@@ -581,7 +690,7 @@ impl AppCore {
             if results.len() >= MAX_RESULTS {
                 break;
             }
-            if pl.name.to_lowercase().contains(&q_lower) {
+            if compiled.matches_text(&pl.name) {
                 let first_art = pl
                     .track_ids
                     .iter()
@@ -598,15 +707,13 @@ impl AppCore {
             }
         }
 
-        // 2. Matching albums (by title, composer, or credits)
+        // 2. Matching albums (by title, composer, credits, and album track metadata)
         for grp in &groups {
             if results.len() >= MAX_RESULTS {
                 break;
             }
-            if grp.title.to_lowercase().contains(&q_lower)
-                || grp.composer.to_lowercase().contains(&q_lower)
-                || grp.credit.to_lowercase().contains(&q_lower)
-            {
+            let album_fields = album_group_search_fields(grp);
+            if compiled.matches_lowercased_fields(&album_fields) {
                 let mut sub = grp.composer.clone();
                 if !grp.credit.is_empty() {
                     if !sub.is_empty() {
@@ -629,7 +736,7 @@ impl AppCore {
             }
         }
 
-        // 3. Matching tracks (by title, work, movement, or performer credits)
+        // 3. Matching tracks (by title, work, movement, performer credits, and mapped metadata)
         for grp in &groups {
             if results.len() >= MAX_RESULTS {
                 break;
@@ -640,11 +747,8 @@ impl AppCore {
                 }
                 let title = track_display_title(track);
                 let subtitle = track_display_subtitle(track);
-                let work = first_field(track, "work").unwrap_or_default();
-                if title.to_lowercase().contains(&q_lower)
-                    || subtitle.to_lowercase().contains(&q_lower)
-                    || (!work.is_empty() && work.to_lowercase().contains(&q_lower))
-                {
+                let track_fields = track_search_fields(track, &title, &subtitle);
+                if compiled.matches_lowercased_fields(&track_fields) {
                     results.push(AutoItem {
                         id: format!("track:{}:album:{}", track.id, grp.id),
                         title,
@@ -755,16 +859,16 @@ impl AppCore {
 
     /// Search the library and play the best match (voice search action)
     pub async fn auto_play_from_search(&self, query: &str) -> Result<PlaybackSnapshot, AppCoreError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
+        let compiled = compile_search_query(query);
+        if compiled.is_empty() {
             return self.play().await;
         }
 
-        let q_lower = trimmed.to_lowercase();
+        let q_lower = query.trim().to_lowercase();
         let playlists = self.playlists.snapshot().await;
         // 0. Try matching playlist name
         for pl in &playlists.playlists {
-            if pl.name.to_lowercase().contains(&q_lower) && !pl.track_ids.is_empty() {
+            if compiled.matches_text(&pl.name) && !pl.track_ids.is_empty() {
                 return self.auto_play_playlist(&pl.id).await;
             }
         }
@@ -772,32 +876,21 @@ impl AppCore {
         let library = self.library.snapshot().await;
         let groups = group_library_albums(&library.tracks);
 
-        // 1. Try matching composer name
+        // 1. Try matching album metadata (title, composer, credits, and track fields)
         for grp in &groups {
-            if grp.composer.to_lowercase().contains(&q_lower) {
+            let album_fields = album_group_search_fields(grp);
+            if compiled.matches_lowercased_fields(&album_fields) {
                 return self.auto_play_album(&grp.id).await;
             }
         }
 
-        // 2. Try matching album title or performer/conductor/ensemble credits
-        for grp in &groups {
-            if grp.title.to_lowercase().contains(&q_lower)
-                || grp.credit.to_lowercase().contains(&q_lower)
-            {
-                return self.auto_play_album(&grp.id).await;
-            }
-        }
-
-        // 3. Try matching track title, work, or subtitle
+        // 2. Try matching track title, work, subtitle, and mapped metadata
         for grp in &groups {
             for (idx, track) in grp.tracks.iter().enumerate() {
-                let title = track_display_title(track).to_lowercase();
-                let subtitle = track_display_subtitle(track).to_lowercase();
-                let work = first_field(track, "work").unwrap_or_default().to_lowercase();
-                if title.contains(&q_lower)
-                    || subtitle.contains(&q_lower)
-                    || (!work.is_empty() && work.contains(&q_lower))
-                {
+                let title = track_display_title(track);
+                let subtitle = track_display_subtitle(track);
+                let track_fields = track_search_fields(track, &title, &subtitle);
+                if compiled.matches_lowercased_fields(&track_fields) {
                     let requests: Vec<PlayTrackRequest> =
                         grp.tracks.iter().map(create_play_request).collect();
                     if idx == 0 {
@@ -810,7 +903,12 @@ impl AppCore {
             }
         }
 
-        // 4. Fallback: resume playback if queue exists
+        // 4. Voice shortcut for random tracks when no specific item matched
+        if q_lower.contains("random") || q_lower.contains("shuffle") {
+            return self.auto_play_random_tracks(AUTO_RANDOM_TRACK_COUNT).await;
+        }
+
+        // 5. Fallback: resume playback if queue exists
         self.play().await
     }
 
@@ -954,5 +1052,122 @@ mod tests {
         };
         let json = serde_json::to_string(&info).expect("serialize AutoNowPlaying");
         assert!(json.contains("\"activeQueueIndex\":2"));
+    }
+
+    #[test]
+    fn test_select_random_tracks_limits_and_deduplicates() {
+        let tracks: Vec<ScannedTrack> = (0..150)
+            .map(|i| {
+                make_test_track(
+                    &format!("t{i}"),
+                    &format!("C:/music/a/{i:03}.flac"),
+                    "Anthology",
+                    &format!("Track {i}"),
+                    "Composer",
+                    "Conductor",
+                    1,
+                    i as u32 + 1,
+                    180000,
+                )
+            })
+            .collect();
+        let refs: Vec<&ScannedTrack> = tracks.iter().collect();
+
+        let chosen = select_random_tracks(&refs, AUTO_RANDOM_TRACK_COUNT);
+        assert_eq!(chosen.len(), AUTO_RANDOM_TRACK_COUNT);
+
+        let unique_ids: std::collections::HashSet<&str> =
+            chosen.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(unique_ids.len(), AUTO_RANDOM_TRACK_COUNT);
+
+        let smaller = select_random_tracks(&refs[..12], AUTO_RANDOM_TRACK_COUNT);
+        assert_eq!(smaller.len(), 12);
+
+        assert!(select_random_tracks(&[], AUTO_RANDOM_TRACK_COUNT).is_empty());
+        assert!(select_random_tracks(&refs, 0).is_empty());
+    }
+
+    #[test]
+    fn test_filter_track_refs_for_mode_respects_remote_only_with_fallback() {
+        let local = make_test_track("l1", "C:/music/01.flac", "Local", "T1", "Bach", "", 1, 1, 1000);
+        let remote = make_test_track(
+            "r1",
+            "remote://gdrive/01.flac",
+            "Remote",
+            "T2",
+            "Mozart",
+            "",
+            1,
+            1,
+            1000,
+        );
+
+        let mixed = vec![local.clone(), remote.clone()];
+        let remote_only = filter_track_refs_for_mode(&mixed, true);
+        assert_eq!(remote_only.len(), 1);
+        assert_eq!(remote_only[0].id, "r1");
+
+        let local_only = filter_track_refs_for_mode(&mixed, false);
+        assert_eq!(local_only.len(), 1);
+        assert_eq!(local_only[0].id, "l1");
+
+        // Fallback when only remote tracks exist and remote_storage_only is false
+        let only_remote = vec![remote];
+        let fallback = filter_track_refs_for_mode(&only_remote, false);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id, "r1");
+    }
+
+    #[test]
+    fn test_automotive_search_fields_boolean_quotes_wildcards() {
+        let mut t1 = make_test_track(
+            "t1",
+            "C:/music/beethoven/01.flac",
+            "Symphonies Nos. 5 & 7",
+            "Symphony No. 5 in C minor, Op. 67",
+            "Ludwig van Beethoven",
+            "Herbert von Karajan",
+            1,
+            1,
+            450000,
+        );
+        t1.mapped_fields
+            .insert("ensemble".into(), vec!["Berliner Philharmoniker".into()]);
+        let t2 = make_test_track(
+            "t2",
+            "C:/music/beethoven-abbado/01.flac",
+            "Symphonies Nos. 5 & 7",
+            "Symphony No. 5 in C minor, Op. 67",
+            "Ludwig van Beethoven",
+            "Claudio Abbado",
+            1,
+            1,
+            440000,
+        );
+
+        let groups = group_library_albums(&[t1, t2]);
+        let q = compile_search_query("beethoven karajan");
+        let matching: Vec<&AlbumGroup> = groups
+            .iter()
+            .filter(|grp| q.matches_lowercased_fields(&album_group_search_fields(grp)))
+            .collect();
+        assert_eq!(matching.len(), 1);
+        assert!(matching[0].credit.contains("Karajan"));
+
+        let q_not = compile_search_query("beethoven NOT karajan");
+        let not_matching: Vec<&AlbumGroup> = groups
+            .iter()
+            .filter(|grp| q_not.matches_lowercased_fields(&album_group_search_fields(grp)))
+            .collect();
+        assert_eq!(not_matching.len(), 1);
+        assert!(not_matching[0].credit.contains("Abbado"));
+
+        let q_phrase_wild = compile_search_query("'symphony no. ?' \"berliner phil*\"");
+        let phrase_matching: Vec<&AlbumGroup> = groups
+            .iter()
+            .filter(|grp| q_phrase_wild.matches_lowercased_fields(&album_group_search_fields(grp)))
+            .collect();
+        assert_eq!(phrase_matching.len(), 1);
+        assert!(phrase_matching[0].credit.contains("Karajan"));
     }
 }

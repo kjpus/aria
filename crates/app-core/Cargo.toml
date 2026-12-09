@@ -10,9 +10,11 @@ aria-library = { path = "../library" }
 aria-playback = { path = "../playback" }
 aria-playlists = { path = "../playlists" }
 aria-remote-storage = { path = "../remote-storage" }
+aria-search = { path = "../search" }
 aria-storage = { path = "../storage" }
 chrono.workspace = true
 deunicode.workspace = true
+rand = "0.8"
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

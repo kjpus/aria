@@ -18,6 +18,9 @@ type AiNotesSettingsPanelProps = {
   aiNotes?: AiNotesSettings;
   isAndroid?: boolean;
   onAiNotesChange?: (aiNotes: AiNotesSettings) => void;
+  collapsible?: boolean;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
 };
 
 const DEFAULT_AI_NOTES_SETTINGS: AiNotesSettings = {
@@ -46,6 +49,9 @@ export function AiNotesSettingsPanel({
   aiNotes,
   isAndroid = false,
   onAiNotesChange,
+  collapsible = false,
+  collapsed,
+  onCollapsedChange,
 }: AiNotesSettingsPanelProps) {
   const incoming = aiNotes ?? DEFAULT_AI_NOTES_SETTINGS;
 
@@ -132,6 +138,9 @@ export function AiNotesSettingsPanel({
   }
 
   async function handleSave(clearApiKey = false) {
+    if (collapsed) {
+      onCollapsedChange?.(false);
+    }
     await persistSettings(draft, {
       apiKey: clearApiKey ? null : apiKeyInput.trim() || null,
       clearApiKey,
@@ -154,6 +163,9 @@ export function AiNotesSettingsPanel({
   }
 
   async function handleTestConnection() {
+    if (collapsed) {
+      onCollapsedChange?.(false);
+    }
     setIsTesting(true);
     setErrorMessage(null);
     setStatusMessage(null);
@@ -184,7 +196,10 @@ export function AiNotesSettingsPanel({
 
   return (
     <SectionCard
+      collapsed={collapsed}
+      collapsible={collapsible}
       eyebrow="Notes & Context"
+      onCollapsedChange={onCollapsedChange}
       title="AI Composition Notes (Optional)"
       actions={
         <div className="inline-actions">

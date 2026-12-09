@@ -25,6 +25,11 @@ type RemoteSettingsPanelProps = {
   onAutoSyncOnStartupChange?: (enabled: boolean) => void;
   remoteStorageOnly?: boolean;
   onRemoteStorageOnlyChange?: (enabled: boolean) => void;
+  collapsible?: boolean;
+  targetsCollapsed?: boolean;
+  onTargetsCollapsedChange?: (collapsed: boolean) => void;
+  cacheCollapsed?: boolean;
+  onCacheCollapsedChange?: (collapsed: boolean) => void;
 };
 
 export function RemoteSettingsPanel({
@@ -34,6 +39,11 @@ export function RemoteSettingsPanel({
   onAutoSyncOnStartupChange,
   remoteStorageOnly = false,
   onRemoteStorageOnlyChange,
+  collapsible = false,
+  targetsCollapsed,
+  onTargetsCollapsedChange,
+  cacheCollapsed,
+  onCacheCollapsedChange,
 }: RemoteSettingsPanelProps) {
   const [isAddDialogOpen, setIsAddDialogOpen] = useState(false);
   const [editingTarget, setEditingTarget] = useState<RemoteTarget | null>(null);
@@ -131,6 +141,9 @@ export function RemoteSettingsPanel({
   }
 
   async function handleSyncAll() {
+    if (targetsCollapsed) {
+      onTargetsCollapsedChange?.(false);
+    }
     setIsSyncingAll(true);
     setActionError(null);
     setSyncBanner(null);
@@ -224,9 +237,12 @@ export function RemoteSettingsPanel({
   }
 
   return (
-    <div style={{ display: 'grid', gap: '1.25rem' }}>
+    <div className="pane-stack settings-pane__group">
       <SectionCard
+        collapsed={targetsCollapsed}
+        collapsible={collapsible}
         eyebrow="Cloud & Remote"
+        onCollapsedChange={onTargetsCollapsedChange}
         title="Remote storage targets"
         actions={
           <div style={{ display: 'flex', gap: '0.4rem' }}>
@@ -455,101 +471,6 @@ export function RemoteSettingsPanel({
           )}
         </div>
 
-        {isAddDialogOpen ? (
-          <AddRemoteDialog
-            onClose={() => setIsAddDialogOpen(false)}
-            onAdded={(newTargets) => {
-              onTargetsChange(newTargets);
-              setIsAddDialogOpen(false);
-            }}
-          />
-        ) : null}
-
-        {editingTarget ? (
-          <EditRemoteDialog
-            target={editingTarget}
-            onClose={() => setEditingTarget(null)}
-            onSaved={(newTargets) => {
-              onTargetsChange(newTargets);
-              setEditingTarget(null);
-            }}
-          />
-        ) : null}
-
-        {confirmClearTarget ? (
-          <div
-            style={{
-              position: 'fixed',
-              top: 0,
-              left: 0,
-              right: 0,
-              bottom: 0,
-              background: 'rgba(0, 0, 0, 0.75)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              zIndex: 1000,
-              backdropFilter: 'blur(4px)',
-            }}
-          >
-            <div
-              style={{
-                background: 'var(--surface-elevated, #1e1e24)',
-                border: '1px solid var(--border-subtle, #333)',
-                borderRadius: '12px',
-                padding: '1.5rem',
-                maxWidth: '460px',
-                width: '90%',
-                boxShadow: '0 8px 32px rgba(0, 0, 0, 0.5)',
-              }}
-            >
-              <h3 style={{ margin: '0 0 0.8rem 0', fontSize: '1.1rem', color: '#ffb74d' }}>
-                Clear Remote Storage
-              </h3>
-              <p style={{ margin: '0 0 0.8rem 0', fontSize: '0.9rem', lineHeight: '1.4', color: 'var(--foreground)' }}>
-                Are you sure you want to clear all synced data from <strong>{confirmClearTarget.name}</strong> ({formatBackendLabel(confirmClearTarget.backendType)})?
-              </p>
-              <div
-                style={{
-                  background: 'rgba(255, 183, 77, 0.1)',
-                  borderLeft: '3px solid #ffb74d',
-                  padding: '0.6rem 0.8rem',
-                  borderRadius: '4px',
-                  fontSize: '0.85rem',
-                  lineHeight: '1.4',
-                  marginBottom: '1.25rem',
-                  color: '#ffe082',
-                }}
-              >
-                This will permanently delete all uploaded files, albums, playlists, manifests, and index files stored in this remote storage and reset sync tracking in Aria so you can start over fresh.
-                <br /><br />
-                <em>Your local music library files will not be affected.</em>
-              </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem' }}>
-                <button
-                  className="ghost-button"
-                  onClick={() => setConfirmClearTarget(null)}
-                  type="button"
-                >
-                  Cancel
-                </button>
-                <button
-                  className="ghost-button"
-                  onClick={() => void handleConfirmClearRemote()}
-                  style={{
-                    background: 'rgba(239, 83, 80, 0.2)',
-                    color: '#ef5350',
-                    borderColor: '#ef5350',
-                  }}
-                  type="button"
-                >
-                  Clear remote storage
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : null}
-
         <div style={{ marginTop: '1.25rem', paddingTop: '1rem', borderTop: '1px solid rgba(255, 255, 255, 0.08)' }}>
           <label style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', cursor: 'pointer', fontWeight: 500 }}>
             <input
@@ -578,7 +499,10 @@ export function RemoteSettingsPanel({
       </SectionCard>
 
       <SectionCard
+        collapsed={cacheCollapsed}
+        collapsible={collapsible}
         eyebrow="Streaming & Cache"
+        onCollapsedChange={onCacheCollapsedChange}
         title="Client-side audio cache"
         actions={
           <button
@@ -621,6 +545,101 @@ export function RemoteSettingsPanel({
           </div>
         ) : null}
       </SectionCard>
+
+      {isAddDialogOpen ? (
+        <AddRemoteDialog
+          onClose={() => setIsAddDialogOpen(false)}
+          onAdded={(newTargets) => {
+            onTargetsChange(newTargets);
+            setIsAddDialogOpen(false);
+          }}
+        />
+      ) : null}
+
+      {editingTarget ? (
+        <EditRemoteDialog
+          target={editingTarget}
+          onClose={() => setEditingTarget(null)}
+          onSaved={(newTargets) => {
+            onTargetsChange(newTargets);
+            setEditingTarget(null);
+          }}
+        />
+      ) : null}
+
+      {confirmClearTarget ? (
+        <div
+          style={{
+            position: 'fixed',
+            top: 0,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            background: 'rgba(0, 0, 0, 0.75)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            zIndex: 1000,
+            backdropFilter: 'blur(4px)',
+          }}
+        >
+          <div
+            style={{
+              background: 'var(--surface-elevated, #1e1e24)',
+              border: '1px solid var(--border-subtle, #333)',
+              borderRadius: '12px',
+              padding: '1.5rem',
+              maxWidth: '460px',
+              width: '90%',
+              boxShadow: '0 8px 32px rgba(0, 0, 0, 0.5)',
+            }}
+          >
+            <h3 style={{ margin: '0 0 0.8rem 0', fontSize: '1.1rem', color: '#ffb74d' }}>
+              Clear Remote Storage
+            </h3>
+            <p style={{ margin: '0 0 0.8rem 0', fontSize: '0.9rem', lineHeight: '1.4', color: 'var(--foreground)' }}>
+              Are you sure you want to clear all synced data from <strong>{confirmClearTarget.name}</strong> ({formatBackendLabel(confirmClearTarget.backendType)})?
+            </p>
+            <div
+              style={{
+                background: 'rgba(255, 183, 77, 0.1)',
+                borderLeft: '3px solid #ffb74d',
+                padding: '0.6rem 0.8rem',
+                borderRadius: '4px',
+                fontSize: '0.85rem',
+                lineHeight: '1.4',
+                marginBottom: '1.25rem',
+                color: '#ffe082',
+              }}
+            >
+              This will permanently delete all uploaded files, albums, playlists, manifests, and index files stored in this remote storage and reset sync tracking in Aria so you can start over fresh.
+              <br /><br />
+              <em>Your local music library files will not be affected.</em>
+            </div>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem' }}>
+              <button
+                className="ghost-button"
+                onClick={() => setConfirmClearTarget(null)}
+                type="button"
+              >
+                Cancel
+              </button>
+              <button
+                className="ghost-button"
+                onClick={() => void handleConfirmClearRemote()}
+                style={{
+                  background: 'rgba(239, 83, 80, 0.2)',
+                  color: '#ef5350',
+                  borderColor: '#ef5350',
+                }}
+                type="button"
+              >
+                Clear remote storage
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

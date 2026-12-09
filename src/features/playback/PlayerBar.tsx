@@ -80,7 +80,10 @@ export function PlayerBar({
     return () => media.removeEventListener('change', update);
   }, []);
 
-  const duration = playback.currentTrack?.durationMs ?? 0;
+  const duration =
+    (playback.currentTrack?.durationMs ?? 0) > 0
+      ? playback.currentTrack!.durationMs
+      : (currentTrack?.audio.durationMs ?? 0);
   const displayPositionMs =
     isScrubbing && scrubPositionMs !== null ? scrubPositionMs : playback.positionMs;
   const progress = duration > 0 ? Math.min(100, (displayPositionMs / duration) * 100) : 0;

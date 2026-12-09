@@ -58,6 +58,8 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         private const val ANDROID_AUTO_PACKAGE = "com.google.android.projection.gearhead"
         private const val CUSTOM_ACTION_SHUFFLE = "com.aria.player.custom.SHUFFLE_QUEUE"
         private const val CUSTOM_ACTION_RESTORE_ORDER = "com.aria.player.custom.RESTORE_ORDER"
+        private const val ACTION_MEDIA_RANDOM_100 = "action:random_100"
+        private const val RANDOM_TRACK_COUNT = 100
 
         const val ACTION_START = "com.aria.player.action.START"
         const val ACTION_UPDATE = "com.aria.player.action.UPDATE"
@@ -193,6 +195,9 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
 
         @JvmStatic
         external fun nativeAutoShufflePlaylist(playlistId: String)
+
+        @JvmStatic
+        external fun nativeAutoPlayRandomTracks(count: Int)
 
         @JvmStatic
         external fun nativeAutoGetNowPlaying(): String?
@@ -574,6 +579,14 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                         }
                         val queueTracks = mutableListOf<MediaBrowserCompat.MediaItem>()
                         parseAndAddAutoItems(json, queueTracks, defaultPlayable = true)
+                        items.add(
+                            createPlayableActionItem(
+                                id = ACTION_MEDIA_RANDOM_100,
+                                title = "Play 100 Random Tracks",
+                                subtitle = "Replace queue with up to $RANDOM_TRACK_COUNT random tracks",
+                                iconResId = R.drawable.ic_auto_shuffle
+                            )
+                        )
                         if (queueTracks.size >= 2) {
                             items.add(
                                 createPlayableActionItem(
@@ -921,7 +934,14 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         backgroundExecutor.execute {
             try {
                 nativeAutoEnsureAppCore(applicationContext)
-                if (mediaId == "action:shuffle_queue") {
+                if (mediaId == ACTION_MEDIA_RANDOM_100) {
+                    nativeAutoPlayRandomTracks(RANDOM_TRACK_COUNT)
+                    isQueueShuffled = false
+                    mainHandler.post {
+                        mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE)
+                    }
+                    syncWithNowPlaying()
+                } else if (mediaId == "action:shuffle_queue") {
                     nativeAutoShuffleQueue()
                     isQueueShuffled = true
                     mainHandler.post {

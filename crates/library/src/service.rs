@@ -733,10 +733,7 @@ fn scan_library(
 
 pub fn album_art_cache_root() -> PathBuf {
     #[cfg(target_os = "android")]
-    let base_dir = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/data/data/com.aria.player"))
-        .join("cache");
+    let base_dir = aria_domain::android_cache_dir();
 
     #[cfg(not(target_os = "android"))]
     let base_dir = dirs::data_local_dir()
@@ -858,6 +855,12 @@ fn scan_single_track_with_options(
     );
     let album_art_path = find_album_art_with_options(path, cache_root, force_refresh_art);
     let properties = tagged_file.properties();
+    let mut duration_ms = properties.duration().as_millis() as u64;
+    if duration_ms == 0 {
+        if let Some(probed_ms) = probe_duration_ms_with_symphonia(path) {
+            duration_ms = probed_ms;
+        }
+    }
 
     Ok(ScannedTrack {
         id: path.to_string_lossy().into_owned(),
@@ -874,7 +877,7 @@ fn scan_single_track_with_options(
                 .and_then(|ext| ext.to_str())
                 .map(|ext| ext.to_ascii_uppercase())
                 .unwrap_or_else(|| "UNKNOWN".into()),
-            duration_ms: properties.duration().as_millis() as u64,
+            duration_ms,
             sample_rate: properties.sample_rate(),
             bit_depth: properties.bit_depth(),
             channels: properties.channels(),
@@ -882,6 +885,114 @@ fn scan_single_track_with_options(
         raw_tags,
         mapped_fields,
     })
+}
+
+fn probe_duration_ms_with_symphonia(path: &Path) -> Option<u64> {
+    use symphonia::{
+        core::{
+            errors::Error as SymphoniaError,
+            formats::FormatOptions,
+            io::MediaSourceStream,
+            meta::MetadataOptions,
+            probe::Hint,
+        },
+        default::get_probe,
+    };
+
+    let file = std::fs::File::open(path).ok()?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|value| value.to_str()) {
+        if !extension.is_empty() {
+            hint.with_extension(extension);
+        }
+    }
+
+    let probed = get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let mut format = probed.format;
+    let track = format.default_track()?.clone();
+
+    if let Some(n_frames) = track.codec_params.n_frames {
+        if n_frames > 0 {
+            if let Some(time_base) = track.codec_params.time_base {
+                let time = time_base.calc_time(n_frames);
+                let ms = time
+                    .seconds
+                    .saturating_mul(1000)
+                    .saturating_add((time.frac * 1000.0).round() as u64);
+                if ms > 0 {
+                    return Some(ms);
+                }
+            }
+            if let Some(sample_rate) = track.codec_params.sample_rate {
+                if sample_rate > 0 {
+                    let ms = ((n_frames as f64 / sample_rate as f64) * 1000.0).round() as u64;
+                    if ms > 0 {
+                        return Some(ms);
+                    }
+                }
+            }
+        }
+    }
+
+    let track_id = track.id;
+    let time_base = track.codec_params.time_base;
+    let sample_rate = track.codec_params.sample_rate;
+    let mut total_units: u64 = 0;
+    let mut max_end_ts: u64 = 0;
+
+    loop {
+        match format.next_packet() {
+            Ok(packet) => {
+                if packet.track_id() != track_id {
+                    continue;
+                }
+                let dur = packet.dur();
+                total_units = total_units.saturating_add(dur);
+                max_end_ts = max_end_ts.max(packet.ts().saturating_add(dur));
+            }
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    let effective_units = if total_units > 0 {
+        total_units
+    } else {
+        max_end_ts
+    };
+    if effective_units == 0 {
+        return None;
+    }
+
+    if let Some(tb) = time_base {
+        let time = tb.calc_time(effective_units);
+        let ms = time
+            .seconds
+            .saturating_mul(1000)
+            .saturating_add((time.frac * 1000.0).round() as u64);
+        if ms > 0 {
+            return Some(ms);
+        }
+    }
+
+    let sample_rate = sample_rate?;
+    if sample_rate == 0 {
+        return None;
+    }
+    let ms = ((effective_units as f64 / sample_rate as f64) * 1000.0).round() as u64;
+    (ms > 0).then_some(ms)
 }
 
 fn rescan_tracks_from_disk(
@@ -3420,5 +3531,43 @@ mod tests {
         assert!(ids.contains(&"trk_new"), "new remote track ID should be added");
         assert!(ids.contains(&"trk_other"), "remote tracks in other folders must remain");
         assert!(ids.contains(&"C:\\Music\\local.flac"), "local tracks must remain");
+    }
+
+    #[test]
+    fn probe_duration_ms_with_symphonia_reads_wav_fixture_duration() {
+        let wav_path = std::env::temp_dir().join(format!(
+            "aria_library_symphonia_duration_{}.wav",
+            std::process::id()
+        ));
+        let sample_rate: u32 = 44_100;
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let num_frames: u32 = 88_200; // 2.0 seconds
+        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let block_align = channels * (bits_per_sample / 8);
+        let data_size = num_frames * u32::from(block_align);
+        let riff_size = 36 + data_size;
+
+        let mut bytes = Vec::with_capacity((44 + data_size) as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits_per_sample.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_size.to_le_bytes());
+        bytes.resize(44 + data_size as usize, 0u8);
+        std::fs::write(&wav_path, bytes).expect("should write wav fixture");
+
+        let probed = super::probe_duration_ms_with_symphonia(&wav_path);
+        assert_eq!(probed, Some(2_000));
+
+        let _ = std::fs::remove_file(&wav_path);
     }
 }

@@ -380,3 +380,21 @@ function splitDisplayValues(value: string): string[] {
     .map((part) => part.trim())
     .filter(Boolean);
 }
+
+export const RANDOM_QUEUE_TRACK_LIMIT = 100;
+
+export function pickRandomTracks<T>(
+  items: readonly T[],
+  limit: number = RANDOM_QUEUE_TRACK_LIMIT,
+): T[] {
+  if (items.length === 0 || limit <= 0) {
+    return [];
+  }
+
+  const shuffled = [...items];
+  for (let index = shuffled.length - 1; index > 0; index -= 1) {
+    const swapIndex = Math.floor(Math.random() * (index + 1));
+    [shuffled[index], shuffled[swapIndex]] = [shuffled[swapIndex], shuffled[index]];
+  }
+  return shuffled.slice(0, limit);
+}

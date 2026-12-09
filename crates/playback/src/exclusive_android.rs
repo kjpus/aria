@@ -12,7 +12,7 @@ use std::{
 };
 
 use jni::{
-    objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue},
+    objects::{GlobalRef, JByteArray, JClass, JObject, JObjectArray, JString, JValue},
     AttachGuard, JavaVM,
 };
 
@@ -95,6 +95,7 @@ pub struct ExclusivePlayer {
     commands: Sender<ExclusiveCommand>,
     thread: Option<JoinHandle<()>>,
     stream_spec: DecodedStreamSpec,
+    duration_ms: Option<u64>,
 }
 
 struct ExclusiveState {
@@ -159,6 +160,7 @@ struct ExclusiveDecoder {
     stream_spec: DecodedStreamSpec,
     delay_frames: u32,
     actual_start_position_ms: u64,
+    duration_ms: Option<u64>,
 }
 
 impl ExclusivePlayer {
@@ -193,6 +195,7 @@ impl ExclusivePlayer {
         let decoder = ExclusiveDecoder::open(path, start_position)?;
         let stream_spec = decoder.stream_spec();
         let start_position_ms = decoder.actual_start_position_ms();
+        let duration_ms = decoder.duration_ms();
 
         let state = Arc::new(ExclusiveState {
             paused: AtomicBool::new(start_paused),
@@ -230,6 +233,7 @@ impl ExclusivePlayer {
                 commands: command_tx,
                 thread: Some(thread),
                 stream_spec,
+                duration_ms,
             }),
             Ok(Err(error)) => Err(error),
             Err(_) => Err(PlaybackError::Output(format!(
@@ -272,6 +276,10 @@ impl ExclusivePlayer {
 
     pub fn get_pos(&self) -> Duration {
         Duration::from_millis(self.state.position_ms.load(Ordering::Relaxed))
+    }
+
+    pub fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -354,6 +362,7 @@ impl ExclusiveDecoder {
         } else {
             0
         };
+        let duration_ms = super::duration_ms_from_codec_params(&track.codec_params);
 
         Ok(Self {
             format,
@@ -362,6 +371,7 @@ impl ExclusiveDecoder {
             stream_spec,
             delay_frames,
             actual_start_position_ms,
+            duration_ms,
         })
     }
 
@@ -371,6 +381,10 @@ impl ExclusiveDecoder {
 
     fn actual_start_position_ms(&self) -> u64 {
         self.actual_start_position_ms
+    }
+
+    fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
     }
 }
 
@@ -1598,4 +1612,186 @@ pub fn stop_playback_service() {
         "(Landroid/content/Context;)V",
         &[(&app_context).into()],
     );
+}
+
+#[derive(Debug, Clone)]
+pub struct AndroidOutputDeviceInfo {
+    pub id: i32,
+    pub name: String,
+    pub device_type: i32,
+    pub is_usb: bool,
+    pub is_bluetooth: bool,
+}
+
+/// Enumerates Android output audio devices directly via `AudioManager.getDevices(GET_DEVICES_OUTPUTS)`
+/// using Aria's registered `GLOBAL_VM`/`GLOBAL_APP_CONTEXT`, avoiding `cpal`/`ndk_context`
+/// so background service cold-starts (before `WryActivity` runs or after it is destroyed) never panic.
+pub fn list_android_output_devices() -> Vec<AndroidOutputDeviceInfo> {
+    let (mut env, app_context, _class_loader) = match get_android_jni() {
+        Some(j) => j,
+        None => return Vec::new(),
+    };
+
+    let audio_service_name = match env.new_string("audio") {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = env.exception_clear();
+            return Vec::new();
+        }
+    };
+
+    let audio_manager = match env
+        .call_method(
+            &app_context,
+            "getSystemService",
+            "(Ljava/lang/String;)Ljava/lang/Object;",
+            &[(&audio_service_name).into()],
+        )
+        .and_then(|v| v.l())
+    {
+        Ok(obj) if !obj.is_null() => obj,
+        _ => {
+            let _ = env.exception_clear();
+            return Vec::new();
+        }
+    };
+
+    // AudioManager.GET_DEVICES_OUTPUTS == 2
+    const GET_DEVICES_OUTPUTS: i32 = 2;
+    let devices_obj = match env
+        .call_method(
+            &audio_manager,
+            "getDevices",
+            "(I)[Landroid/media/AudioDeviceInfo;",
+            &[JValue::Int(GET_DEVICES_OUTPUTS)],
+        )
+        .and_then(|v| v.l())
+    {
+        Ok(obj) if !obj.is_null() => obj,
+        _ => {
+            let _ = env.exception_clear();
+            return Vec::new();
+        }
+    };
+
+    let devices_array = JObjectArray::from(devices_obj);
+    let len = match env.get_array_length(&devices_array) {
+        Ok(n) if n > 0 => n,
+        _ => {
+            let _ = env.exception_clear();
+            return Vec::new();
+        }
+    };
+
+    let mut result = Vec::with_capacity(len as usize);
+    for idx in 0..len {
+        let device = match env.get_object_array_element(&devices_array, idx) {
+            Ok(obj) if !obj.is_null() => obj,
+            _ => {
+                let _ = env.exception_clear();
+                continue;
+            }
+        };
+
+        let id = match env.call_method(&device, "getId", "()I", &[]).and_then(|v| v.i()) {
+            Ok(id) => id,
+            Err(_) => {
+                let _ = env.exception_clear();
+                continue;
+            }
+        };
+
+        let device_type = match env
+            .call_method(&device, "getType", "()I", &[])
+            .and_then(|v| v.i())
+        {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = env.exception_clear();
+                continue;
+            }
+        };
+
+        // Filter out telephony/voice/earpiece/SCO sinks
+        // TYPE_BUILTIN_EARPIECE=1, TYPE_BLUETOOTH_SCO=7, TYPE_TELEPHONY=18
+        if matches!(device_type, 1 | 7 | 18) {
+            continue;
+        }
+
+        let product_name = env
+            .call_method(&device, "getProductName", "()Ljava/lang/CharSequence;", &[])
+            .and_then(|v| v.l())
+            .ok()
+            .filter(|o| !o.is_null())
+            .and_then(|cseq| {
+                env.call_method(&cseq, "toString", "()Ljava/lang/String;", &[])
+                    .and_then(|v| v.l())
+                    .ok()
+            })
+            .filter(|o| !o.is_null())
+            .and_then(|s_obj| {
+                let jstr = JString::from(s_obj);
+                env.get_string(&jstr).ok().map(String::from)
+            })
+            .unwrap_or_else(|| {
+                let _ = env.exception_clear();
+                android_device_type_label(device_type).to_string()
+            });
+
+        let trimmed_name = product_name.trim();
+        let name = if trimmed_name.is_empty() {
+            android_device_type_label(device_type).to_string()
+        } else {
+            trimmed_name.to_string()
+        };
+
+        let lower = name.to_lowercase();
+        if lower.contains("sco")
+            || lower.contains("handsfree")
+            || lower.contains("telephony")
+            || lower.contains("voice")
+        {
+            continue;
+        }
+
+        // TYPE_USB_DEVICE=11, TYPE_USB_ACCESSORY=12, TYPE_USB_HEADSET=22
+        let is_usb =
+            matches!(device_type, 11 | 12 | 22) || lower.contains("usb") || lower.contains("dac");
+        // TYPE_BLUETOOTH_A2DP=8, TYPE_BLE_HEADSET=26, TYPE_BLE_SPEAKER=27, TYPE_BLE_BROADCAST=30
+        let is_bluetooth = !is_usb
+            && (matches!(device_type, 8 | 26 | 27 | 30)
+                || lower.contains("bluetooth")
+                || lower.contains("a2dp")
+                || lower.contains("ble"));
+
+        result.push(AndroidOutputDeviceInfo {
+            id,
+            name,
+            device_type,
+            is_usb,
+            is_bluetooth,
+        });
+    }
+
+    result
+}
+
+pub fn has_usb_output() -> bool {
+    list_android_output_devices().iter().any(|d| d.is_usb)
+}
+
+fn android_device_type_label(device_type: i32) -> &'static str {
+    match device_type {
+        2 => "Built-in Speaker",
+        3 => "Wired Headset",
+        4 => "Wired Headphones",
+        5 | 6 | 19 => "Line Out",
+        8 => "Bluetooth Audio",
+        9 | 10 | 29 => "HDMI Audio",
+        11 | 12 | 22 => "USB Audio DAC",
+        21 => "Car Audio",
+        23 => "Hearing Aid",
+        26 | 27 | 30 => "Bluetooth LE Audio",
+        _ => "Android Audio Output",
+    }
 }

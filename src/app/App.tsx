@@ -10,6 +10,8 @@ import {
   buildPlaylistTrackRequests,
   buildPlayTrackRequest,
   directoryForAlbum,
+  pickRandomTracks,
+  RANDOM_QUEUE_TRACK_LIMIT,
 } from '../features/library/view-models';
 import {
   DEFAULT_FIELD_MAPPING_FORMAT,
@@ -102,6 +104,7 @@ import type {
   LibraryFieldMapping,
   OutputDeviceSnapshot,
   PlaybackPreferences,
+  PlaybackSnapshot,
   Playlist,
   PlaylistSnapshot,
   RemoteSyncProgressEvent,
@@ -247,14 +250,28 @@ export function App() {
   const rescanStatusTimerRef = useRef<number | null>(null);
   const lastPlaybackEventAtRef = useRef<number>(Date.now());
   const playbackResyncInFlightRef = useRef<boolean>(false);
+  const playbackSnapshotGenerationRef = useRef<number>(0);
+
+  const commitPlaybackSnapshot = useCallback((playback: PlaybackSnapshot) => {
+    playbackSnapshotGenerationRef.current += 1;
+    lastPlaybackEventAtRef.current = Date.now();
+    setBootstrap((current) =>
+      current ? { ...current, playback } : current,
+    );
+  }, []);
 
   const resyncPlaybackSnapshot = useCallback(() => {
     if (playbackResyncInFlightRef.current) {
       return;
     }
     playbackResyncInFlightRef.current = true;
+    const requestGeneration = playbackSnapshotGenerationRef.current;
     void getPlaybackSnapshot()
       .then((snapshot) => {
+        if (playbackSnapshotGenerationRef.current !== requestGeneration) {
+          return;
+        }
+        playbackSnapshotGenerationRef.current += 1;
         lastPlaybackEventAtRef.current = Date.now();
         setBootstrap((current) =>
           current ? { ...current, playback: snapshot } : current,
@@ -397,6 +414,7 @@ export function App() {
         event.topic === 'playback' &&
         event.payload.kind === 'snapshot_changed'
       ) {
+        playbackSnapshotGenerationRef.current += 1;
         lastPlaybackEventAtRef.current = Date.now();
       }
 
@@ -824,9 +842,7 @@ export function App() {
   async function handlePlay() {
     try {
       const playback = await play();
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -836,9 +852,7 @@ export function App() {
   async function handleStop() {
     try {
       const playback = await stop();
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -848,9 +862,7 @@ export function App() {
   async function handlePreviousTrack() {
     try {
       const playback = await previousTrack();
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -860,9 +872,7 @@ export function App() {
   async function handleNextTrack() {
     try {
       const playback = await nextTrack();
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -872,9 +882,7 @@ export function App() {
   async function handleSeek(positionMs: number) {
     try {
       const playback = await seek(positionMs);
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -884,9 +892,7 @@ export function App() {
   async function handlePlayTrack(track: ScannedTrack) {
     try {
       const playback = await playTrack(buildPlayTrackRequest(track));
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -921,9 +927,7 @@ export function App() {
 
     try {
       const playback = await replaceQueue(requests, true);
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -940,13 +944,20 @@ export function App() {
         tracksToPlay.map(buildPlayTrackRequest),
         true,
       );
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
     }
+  }
+
+  async function handleRandomPlayTracks(sourceTracks: ScannedTrack[] = visibleTracks) {
+    const picked = pickRandomTracks(sourceTracks, RANDOM_QUEUE_TRACK_LIMIT);
+    if (picked.length === 0) {
+      return;
+    }
+
+    await handleReplaceQueueAndPlayTracks(picked);
   }
 
   async function handleAddTracksToQueue(tracksToAdd: ScannedTrack[]) {
@@ -956,7 +967,7 @@ export function App() {
 
     try {
       const playback = await addToQueue(tracksToAdd.map(buildPlayTrackRequest));
-      setBootstrap((current) => (current ? { ...current, playback } : current));
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -975,7 +986,7 @@ export function App() {
 
     try {
       const playback = await addToQueue(requests);
-      setBootstrap((current) => (current ? { ...current, playback } : current));
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -994,7 +1005,7 @@ export function App() {
 
     try {
       const playback = await addToQueue(requests);
-      setBootstrap((current) => (current ? { ...current, playback } : current));
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -1013,7 +1024,7 @@ export function App() {
 
     try {
       const playback = await replaceQueue(requests, startPlaying);
-      setBootstrap((current) => (current ? { ...current, playback } : current));
+      commitPlaybackSnapshot(playback);
       if (startPlaying) {
         setSelectedAlbumId(albumId);
       }
@@ -1038,7 +1049,7 @@ export function App() {
 
     try {
       const playback = await replaceQueue(requests, startPlaying);
-      setBootstrap((current) => (current ? { ...current, playback } : current));
+      commitPlaybackSnapshot(playback);
       if (startPlaying && albumIds.length > 0) {
         setSelectedAlbumId(albumIds[0]);
       }
@@ -1302,9 +1313,7 @@ export function App() {
   async function handleShuffleQueue() {
     try {
       const playback = await shuffleQueue();
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -1314,9 +1323,7 @@ export function App() {
   async function handleRestoreQueueOrder() {
     try {
       const playback = await restoreQueueOrder();
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -1326,9 +1333,7 @@ export function App() {
   async function handleClearQueue() {
     try {
       const playback = await replaceQueue([], false);
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -1338,9 +1343,7 @@ export function App() {
   async function handlePlayQueueIndex(index: number) {
     try {
       const playback = await playQueueIndex(index);
-      setBootstrap((current) =>
-        current ? { ...current, playback } : current,
-      );
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -1561,7 +1564,7 @@ export function App() {
 
     try {
       const playback = await addToQueue(requests);
-      setBootstrap((current) => (current ? { ...current, playback } : current));
+      commitPlaybackSnapshot(playback);
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -1585,7 +1588,7 @@ export function App() {
 
     try {
       const playback = await replaceQueue(requests, true);
-      setBootstrap((current) => (current ? { ...current, playback } : current));
+      commitPlaybackSnapshot(playback);
       setSelectedPlaylistId(playlistId);
       setActivePane('playlist');
       setError(null);
@@ -1613,7 +1616,7 @@ export function App() {
 
     try {
       const playback = await replaceQueue(requests, true);
-      setBootstrap((current) => (current ? { ...current, playback } : current));
+      commitPlaybackSnapshot(playback);
       setSelectedPlaylistId(playlistId);
       setActivePane('playlist');
       setError(null);
@@ -2071,6 +2074,7 @@ export function App() {
                 onGridSizeChange={(gridSize) => handleUiPrefsChange({ ...uiPrefs, gridSize })}
                 onOpenAlbum={handleOpenAlbum}
                 onPlayAlbum={(albumIds) => handleReplaceQueueForAlbums(albumIds, true)}
+                onRandomPlayTracks={handleRandomPlayTracks}
                 onRefreshRemote={handleRefreshFromRemote}
                 onReplaceQueue={(albumIds) =>
                   handleReplaceQueueForAlbums(albumIds, false)}
@@ -2195,9 +2199,11 @@ export function App() {
                 onOpenAlbum={handleOpenAlbum}
                 onOpenTrack={handleOpenTrack}
                 onPlayQueueIndex={handlePlayQueueIndex}
+                onRandomPlay={() => handleRandomPlayTracks(visibleTracks)}
                 onRestoreOrder={handleRestoreQueueOrder}
                 onShuffle={handleShuffleQueue}
                 playback={bootstrap.playback}
+                randomPlayTrackCount={visibleTracks.length}
                 tracks={bootstrap.library.tracks}
               />
             ) : null}

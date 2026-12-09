@@ -3,13 +3,21 @@ import type { RefObject } from 'react';
 import { SectionCard } from '../../components/SectionCard';
 import { HoverScrollText } from '../albums/HoverScrollText';
 import type { PlaybackSnapshot, ScannedTrack } from '../../types/aria';
-import { albumIdForTrack, firstField, formatDuration, joinField } from '../library/view-models';
+import {
+  albumIdForTrack,
+  firstField,
+  formatDuration,
+  joinField,
+  RANDOM_QUEUE_TRACK_LIMIT,
+} from '../library/view-models';
 
 type QueuePaneProps = {
   playback: PlaybackSnapshot;
   tracks: ScannedTrack[];
+  randomPlayTrackCount?: number;
   onClearQueue: () => void | Promise<void>;
   onPlayQueueIndex: (index: number) => void | Promise<void>;
+  onRandomPlay?: () => void | Promise<void>;
   onRestoreOrder: () => void | Promise<void>;
   onShuffle: () => void | Promise<void>;
   onOpenAlbum: (albumId: string) => void;
@@ -27,8 +35,10 @@ type QueueContextMenuState = {
 export function QueuePane({
   playback,
   tracks,
+  randomPlayTrackCount = tracks.length,
   onClearQueue,
   onPlayQueueIndex,
+  onRandomPlay,
   onRestoreOrder,
   onShuffle,
   onOpenAlbum,
@@ -41,6 +51,20 @@ export function QueuePane({
   const currentTrackRef = useRef<HTMLLIElement | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<QueueContextMenuState | null>(null);
+  const [isRandomPlayPending, setIsRandomPlayPending] = useState(false);
+
+  async function handleRandomPlay() {
+    if (!onRandomPlay || randomPlayTrackCount === 0 || isRandomPlayPending) {
+      return;
+    }
+
+    setIsRandomPlayPending(true);
+    try {
+      await onRandomPlay();
+    } finally {
+      setIsRandomPlayPending(false);
+    }
+  }
 
   useEffect(() => {
     if (!playback.currentTrack) {
@@ -94,6 +118,17 @@ export function QueuePane({
             <h2>Queue</h2>
           </div>
           <div className="inline-actions">
+            {onRandomPlay ? (
+              <button
+                className="ghost-button"
+                disabled={randomPlayTrackCount === 0 || isRandomPlayPending}
+                onClick={() => void handleRandomPlay()}
+                title={`Replace queue with up to ${RANDOM_QUEUE_TRACK_LIMIT} random tracks from library and start playback`}
+                type="button"
+              >
+                {isRandomPlayPending ? 'Starting…' : 'Random 100'}
+              </button>
+            ) : null}
             <button
               className="ghost-button"
               onClick={() => void onRestoreOrder()}

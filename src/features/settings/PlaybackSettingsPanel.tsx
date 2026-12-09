@@ -9,6 +9,9 @@ type PlaybackSettingsPanelProps = {
   outputDevices: OutputDeviceSnapshot[];
   currentOutputDevice: OutputDeviceSnapshot;
   onChange: (playback: PlaybackPreferences) => void;
+  collapsible?: boolean;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
 };
 
 export function PlaybackSettingsPanel({
@@ -16,6 +19,9 @@ export function PlaybackSettingsPanel({
   outputDevices,
   currentOutputDevice,
   onChange,
+  collapsible = false,
+  collapsed,
+  onCollapsedChange,
 }: PlaybackSettingsPanelProps) {
   const selectedDevice =
     outputDevices.find((device) => device.id === playback.outputDeviceId) ?? null;
@@ -23,7 +29,13 @@ export function PlaybackSettingsPanel({
   const exclusiveSupported = effectiveDevice.exclusiveCapable;
 
   return (
-    <SectionCard eyebrow="Audio" title="Playback options">
+    <SectionCard
+      collapsed={collapsed}
+      collapsible={collapsible}
+      eyebrow="Audio"
+      onCollapsedChange={onCollapsedChange}
+      title="Playback options"
+    >
       <div className="field-stack">
         <label className="field-label" htmlFor="output-device-select">
           Output device

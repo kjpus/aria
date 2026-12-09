@@ -514,3 +514,27 @@ export function ChevronDownIcon({ size = 16, className, ...props }: IconProps) {
     </svg>
   );
 }
+
+export function ShuffleIcon({ size = 16, className, ...props }: IconProps) {
+  return (
+    <svg
+      aria-hidden="true"
+      className={className}
+      fill="none"
+      height={size}
+      stroke="currentColor"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      strokeWidth="2"
+      viewBox="0 0 24 24"
+      width={size}
+      {...props}
+    >
+      <polyline points="16 3 21 3 21 8" />
+      <line x1="4" x2="21" y1="20" y2="3" />
+      <polyline points="21 16 21 21 16 21" />
+      <line x1="15" x2="21" y1="15" y2="21" />
+      <line x1="4" x2="9" y1="4" y2="9" />
+    </svg>
+  );
+}

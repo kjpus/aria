@@ -13,6 +13,7 @@ lofty.workspace = true
 regex.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+symphonia = { version = "0.5.5", features = ["flac", "mp3", "isomp4", "aac", "ogg", "vorbis", "wav", "pcm", "adpcm"] }
 thiserror.workspace = true
 tokio.workspace = true
 walkdir.workspace = true

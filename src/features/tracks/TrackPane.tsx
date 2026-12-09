@@ -10,6 +10,7 @@ import { ExportFieldDialog } from '../../components/ExportFieldDialog';
 import { SectionCard } from '../../components/SectionCard';
 import { TrackRawTagsDialog } from '../../components/TrackRawTagsDialog';
 import { readTrackRawTags } from '../../lib/aria';
+import { compileSearchQuery, SEARCH_SYNTAX_HINT } from '../../lib/search-query';
 import type {
   LibraryFieldMapping,
   ScannedTrack,
@@ -26,6 +27,8 @@ import {
   buildTrackColumns,
   compareTracksWithinAlbum,
   getTrackColumnValue,
+  pickRandomTracks,
+  RANDOM_QUEUE_TRACK_LIMIT,
 } from '../library/view-models';
 import { HoverScrollText } from '../albums/HoverScrollText';
 
@@ -438,8 +441,8 @@ function TrackPaneImpl({
     };
   }, [albumContextMenu, trackContextMenu]);
 
-  const trackSearchTextLookup = useMemo(
-    () => new Map(tracks.map((track) => [track.id, buildTrackSearchText(track)])),
+  const trackSearchFieldsLookup = useMemo(
+    () => new Map(tracks.map((track) => [track.id, buildTrackSearchFields(track)])),
     [tracks],
   );
 
@@ -448,16 +451,22 @@ function TrackPaneImpl({
     [sortCriteria, tracks],
   );
 
+  const compiledQuery = useMemo(
+    () => compileSearchQuery(deferredFilter),
+    [deferredFilter],
+  );
+
   const filteredTracks = useMemo(() => {
-    const query = deferredFilter.trim().toLowerCase();
-    if (!query) {
+    if (compiledQuery.isEmpty) {
       return sortedTracks;
     }
 
     return sortedTracks.filter((track) =>
-      (trackSearchTextLookup.get(track.id) ?? '').includes(query),
+      compiledQuery.matchesLowercasedFields(
+        trackSearchFieldsLookup.get(track.id) ?? [],
+      ),
     );
-  }, [deferredFilter, sortedTracks, trackSearchTextLookup]);
+  }, [compiledQuery, sortedTracks, trackSearchFieldsLookup]);
   const filteredTrackLookup = useMemo(
     () => new Map(filteredTracks.map((track) => [track.id, track])),
     [filteredTracks],
@@ -1022,7 +1031,9 @@ function TrackPaneImpl({
 
     setIsRandomPlayPending(true);
     try {
-      await onReplaceQueueAndPlayTracks(pickRandomTracks(filteredTracks, 100));
+      await onReplaceQueueAndPlayTracks(
+        pickRandomTracks(filteredTracks, RANDOM_QUEUE_TRACK_LIMIT),
+      );
     } finally {
       setIsRandomPlayPending(false);
     }
@@ -1037,7 +1048,8 @@ function TrackPaneImpl({
               Filter
               <ClearableInput
                 onClear={() => setFilter('')}
-                placeholder="Filter by title, album, composer, conductor, path"
+                placeholder='Filter tracks (e.g. beethoven karajan, "no. 9", NOT live, *?...)'
+                title={SEARCH_SYNTAX_HINT}
                 value={filter}
                 onChange={(event) => setFilter(event.target.value)}
               />
@@ -1637,10 +1649,26 @@ function parseSortableNumber(value: string): number | null {
   return Number.isNaN(parsed) ? null : parsed;
 }
 
-function buildTrackSearchText(track: ScannedTrack): string {
-  return [track.fileName, track.path, ...Object.values(track.mappedFields).flat()]
-    .join(' ')
-    .toLowerCase();
+function buildTrackSearchFields(track: ScannedTrack): string[] {
+  const fields = new Set<string>();
+
+  function add(value: string) {
+    const trimmed = value.trim();
+    if (trimmed) {
+      fields.add(trimmed.toLowerCase());
+    }
+  }
+
+  add(track.fileName);
+  add(track.path);
+  add(track.audio.format);
+  for (const values of Object.values(track.mappedFields)) {
+    for (const value of values) {
+      add(value);
+    }
+  }
+
+  return Array.from(fields);
 }
 
 function buildAlbumGroups(
@@ -2054,13 +2082,4 @@ function stringListsEqual(left: string[], right: string[]): boolean {
   }
 
   return true;
-}
-
-function pickRandomTracks(tracks: ScannedTrack[], limit: number) {
-  const shuffled = [...tracks];
-  for (let index = shuffled.length - 1; index > 0; index -= 1) {
-    const swapIndex = Math.floor(Math.random() * (index + 1));
-    [shuffled[index], shuffled[swapIndex]] = [shuffled[swapIndex], shuffled[index]];
-  }
-  return shuffled.slice(0, limit);
 }

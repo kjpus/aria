@@ -16,6 +16,9 @@ type SettingsPanelProps = {
   onThemeChange: (theme: ThemePreference) => void;
   uiPrefs: UiPreferences;
   onUiPrefsChange: (prefs: UiPreferences) => void;
+  collapsible?: boolean;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
 };
 
 const themeOptions: { key: ThemePreference; label: string }[] = [
@@ -51,6 +54,9 @@ export function SettingsPanel({
   onThemeChange,
   uiPrefs,
   onUiPrefsChange,
+  collapsible = false,
+  collapsed,
+  onCollapsedChange,
 }: SettingsPanelProps) {
   function handleAccentSelect(key: AccentColorKey) {
     onUiPrefsChange({
@@ -88,7 +94,13 @@ export function SettingsPanel({
   }
 
   return (
-    <SectionCard eyebrow="Appearance" title="Interface & Personalization">
+    <SectionCard
+      collapsed={collapsed}
+      collapsible={collapsible}
+      eyebrow="Appearance"
+      onCollapsedChange={onCollapsedChange}
+      title="Interface & Personalization"
+    >
       <div className="field-stack settings-section-group">
         {/* Theme mode */}
         <div className="settings-field">

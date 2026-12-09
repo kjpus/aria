@@ -21,7 +21,18 @@ use aria_domain::{
 use rand::{seq::SliceRandom, thread_rng};
 use rodio::{
     cpal::{self, traits::DeviceTrait, traits::HostTrait, DeviceDescription, DeviceId},
-    Decoder, DeviceSinkBuilder, MixerDeviceSink, Player,
+    Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source,
+};
+use symphonia::{
+    core::{
+        codecs::CodecParameters,
+        errors::Error as SymphoniaError,
+        formats::FormatOptions,
+        io::MediaSourceStream,
+        meta::MetadataOptions,
+        probe::Hint,
+    },
+    default::get_probe,
 };
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -653,7 +664,7 @@ impl PlaybackService {
             let mut backend = self.backend.lock().expect("playback backend poisoned");
             let seek_active = backend.active.as_ref().map(|active| {
                 let request = active.request().clone();
-                let clamped_position = position_ms.min(request.queue_item.duration_ms);
+                let clamped_position = clamp_position_ms(position_ms, request.queue_item.duration_ms);
                 let paused = active.is_paused();
                 (request, clamped_position, paused)
             });
@@ -669,7 +680,7 @@ impl PlaybackService {
                 .cloned()
                 .or_else(|| backend.last_request.clone())
             {
-                let clamped_position = position_ms.min(request.queue_item.duration_ms);
+                let clamped_position = clamp_position_ms(position_ms, request.queue_item.duration_ms);
                 backend.saved_position = Some(Duration::from_millis(clamped_position));
             }
         }
@@ -735,7 +746,7 @@ impl PlaybackService {
             let is_playing = status == PlaybackStatus::Playing;
             state.status = status;
             state.current_track = Some(request.queue_item.clone());
-            state.position_ms = position_ms.min(request.queue_item.duration_ms);
+            state.position_ms = clamp_position_ms(position_ms, request.queue_item.duration_ms);
 
             if finished {
                 backend.last_request = Some(request.clone());
@@ -797,8 +808,10 @@ impl PlaybackService {
                                         PlaybackStatus::Playing
                                     };
                                     state.current_track = Some(active.request().queue_item.clone());
-                                    state.position_ms = (active.get_pos().as_millis() as u64)
-                                        .min(active.request().queue_item.duration_ms);
+                                    state.position_ms = clamp_position_ms(
+                                        active.get_pos().as_millis() as u64,
+                                        active.request().queue_item.duration_ms,
+                                    );
                                     return;
                                 }
                             }
@@ -830,12 +843,20 @@ impl PlaybackService {
                 backend.saved_position = None;
                 sync_snapshot_queue_state(state, &backend);
                 state.status = PlaybackStatus::Stopped;
-                state.position_ms = request.queue_item.duration_ms;
+                state.position_ms = if request.queue_item.duration_ms > 0 {
+                    request.queue_item.duration_ms
+                } else {
+                    position_ms
+                };
                 #[cfg(target_os = "android")]
                 exclusive_android::stop_playback_service();
             } else if is_playing {
                 let duration_ms = request.queue_item.duration_ms;
-                let remaining_ms = duration_ms.saturating_sub(position_ms);
+                let remaining_ms = if duration_ms > 0 {
+                    duration_ms.saturating_sub(position_ms)
+                } else {
+                    u64::MAX
+                };
                 if remaining_ms <= 15_000 || position_ms >= 3_000 {
                     maybe_prewarm_next_track(&mut backend, &self.backend);
                 }
@@ -857,7 +878,8 @@ impl PlaybackService {
                 state.current_track = Some(request.queue_item.clone());
                 state.position_ms = 0;
             } else if let Some(saved) = backend.saved_position {
-                state.position_ms = (saved.as_millis() as u64).min(request.queue_item.duration_ms);
+                state.position_ms =
+                    clamp_position_ms(saved.as_millis() as u64, request.queue_item.duration_ms);
             }
             return;
         }
@@ -874,7 +896,8 @@ impl PlaybackService {
                 state.current_track = Some(request.queue_item.clone());
                 state.position_ms = 0;
             } else if let Some(saved) = backend.saved_position {
-                state.position_ms = (saved.as_millis() as u64).min(request.queue_item.duration_ms);
+                state.position_ms =
+                    clamp_position_ms(saved.as_millis() as u64, request.queue_item.duration_ms);
             }
             return;
         }
@@ -887,7 +910,7 @@ impl PlaybackService {
 
 fn start_request(
     backend: &mut PlaybackBackend,
-    request: PlayTrackRequest,
+    mut request: PlayTrackRequest,
     start_position: Duration,
     start_paused: bool,
 ) -> Result<(), PlaybackError> {
@@ -912,7 +935,64 @@ fn start_request(
     };
 
     if should_use_exclusive {
-        #[cfg(any(target_os = "windows", target_os = "android"))]
+        #[cfg(target_os = "android")]
+        {
+            match resolve_output_snapshot(&backend.preferences, false).and_then(|snapshot| {
+                ExclusivePlayer::open(
+                    &snapshot.id,
+                    &request.path,
+                    start_position,
+                    start_paused,
+                    backend.preferences.volume,
+                )
+                .map(|player| (player, snapshot))
+            }) {
+                Ok((player, snapshot)) => {
+                    if let Some(resolved_duration_ms) =
+                        resolve_missing_duration_ms(&mut request, player.duration_ms())
+                    {
+                        backfill_queue_track_duration(
+                            backend,
+                            &request.queue_item.id,
+                            resolved_duration_ms,
+                        );
+                    }
+                    let audio_spec = player.audio_spec_string();
+                    backend.shared_output = None;
+                    backend.last_request = Some(request.clone());
+                    backend.output_device = snapshot;
+                    backend.active = Some(ActivePlayback::Exclusive {
+                        player,
+                        request: request.clone(),
+                    });
+                    exclusive_android::update_playback_service(
+                        Some(&request.queue_item.title),
+                        Some(&request.queue_item.subtitle),
+                        Some(&audio_spec),
+                        !start_paused,
+                    );
+                    return Ok(());
+                }
+                Err(error) => {
+                    if backend.preferences.exclusive_mode {
+                        eprintln!(
+                            "exclusive playback failed for '{}' on '{}': {error}",
+                            request.path,
+                            backend
+                                .preferences
+                                .output_device_id
+                                .as_deref()
+                                .unwrap_or("default output")
+                        );
+                        return Err(error);
+                    } else {
+                        eprintln!("bit-accurate direct path unavailable ({error}), falling back to shared output");
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "windows")]
         {
             match resolve_output_target(&backend.preferences, false).and_then(|target| {
                 ExclusivePlayer::open(
@@ -925,8 +1005,15 @@ fn start_request(
                 .map(|player| (player, target.snapshot))
             }) {
                 Ok((player, snapshot)) => {
-                    #[cfg(target_os = "android")]
-                    let audio_spec = player.audio_spec_string();
+                    if let Some(resolved_duration_ms) =
+                        resolve_missing_duration_ms(&mut request, player.duration_ms())
+                    {
+                        backfill_queue_track_duration(
+                            backend,
+                            &request.queue_item.id,
+                            resolved_duration_ms,
+                        );
+                    }
                     backend.shared_output = None;
                     backend.last_request = Some(request.clone());
                     backend.output_device = snapshot;
@@ -934,13 +1021,6 @@ fn start_request(
                         player,
                         request: request.clone(),
                     });
-                    #[cfg(target_os = "android")]
-                    exclusive_android::update_playback_service(
-                        Some(&request.queue_item.title),
-                        Some(&request.queue_item.subtitle),
-                        Some(&audio_spec),
-                        !start_paused,
-                    );
                     return Ok(());
                 }
                 Err(error) => {
@@ -982,10 +1062,33 @@ fn start_request(
         path: request.path.clone(),
         source,
     })?;
-    let decoder =
-        Decoder::try_from(BufReader::with_capacity(1024 * 1024, file)).map_err(|_| PlaybackError::DecodeTrack {
-            path: request.path.clone(),
-        })?;
+    let byte_len = file.metadata().ok().map(|meta| meta.len());
+    let mut decoder_builder = Decoder::builder()
+        .with_data(BufReader::with_capacity(1024 * 1024, file))
+        .with_seekable(true);
+    if let Some(len) = byte_len {
+        decoder_builder = decoder_builder.with_byte_len(len);
+    }
+    if let Some(extension) = std::path::Path::new(&request.path)
+        .extension()
+        .and_then(|value| value.to_str())
+    {
+        if !extension.is_empty() {
+            decoder_builder = decoder_builder.with_hint(extension);
+        }
+    }
+    let decoder = decoder_builder.build().map_err(|_| PlaybackError::DecodeTrack {
+        path: request.path.clone(),
+    })?;
+    let decoder_duration_ms = decoder
+        .total_duration()
+        .map(|duration| duration.as_millis() as u64)
+        .filter(|&ms| ms > 0);
+    if let Some(resolved_duration_ms) =
+        resolve_missing_duration_ms(&mut request, decoder_duration_ms)
+    {
+        backfill_queue_track_duration(backend, &request.queue_item.id, resolved_duration_ms);
+    }
 
     let player = Player::connect_new(
         backend
@@ -1016,6 +1119,161 @@ fn start_request(
         !start_paused,
     );
     Ok(())
+}
+
+fn clamp_position_ms(position_ms: u64, duration_ms: u64) -> u64 {
+    if duration_ms > 0 {
+        position_ms.min(duration_ms)
+    } else {
+        position_ms
+    }
+}
+
+fn resolve_missing_duration_ms(
+    request: &mut PlayTrackRequest,
+    decoder_duration_ms: Option<u64>,
+) -> Option<u64> {
+    if request.queue_item.duration_ms > 0 {
+        return None;
+    }
+
+    let resolved = decoder_duration_ms
+        .filter(|&ms| ms > 0)
+        .or_else(|| probe_audio_duration_ms(&request.path));
+    if let Some(duration_ms) = resolved {
+        request.queue_item.duration_ms = duration_ms;
+    }
+    resolved
+}
+
+fn backfill_queue_track_duration(
+    backend: &mut PlaybackBackend,
+    track_id: &str,
+    duration_ms: u64,
+) {
+    if duration_ms == 0 {
+        return;
+    }
+    for req in backend.queue.iter_mut() {
+        if req.queue_item.id == track_id && req.queue_item.duration_ms == 0 {
+            req.queue_item.duration_ms = duration_ms;
+        }
+    }
+    for req in backend.ordered_queue.iter_mut() {
+        if req.queue_item.id == track_id && req.queue_item.duration_ms == 0 {
+            req.queue_item.duration_ms = duration_ms;
+        }
+    }
+    if let Some(ref mut req) = backend.last_request {
+        if req.queue_item.id == track_id && req.queue_item.duration_ms == 0 {
+            req.queue_item.duration_ms = duration_ms;
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "android")), allow(dead_code))]
+pub(super) fn duration_ms_from_codec_params(codec_params: &CodecParameters) -> Option<u64> {
+    let n_frames = codec_params.n_frames?;
+    if n_frames == 0 {
+        return None;
+    }
+    if let Some(time_base) = codec_params.time_base {
+        let time = time_base.calc_time(n_frames);
+        let ms = time
+            .seconds
+            .saturating_mul(1000)
+            .saturating_add((time.frac * 1000.0).round() as u64);
+        if ms > 0 {
+            return Some(ms);
+        }
+    }
+    let sample_rate = codec_params.sample_rate?;
+    if sample_rate == 0 {
+        return None;
+    }
+    let ms = ((n_frames as f64 / sample_rate as f64) * 1000.0).round() as u64;
+    (ms > 0).then_some(ms)
+}
+
+fn probe_audio_duration_ms(path: &str) -> Option<u64> {
+    let file = File::open(path).ok()?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(extension) = std::path::Path::new(path)
+        .extension()
+        .and_then(|value| value.to_str())
+    {
+        if !extension.is_empty() {
+            hint.with_extension(extension);
+        }
+    }
+
+    let probed = get_probe()
+        .format(
+            &hint,
+            stream,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+    let mut format = probed.format;
+    let track = format.default_track()?.clone();
+
+    if let Some(duration_ms) = duration_ms_from_codec_params(&track.codec_params) {
+        return Some(duration_ms);
+    }
+
+    let track_id = track.id;
+    let time_base = track.codec_params.time_base;
+    let sample_rate = track.codec_params.sample_rate;
+    let mut total_units: u64 = 0;
+    let mut max_end_ts: u64 = 0;
+
+    loop {
+        match format.next_packet() {
+            Ok(packet) => {
+                if packet.track_id() != track_id {
+                    continue;
+                }
+                let dur = packet.dur();
+                total_units = total_units.saturating_add(dur);
+                max_end_ts = max_end_ts.max(packet.ts().saturating_add(dur));
+            }
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    let effective_units = if total_units > 0 {
+        total_units
+    } else {
+        max_end_ts
+    };
+    if effective_units == 0 {
+        return None;
+    }
+
+    if let Some(tb) = time_base {
+        let time = tb.calc_time(effective_units);
+        let ms = time
+            .seconds
+            .saturating_mul(1000)
+            .saturating_add((time.frac * 1000.0).round() as u64);
+        if ms > 0 {
+            return Some(ms);
+        }
+    }
+
+    let sample_rate = sample_rate?;
+    if sample_rate == 0 {
+        return None;
+    }
+    let ms = ((effective_units as f64 / sample_rate as f64) * 1000.0).round() as u64;
+    (ms > 0).then_some(ms)
 }
 
 fn jump_to_queue_index(
@@ -1070,10 +1328,7 @@ fn find_local_cached_file(track_id: &str) -> Option<String> {
         .join("remote_cache");
 
     #[cfg(target_os = "android")]
-    let base_cache = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("/data/data/com.aria.player"))
-        .join("cache")
+    let base_cache = aria_domain::android_cache_dir()
         .join("Aria")
         .join("remote_cache");
 
@@ -1201,22 +1456,27 @@ fn maybe_prewarm_next_track(
                 }
             }
 
-            let prewarm_result = resolve_output_target(&preferences, false).and_then(|target| {
+            let prewarm_result = resolve_output_snapshot(&preferences, false).and_then(|snapshot| {
                 ExclusivePlayer::open_prewarmed(
-                    &target.snapshot.id,
+                    &snapshot.id,
                     &next_request.path,
                     preferences.volume,
                 )
-                .map(|player| (player, target.snapshot))
+                .map(|player| (player, snapshot))
             });
 
             match prewarm_result {
                 Ok((player, _snapshot)) => {
+                    let resolved_duration_ms =
+                        resolve_missing_duration_ms(&mut next_request, player.duration_ms());
                     let audio_spec = player.audio_spec_string();
                     let title = next_request.queue_item.title.clone();
                     let mut discarded: Option<ActivePlayback> = None;
 
                     if let Ok(mut guard) = backend_arc.lock() {
+                        if let Some(duration_ms) = resolved_duration_ms {
+                            backfill_queue_track_duration(&mut guard, &target_track_id, duration_ms);
+                        }
                         if guard.prewarming_track_id.as_deref() == Some(target_track_id.as_str()) {
                             guard.prewarming_track_id = None;
                         }
@@ -1384,6 +1644,28 @@ fn open_shared_output(
     preferences: &PlaybackPreferences,
     strict_selected: bool,
 ) -> Result<(MixerDeviceSink, OutputDeviceSnapshot), PlaybackError> {
+    #[cfg(target_os = "android")]
+    {
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            open_shared_output_inner(preferences, strict_selected)
+        }))
+        .unwrap_or_else(|_| {
+            Err(PlaybackError::Output(
+                "Android shared audio output unavailable without active Activity context".into(),
+            ))
+        });
+    }
+
+    #[cfg(not(target_os = "android"))]
+    {
+        open_shared_output_inner(preferences, strict_selected)
+    }
+}
+
+fn open_shared_output_inner(
+    preferences: &PlaybackPreferences,
+    strict_selected: bool,
+) -> Result<(MixerDeviceSink, OutputDeviceSnapshot), PlaybackError> {
     let target = resolve_output_target(&shared_mode_preferences(preferences), strict_selected)?;
     #[allow(unused_mut)]
     let mut builder = DeviceSinkBuilder::from_device(target.device)
@@ -1406,6 +1688,61 @@ fn open_shared_output(
     Ok((output, target.snapshot))
 }
 
+#[cfg(target_os = "android")]
+fn android_device_to_snapshot(
+    dev: &exclusive_android::AndroidOutputDeviceInfo,
+    is_default: bool,
+    exclusive_mode: bool,
+) -> OutputDeviceSnapshot {
+    let id = dev.id.to_string();
+    OutputDeviceSnapshot {
+        id,
+        name: dev.name.clone(),
+        backend: output_backend_label(exclusive_mode, dev.is_usb, dev.is_bluetooth),
+        is_default,
+        exclusive_capable: dev.is_usb || dev.is_bluetooth,
+        is_usb: dev.is_usb,
+        is_bluetooth: dev.is_bluetooth,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn list_output_devices() -> Result<Vec<OutputDeviceSnapshot>, PlaybackError> {
+    let raw_devices = exclusive_android::list_android_output_devices();
+    if raw_devices.is_empty() {
+        return Ok(vec![OutputDeviceSnapshot {
+            id: "0".into(),
+            name: "Android Audio Output".into(),
+            backend: output_backend_label(false, false, false),
+            is_default: true,
+            exclusive_capable: false,
+            is_usb: false,
+            is_bluetooth: false,
+        }]);
+    }
+
+    let default_id = raw_devices
+        .iter()
+        .find(|d| d.is_usb)
+        .or_else(|| raw_devices.iter().find(|d| d.is_bluetooth))
+        .or_else(|| raw_devices.iter().find(|d| d.device_type == 2))
+        .map(|d| d.id);
+
+    let mut devices: Vec<OutputDeviceSnapshot> = raw_devices
+        .iter()
+        .map(|d| android_device_to_snapshot(d, default_id == Some(d.id), false))
+        .collect();
+
+    devices.sort_by(|left, right| {
+        right
+            .is_default
+            .cmp(&left.is_default)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(devices)
+}
+
+#[cfg(not(target_os = "android"))]
 fn list_output_devices() -> Result<Vec<OutputDeviceSnapshot>, PlaybackError> {
     let host = cpal::default_host();
     let default_device_id = host
@@ -1439,6 +1776,75 @@ fn list_output_devices() -> Result<Vec<OutputDeviceSnapshot>, PlaybackError> {
     Ok(devices)
 }
 
+#[cfg(target_os = "android")]
+fn resolve_output_snapshot(
+    preferences: &PlaybackPreferences,
+    strict_selected: bool,
+) -> Result<OutputDeviceSnapshot, PlaybackError> {
+    if preferences.exclusive_mode && !exclusive_capable_for_preferences(preferences) {
+        return Err(PlaybackError::ExclusiveModeUnavailable);
+    }
+
+    let raw_devices = exclusive_android::list_android_output_devices();
+
+    if let Some(requested_id) = preferences.output_device_id.as_ref() {
+        if let Some(dev) = raw_devices.iter().find(|d| d.id.to_string() == *requested_id) {
+            return Ok(android_device_to_snapshot(
+                dev,
+                false,
+                preferences.exclusive_mode,
+            ));
+        }
+
+        if strict_selected {
+            return Err(PlaybackError::UnknownOutputDevice {
+                id: requested_id.clone(),
+            });
+        }
+    }
+
+    // Automatically route to an external USB DAC when present.
+    if let Some(usb_dev) = raw_devices.iter().find(|d| d.is_usb) {
+        return Ok(android_device_to_snapshot(
+            usb_dev,
+            true,
+            preferences.exclusive_mode,
+        ));
+    }
+
+    // For Bluetooth, do not override with a pinned hardware port ID: Android's OS AudioPolicy
+    // automatically routes default output (id "0") to the active Bluetooth A2DP device.
+    if let Some(bt_dev) = raw_devices.iter().find(|d| d.is_bluetooth) {
+        return Ok(OutputDeviceSnapshot {
+            id: "0".into(),
+            name: bt_dev.name.clone(),
+            backend: output_backend_label(preferences.exclusive_mode, false, true),
+            is_default: true,
+            exclusive_capable: true,
+            is_usb: false,
+            is_bluetooth: true,
+        });
+    }
+
+    let fallback_name = raw_devices
+        .iter()
+        .find(|d| d.device_type == 2)
+        .or_else(|| raw_devices.first())
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| "Android Audio Output".into());
+
+    Ok(OutputDeviceSnapshot {
+        id: "0".into(),
+        name: fallback_name,
+        backend: output_backend_label(preferences.exclusive_mode, false, false),
+        is_default: true,
+        exclusive_capable: false,
+        is_usb: false,
+        is_bluetooth: false,
+    })
+}
+
+#[cfg(not(target_os = "android"))]
 fn resolve_output_snapshot(
     preferences: &PlaybackPreferences,
     strict_selected: bool,
@@ -1701,8 +2107,7 @@ fn exclusive_capable_for_preferences(preferences: &PlaybackPreferences) -> bool 
             }
             #[cfg(target_os = "android")]
             {
-                let host = cpal::default_host();
-                find_usb_output_device(&host).is_some() || exclusive_android::has_bluetooth_output()
+                exclusive_android::has_usb_output() || exclusive_android::has_bluetooth_output()
             }
             #[cfg(not(any(target_os = "windows", target_os = "android")))]
             {
@@ -1740,13 +2145,11 @@ fn is_exclusive_capable_device_id(device_id: &str) -> bool {
 
     #[cfg(target_os = "android")]
     {
-        let host = cpal::default_host();
-        if let Some(device) = output_device_by_id(&host, device_id) {
-            if let Ok(desc) = device.description() {
-                if is_usb_device_description(&desc) || is_bluetooth_device_description(&desc) {
-                    return true;
-                }
-            }
+        if exclusive_android::list_android_output_devices()
+            .iter()
+            .any(|dev| dev.id.to_string() == device_id && (dev.is_usb || dev.is_bluetooth))
+        {
+            return true;
         }
         if let Ok(id_int) = device_id.parse::<i32>() {
             if exclusive_android::is_bluetooth_device_id(id_int) {
@@ -2118,5 +2521,130 @@ mod tests {
         };
         assert!(empty_active.empty());
         assert!(playback_finished(&empty_active));
+    }
+
+    fn write_test_pcm_wav(path: &std::path::Path, sample_rate: u32, channels: u16, num_frames: u32) {
+        let bits_per_sample: u16 = 16;
+        let byte_rate = sample_rate * u32::from(channels) * u32::from(bits_per_sample / 8);
+        let block_align = channels * (bits_per_sample / 8);
+        let data_size = num_frames * u32::from(block_align);
+        let riff_size = 36 + data_size;
+
+        let mut bytes = Vec::with_capacity((44 + data_size) as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&bits_per_sample.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_size.to_le_bytes());
+        bytes.resize(44 + data_size as usize, 0u8);
+
+        std::fs::write(path, bytes).expect("should write temporary wav fixture");
+    }
+
+    #[test]
+    fn test_clamp_position_ms_does_not_zero_out_unknown_duration() {
+        assert_eq!(clamp_position_ms(12_345, 0), 12_345);
+        assert_eq!(clamp_position_ms(12_345, 60_000), 12_345);
+        assert_eq!(clamp_position_ms(90_000, 60_000), 60_000);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_state_advances_position_when_duration_is_zero() {
+        use std::num::NonZero;
+
+        let channels = NonZero::new(2).unwrap();
+        let sample_rate = NonZero::new(44_100).unwrap();
+        let (mixer, mut mixer_source) = rodio::mixer::mixer(channels, sample_rate);
+        let player = Player::connect_new(&mixer);
+        player.append(
+            rodio::source::Zero::new(channels, sample_rate).take_duration(Duration::from_secs(5)),
+        );
+
+        // Consume 1 second of stereo samples from the mixer so player.get_pos() advances to ~1000ms.
+        for _ in 0..(44_100 * 2) {
+            let _ = mixer_source.next();
+        }
+
+        let request = PlayTrackRequest {
+            path: "unknown-duration.flac".into(),
+            queue_item: QueueItem {
+                id: "track-zero-dur".into(),
+                title: "Unknown Duration Track".into(),
+                subtitle: String::new(),
+                duration_ms: 0,
+            },
+        };
+
+        let service = PlaybackService::new();
+        {
+            let mut backend = service.backend.lock().unwrap();
+            backend.queue = vec![request.clone()];
+            backend.ordered_queue = vec![request.clone()];
+            backend.current_queue_index = Some(0);
+            backend.active = Some(ActivePlayback::Shared { player, request });
+        }
+
+        let snapshot = service.snapshot().await;
+        assert_eq!(snapshot.status, PlaybackStatus::Playing);
+        assert!(
+            snapshot.position_ms >= 900,
+            "expected position_ms to advance even when duration_ms == 0, got {}",
+            snapshot.position_ms
+        );
+    }
+
+    #[test]
+    fn test_resolve_missing_duration_and_backfill_queue_from_wav_fixture() {
+        let wav_path = std::env::temp_dir().join(format!(
+            "aria_playback_duration_probe_{}.wav",
+            std::process::id()
+        ));
+        write_test_pcm_wav(&wav_path, 44_100, 2, 66_150); // 1.5 seconds
+
+        let mut request = PlayTrackRequest {
+            path: wav_path.to_string_lossy().into_owned(),
+            queue_item: QueueItem {
+                id: "wav-zero".into(),
+                title: "Fixture".into(),
+                subtitle: String::new(),
+                duration_ms: 0,
+            },
+        };
+
+        let resolved = resolve_missing_duration_ms(&mut request, None);
+        assert_eq!(resolved, Some(1_500));
+        assert_eq!(request.queue_item.duration_ms, 1_500);
+
+        let mut backend = PlaybackBackend::default();
+        let zero_req = PlayTrackRequest {
+            path: wav_path.to_string_lossy().into_owned(),
+            queue_item: QueueItem {
+                id: "wav-zero".into(),
+                title: "Fixture".into(),
+                subtitle: String::new(),
+                duration_ms: 0,
+            },
+        };
+        backend.queue = vec![zero_req.clone()];
+        backend.ordered_queue = vec![zero_req.clone()];
+        backend.last_request = Some(zero_req);
+
+        backfill_queue_track_duration(&mut backend, "wav-zero", 1_500);
+        assert_eq!(backend.queue[0].queue_item.duration_ms, 1_500);
+        assert_eq!(backend.ordered_queue[0].queue_item.duration_ms, 1_500);
+        assert_eq!(
+            backend.last_request.as_ref().unwrap().queue_item.duration_ms,
+            1_500
+        );
+
+        let _ = std::fs::remove_file(&wav_path);
     }
 }

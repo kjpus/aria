@@ -15,20 +15,32 @@ pub struct AppState {
 }
 
 static GLOBAL_APP_CORE: std::sync::OnceLock<Arc<AppCore>> = std::sync::OnceLock::new();
+static APP_CORE_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static MAIN_RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
 
+pub fn try_get_or_init_app_core() -> Result<Arc<AppCore>, String> {
+    if let Some(core) = GLOBAL_APP_CORE.get() {
+        return Ok(core.clone());
+    }
+    let _init_guard = APP_CORE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(core) = GLOBAL_APP_CORE.get() {
+        return Ok(core.clone());
+    }
+    let rt = get_main_runtime();
+    let _guard = rt.enter();
+    let core = Arc::new(AppCore::new().map_err(|err| err.to_string())?);
+    let _ = GLOBAL_APP_CORE.set(core.clone());
+    Ok(core)
+}
+
 pub fn get_or_init_app_core() -> Arc<AppCore> {
-    GLOBAL_APP_CORE
-        .get_or_init(|| {
-            let rt = get_main_runtime();
-            let _guard = rt.enter();
-            Arc::new(AppCore::new().expect("failed to initialize Aria core"))
-        })
-        .clone()
+    try_get_or_init_app_core().expect("failed to initialize Aria core")
 }
 
 pub fn get_app_core() -> Option<Arc<AppCore>> {
-    Some(get_or_init_app_core())
+    try_get_or_init_app_core().ok()
 }
 
 pub fn get_main_runtime() -> &'static tokio::runtime::Runtime {
@@ -183,14 +195,67 @@ pub fn run() {
 }
 
 #[cfg(target_os = "android")]
+fn read_android_context_dir(
+    env: &mut jni::JNIEnv,
+    context: &jni::objects::JObject,
+    method: &str,
+) -> Option<std::path::PathBuf> {
+    if context.is_null() {
+        return None;
+    }
+    let file_obj = match env
+        .call_method(context, method, "()Ljava/io/File;", &[])
+        .and_then(|v| v.l())
+    {
+        Ok(obj) if !obj.is_null() => obj,
+        _ => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
+    let path_obj = match env
+        .call_method(&file_obj, "getAbsolutePath", "()Ljava/lang/String;", &[])
+        .and_then(|v| v.l())
+    {
+        Ok(obj) if !obj.is_null() => obj,
+        _ => {
+            let _ = env.exception_clear();
+            return None;
+        }
+    };
+    let jstr = jni::objects::JString::from(path_obj);
+    let result = match env.get_string(&jstr) {
+        Ok(s) => Some(std::path::PathBuf::from(String::from(s))),
+        Err(_) => {
+            let _ = env.exception_clear();
+            None
+        }
+    };
+    result
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn register_android_storage_dirs(
+    env: &mut jni::JNIEnv,
+    context: &jni::objects::JObject,
+) {
+    let files_dir = read_android_context_dir(env, context, "getFilesDir");
+    let cache_dir = read_android_context_dir(env, context, "getCacheDir");
+    aria_domain::set_android_app_dirs(files_dir, cache_dir);
+}
+
+#[cfg(target_os = "android")]
 #[no_mangle]
 pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeRegisterContext(
     mut env: jni::JNIEnv,
     _class: jni::objects::JClass,
     context: jni::objects::JObject,
 ) {
-    aria_app_core::register_android_context(&mut env, &context);
-    android_secret_cipher::register_android_secret_cipher(&mut env, &context);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        register_android_storage_dirs(&mut env, &context);
+        aria_app_core::register_android_context(&mut env, &context);
+        android_secret_cipher::register_android_secret_cipher(&mut env, &context);
+    }));
 }
 
 #[cfg(target_os = "android")]
@@ -202,22 +267,30 @@ pub extern "C" fn Java_com_aria_player_AriaPlaybackService_nativeLogDiagnostic(
     subsystem_str: jni::objects::JString,
     message_str: jni::objects::JString,
 ) {
-    let subsystem: String = match env.get_string(&subsystem_str) {
-        Ok(s) => s.into(),
-        Err(_) => "General".into(),
-    };
-    let message: String = match env.get_string(&message_str) {
-        Ok(s) => s.into(),
-        Err(_) => return,
-    };
-    let level = match level_int {
-        0 => aria_domain::DiagnosticLogLevel::Trace,
-        1 => aria_domain::DiagnosticLogLevel::Debug,
-        2 => aria_domain::DiagnosticLogLevel::Info,
-        3 => aria_domain::DiagnosticLogLevel::Warn,
-        4 => aria_domain::DiagnosticLogLevel::Error,
-        _ => aria_domain::DiagnosticLogLevel::Info,
-    };
-    let sub = aria_domain::DiagnosticSubsystem::from_str_loose(&subsystem);
-    aria_domain::log_diagnostic(sub, level, message, None);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let subsystem: String = match env.get_string(&subsystem_str) {
+            Ok(s) => s.into(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                "General".into()
+            }
+        };
+        let message: String = match env.get_string(&message_str) {
+            Ok(s) => s.into(),
+            Err(_) => {
+                let _ = env.exception_clear();
+                return;
+            }
+        };
+        let level = match level_int {
+            0 => aria_domain::DiagnosticLogLevel::Trace,
+            1 => aria_domain::DiagnosticLogLevel::Debug,
+            2 => aria_domain::DiagnosticLogLevel::Info,
+            3 => aria_domain::DiagnosticLogLevel::Warn,
+            4 => aria_domain::DiagnosticLogLevel::Error,
+            _ => aria_domain::DiagnosticLogLevel::Info,
+        };
+        let sub = aria_domain::DiagnosticSubsystem::from_str_loose(&subsystem);
+        aria_domain::log_diagnostic(sub, level, message, None);
+    }));
 }

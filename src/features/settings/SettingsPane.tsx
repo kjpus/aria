@@ -24,6 +24,58 @@ import {
 } from '../../lib/field-mapping-presets';
 import type { UiPreferences } from '../../lib/ui-preferences';
 
+type SettingsCardKey =
+  | 'library'
+  | 'mappings'
+  | 'catalogRules'
+  | 'playback'
+  | 'appearance'
+  | 'aiNotes'
+  | 'remoteTargets'
+  | 'remoteCache'
+  | 'diagnosticLogs';
+
+const ALL_SETTINGS_CARD_KEYS: SettingsCardKey[] = [
+  'library',
+  'mappings',
+  'catalogRules',
+  'playback',
+  'appearance',
+  'aiNotes',
+  'remoteTargets',
+  'remoteCache',
+  'diagnosticLogs',
+];
+
+const COLLAPSED_CARDS_STORAGE_KEY = 'aria_settings_collapsed_cards_v1';
+
+function loadCollapsedSettingsCards(): Set<SettingsCardKey> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_CARDS_STORAGE_KEY);
+    if (!raw) {
+      return new Set();
+    }
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      return new Set();
+    }
+    const validKeys = new Set<string>(ALL_SETTINGS_CARD_KEYS);
+    return new Set(
+      parsed.filter((key): key is SettingsCardKey => typeof key === 'string' && validKeys.has(key)),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+function saveCollapsedSettingsCards(collapsedCards: Set<SettingsCardKey>): void {
+  try {
+    localStorage.setItem(COLLAPSED_CARDS_STORAGE_KEY, JSON.stringify([...collapsedCards]));
+  } catch {
+    // Ignore storage quota or private mode errors
+  }
+}
+
 type SettingsPaneProps = {
   library: LibrarySnapshot;
   currentOutputDevice: OutputDeviceSnapshot;
@@ -99,6 +151,34 @@ export function SettingsPane({
 }: SettingsPaneProps) {
   const [isMappingsDialogOpen, setIsMappingsDialogOpen] = useState(false);
   const [isCatalogRulesDialogOpen, setIsCatalogRulesDialogOpen] = useState(false);
+  const [collapsedCards, setCollapsedCards] = useState<Set<SettingsCardKey>>(() =>
+    loadCollapsedSettingsCards(),
+  );
+
+  function setCardCollapsed(card: SettingsCardKey, isCollapsed: boolean) {
+    setCollapsedCards((prev) => {
+      const hasCard = prev.has(card);
+      if (hasCard === isCollapsed) {
+        return prev;
+      }
+      const next = new Set(prev);
+      if (isCollapsed) {
+        next.add(card);
+      } else {
+        next.delete(card);
+      }
+      saveCollapsedSettingsCards(next);
+      return next;
+    });
+  }
+
+  const allExpanded = collapsedCards.size === 0;
+
+  function handleToggleAllCards() {
+    const next = allExpanded ? new Set<SettingsCardKey>(ALL_SETTINGS_CARD_KEYS) : new Set<SettingsCardKey>();
+    setCollapsedCards(next);
+    saveCollapsedSettingsCards(next);
+  }
 
   useEffect(() => {
     if (!isMappingsDialogOpen && !isCatalogRulesDialogOpen) {
@@ -121,18 +201,35 @@ export function SettingsPane({
   ).length;
 
   return (
-    <div className="pane-stack">
+    <div className="pane-stack settings-pane">
+      <div className="settings-pane__toolbar">
+        <button
+          aria-expanded={allExpanded}
+          className="ghost-button settings-pane__toggle-all"
+          onClick={handleToggleAllCards}
+          type="button"
+        >
+          {allExpanded ? 'Collapse all' : 'Expand all'}
+        </button>
+      </div>
+
       <div className="settings-grid">
         <LibraryPanel
+          collapsed={collapsedCards.has('library')}
+          collapsible
           library={library}
           onAddDirectory={onAddDirectory}
           onClearLibrary={onClearLibrary}
+          onCollapsedChange={(isCollapsed) => setCardCollapsed('library', isCollapsed)}
           onRemoveRoot={onRemoveRoot}
           onRescanAll={onRescanAll}
         />
-        <div className="pane-stack">
+        <div className="pane-stack settings-pane__group">
           <SectionCard
+            collapsed={collapsedCards.has('mappings')}
+            collapsible
             eyebrow="Mappings"
+            onCollapsedChange={(isCollapsed) => setCardCollapsed('mappings', isCollapsed)}
             title="Database fields"
             actions={
               <button
@@ -157,7 +254,10 @@ export function SettingsPane({
           </SectionCard>
 
           <SectionCard
+            collapsed={collapsedCards.has('catalogRules')}
+            collapsible
             eyebrow="Catalog Rules"
+            onCollapsedChange={(isCollapsed) => setCardCollapsed('catalogRules', isCollapsed)}
             title="Catalog extraction"
             actions={
               <button
@@ -183,13 +283,19 @@ export function SettingsPane({
 
       <div className="settings-grid settings-grid--secondary">
         <PlaybackSettingsPanel
+          collapsed={collapsedCards.has('playback')}
+          collapsible
           currentOutputDevice={currentOutputDevice}
           onChange={onPlaybackPreferencesChange}
+          onCollapsedChange={(isCollapsed) => setCardCollapsed('playback', isCollapsed)}
           outputDevices={outputDevices}
           playback={settings.playback}
         />
 
         <SettingsPanel
+          collapsed={collapsedCards.has('appearance')}
+          collapsible
+          onCollapsedChange={(isCollapsed) => setCardCollapsed('appearance', isCollapsed)}
           onThemeChange={onThemeChange}
           onUiPrefsChange={onUiPrefsChange}
           settings={settings}
@@ -199,12 +305,20 @@ export function SettingsPane({
 
       <AiNotesSettingsPanel
         aiNotes={settings.aiNotes}
+        collapsed={collapsedCards.has('aiNotes')}
+        collapsible
         isAndroid={isAndroid}
         onAiNotesChange={onAiNotesSettingsChange}
+        onCollapsedChange={(isCollapsed) => setCardCollapsed('aiNotes', isCollapsed)}
       />
 
       <RemoteSettingsPanel
+        cacheCollapsed={collapsedCards.has('remoteCache')}
+        collapsible
+        onCacheCollapsedChange={(isCollapsed) => setCardCollapsed('remoteCache', isCollapsed)}
+        onTargetsCollapsedChange={(isCollapsed) => setCardCollapsed('remoteTargets', isCollapsed)}
         targets={remoteTargets}
+        targetsCollapsed={collapsedCards.has('remoteTargets')}
         onTargetsChange={onRemoteTargetsChange}
         autoSyncOnStartup={settings.autoSyncOnStartup ?? false}
         onAutoSyncOnStartupChange={onAutoSyncOnStartupChange}
@@ -213,7 +327,10 @@ export function SettingsPane({
       />
 
       <DiagnosticLogsPanel
+        collapsed={collapsedCards.has('diagnosticLogs')}
+        collapsible
         loggingSettings={settings.logging}
+        onCollapsedChange={(isCollapsed) => setCardCollapsed('diagnosticLogs', isCollapsed)}
         onLoggingSettingsChange={onLoggingSettingsChange}
       />
 

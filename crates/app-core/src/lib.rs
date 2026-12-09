@@ -1474,6 +1474,7 @@ impl AppCore {
                             let remaining_ms = last_polled_snapshot
                                 .current_track
                                 .as_ref()
+                                .filter(|track| track.duration_ms > 0)
                                 .map(|track| {
                                     track
                                         .duration_ms
