@@ -76,6 +76,17 @@ pub struct ContextExternalLink {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ContextArticleSection {
+    pub title: String,
+    pub level: u8,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub subsections: Vec<ContextArticleSection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ContextNotesResponse {
     pub cache_key: String,
     pub kind: ContextEntityKind,
@@ -85,6 +96,8 @@ pub struct ContextNotesResponse {
     pub subtitle: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
+    #[serde(default)]
+    pub sections: Vec<ContextArticleSection>,
     #[serde(default)]
     pub thumbnail_url: Option<String>,
     #[serde(default)]
@@ -99,4 +112,6 @@ pub struct ContextNotesResponse {
     pub is_ai_generated: bool,
     #[serde(default)]
     pub model_id: Option<String>,
+    #[serde(default)]
+    pub cache_version: u8,
 }

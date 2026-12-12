@@ -1788,6 +1788,12 @@ mod tests {
             title: "Symphony No. 5 in C minor, Op. 67".to_string(),
             subtitle: Some("Symphony by Ludwig van Beethoven".to_string()),
             summary: Some("Composed between 1804 and 1808.".to_string()),
+            sections: vec![aria_domain::ContextArticleSection {
+                title: "History".to_string(),
+                level: 2,
+                content: "Premiered in Vienna in December 1808.".to_string(),
+                subsections: Vec::new(),
+            }],
             thumbnail_url: None,
             facts: vec![aria_domain::ContextFact {
                 label: "Key".to_string(),
@@ -1802,6 +1808,7 @@ mod tests {
             from_cache: false,
             is_ai_generated: false,
             model_id: None,
+            cache_version: 2,
         };
 
         database
@@ -1814,6 +1821,8 @@ mod tests {
             .expect("should exist");
         assert!(loaded.from_cache);
         assert_eq!(loaded.title, note.title);
+        assert_eq!(loaded.sections, note.sections);
+        assert_eq!(loaded.cache_version, note.cache_version);
         assert_eq!(loaded.facts, note.facts);
         assert_eq!(loaded.links, note.links);
 

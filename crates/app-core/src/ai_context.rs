@@ -157,6 +157,7 @@ pub async fn fetch_ai_composition_notes(
             title: cleaned,
             subtitle: None,
             summary: None,
+            sections: Vec::new(),
             thumbnail_url: None,
             facts: Vec::new(),
             source_label: format!("Gemini ({})", ai_settings.model),
@@ -165,6 +166,7 @@ pub async fn fetch_ai_composition_notes(
             from_cache: false,
             is_ai_generated: true,
             model_id: Some(ai_settings.model.clone()),
+            cache_version: 0,
         });
     }
 
@@ -242,6 +244,7 @@ pub async fn fetch_ai_composition_notes(
         title: parsed.title,
         subtitle: parsed.subtitle,
         summary,
+        sections: Vec::new(),
         thumbnail_url: None,
         facts: parsed.facts,
         source_label: format!("Gemini ({})", effective.model),
@@ -250,6 +253,7 @@ pub async fn fetch_ai_composition_notes(
         from_cache: false,
         is_ai_generated: true,
         model_id: Some(effective.model),
+        cache_version: 0,
     };
 
     if response.found {

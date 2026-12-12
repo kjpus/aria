@@ -904,8 +904,51 @@ export async function fetchContextNotes(
       summary: isAi
         ? `In the desktop app, Aria generates concise, structured Gemini program notes for "${cleanTitle}" using your configured model and caches them permanently per composition in SQLite.`
         : request.kind === 'composition'
-          ? `In the desktop and mobile app, Aria resolves "${cleanTitle}" via MusicBrainz and Wikidata to fetch program context, key/form facts, and an English Wikipedia summary, cached locally in SQLite.`
-          : `In the desktop and mobile app, Aria resolves "${cleanTitle}" via MusicBrainz and Wikipedia to display biographical context, dates, origin, and direct reference links.`,
+          ? `In the desktop and mobile app, Aria resolves "${cleanTitle}" via MusicBrainz and Wikidata to fetch program context, key/form facts, and the full English Wikipedia article, cached locally in SQLite.`
+          : `In the desktop and mobile app, Aria resolves "${cleanTitle}" via MusicBrainz and Wikipedia to display biographical context, dates, origin, and the full expandable Wikipedia article.`,
+      sections: isAi
+        ? []
+        : request.kind === 'composition'
+          ? [
+              {
+                title: 'History',
+                level: 2,
+                content:
+                  'Preview section — in the desktop and mobile app, full Wikipedia sections such as History, Instrumentation, Form, and Reception appear here in an expandable format.',
+                subsections: [
+                  {
+                    title: 'Premiere & Reception',
+                    level: 3,
+                    content:
+                      'Subsections from the Wikipedia article nest cleanly inside their parent section so you can explore specific movements or historical details on demand.',
+                    subsections: [],
+                  },
+                ],
+              },
+              {
+                title: 'Structure',
+                level: 2,
+                content:
+                  'Each detailed section stays collapsed by default to keep the player view uncluttered while keeping the complete article one click away.',
+                subsections: [],
+              },
+            ]
+          : [
+              {
+                title: 'Biography',
+                level: 2,
+                content:
+                  'Preview section — in the desktop and mobile app, complete biographical sections from Wikipedia expand here on demand.',
+                subsections: [],
+              },
+              {
+                title: 'Style & Legacy',
+                level: 2,
+                content:
+                  'Additional sections and subsections from the full Wikipedia article are organized here while keeping the intro summary immediately readable above.',
+                subsections: [],
+              },
+            ],
       thumbnailUrl: null,
       facts:
         request.kind === 'composition'

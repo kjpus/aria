@@ -4,15 +4,15 @@
 //! 1. SQLite cache (`context_notes_cache`)
 //! 2. MusicBrainz API (Work / Artist search or direct MBID lookup, with URL relations)
 //! 3. Wikidata API (QID -> English Wikipedia title bridge)
-//! 4. English Wikipedia MediaWiki API (intro extract, short description, thumbnail, canonical URL)
+//! 4. English Wikipedia MediaWiki API (full plain-text article with sections, short description, thumbnail, canonical URL)
 
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aria_domain::{
-    log_diagnostic, AiModelOption, AiNotesSettings, ContextEntityKind, ContextExternalLink,
-    ContextFact, ContextLookupRequest, ContextNotesResponse, ContextSourceMode, DiagnosticLogLevel,
-    DiagnosticSubsystem,
+    log_diagnostic, AiModelOption, AiNotesSettings, ContextArticleSection, ContextEntityKind,
+    ContextExternalLink, ContextFact, ContextLookupRequest, ContextNotesResponse,
+    ContextSourceMode, DiagnosticLogLevel, DiagnosticSubsystem,
 };
 use aria_storage::AppDatabase;
 use chrono::{DateTime, Utc};
@@ -29,6 +29,7 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const MUSICBRAINZ_MIN_INTERVAL: Duration = Duration::from_millis(1050);
 const FOUND_CACHE_TTL_DAYS: i64 = 30;
 const NOT_FOUND_CACHE_TTL_HOURS: i64 = 24;
+const CONTEXT_CACHE_VERSION: u8 = 2;
 const MAX_THUMBNAIL_BYTES: usize = 256 * 1024;
 pub const CONTEXT_CANCELLED_ERROR: &str = "Context lookup cancelled.";
 
@@ -225,6 +226,7 @@ impl ContextService {
         }
 
         let cache_key = build_cache_key(&request);
+        let mut stale_cached_fallback: Option<ContextNotesResponse> = None;
 
         if !request.force_refresh {
             if let Some(mut cached) = self.load_cached_note_async(&cache_key).await {
@@ -244,16 +246,20 @@ impl ContextService {
                     is_artist_name_compatible(&request.title, &cached.title, request.kind)
                 };
                 if is_cache_fresh(&cached) && cache_matches_entity {
-                    if let Some(remote_thumb) = cached
-                        .thumbnail_url
-                        .as_deref()
-                        .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                        .map(str::to_string)
-                    {
-                        cached.thumbnail_url = self.fetch_thumbnail_data_uri(&remote_thumb).await;
-                        let _ = self.save_cached_note_async(&cache_key, &cached).await;
+                    if has_current_wiki_payload(&cached) {
+                        if let Some(remote_thumb) = cached
+                            .thumbnail_url
+                            .as_deref()
+                            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                            .map(str::to_string)
+                        {
+                            cached.thumbnail_url =
+                                self.fetch_thumbnail_data_uri(&remote_thumb).await;
+                            let _ = self.save_cached_note_async(&cache_key, &cached).await;
+                        }
+                        return Ok(cached);
                     }
-                    return Ok(cached);
+                    stale_cached_fallback = Some(cached);
                 }
             }
         }
@@ -409,6 +415,9 @@ impl ContextService {
         });
 
         if !had_network_success {
+            if let Some(fallback) = stale_cached_fallback {
+                return Ok(fallback);
+            }
             let detail = last_error.unwrap_or_else(|| "network error".to_string());
             return Err(format!(
                 "Unable to reach Wikipedia or MusicBrainz ({detail}). Check your internet connection and try again."
@@ -424,6 +433,9 @@ impl ContextService {
         );
 
         if !response.found {
+            if let Some(fallback) = stale_cached_fallback {
+                return Ok(fallback);
+            }
             if let Some(err) = last_error {
                 return Err(format!(
                     "Lookup incomplete due to network/API error ({err}). Tap Refresh to retry."
@@ -800,9 +812,8 @@ impl ContextService {
             .append_pair("action", "query")
             .append_pair("prop", "extracts|pageimages|description|info")
             .append_pair("inprop", "url")
-            .append_pair("exintro", "1")
             .append_pair("explaintext", "1")
-            .append_pair("exchars", "1400")
+            .append_pair("exsectionformat", "wiki")
             .append_pair("pithumbsize", "240")
             .append_pair("redirects", "1")
             .append_pair("format", "json")
@@ -850,6 +861,7 @@ struct WikipediaArticle {
     title: String,
     description: Option<String>,
     extract: String,
+    sections: Vec<ContextArticleSection>,
     thumbnail_url: Option<String>,
     page_url: String,
 }
@@ -890,7 +902,13 @@ fn assemble_context_response(
         .or(wikidata_description)
         .or_else(|| mb_info.as_ref().and_then(|m| m.subtitle.clone()));
 
-    let summary = wiki_article.as_ref().map(|w| w.extract.clone());
+    let summary = wiki_article
+        .as_ref()
+        .and_then(|w| (!w.extract.is_empty()).then(|| w.extract.clone()));
+    let sections = wiki_article
+        .as_ref()
+        .map(|w| w.sections.clone())
+        .unwrap_or_default();
     let thumbnail_url = wiki_article.as_ref().and_then(|w| w.thumbnail_url.clone());
 
     let facts = mb_info
@@ -918,7 +936,7 @@ fn assemble_context_response(
         }
     }
 
-    let found = summary.is_some() || !facts.is_empty();
+    let found = summary.is_some() || !sections.is_empty() || !facts.is_empty();
 
     ContextNotesResponse {
         cache_key,
@@ -927,6 +945,7 @@ fn assemble_context_response(
         title,
         subtitle,
         summary,
+        sections,
         thumbnail_url,
         facts,
         source_label,
@@ -935,7 +954,20 @@ fn assemble_context_response(
         from_cache: false,
         is_ai_generated: false,
         model_id: None,
+        cache_version: CONTEXT_CACHE_VERSION,
     }
+}
+
+fn has_current_wiki_payload(note: &ContextNotesResponse) -> bool {
+    if !note.found || note.is_ai_generated {
+        return true;
+    }
+    let has_wikipedia_source = note.source_label.contains("Wikipedia")
+        || note.links.iter().any(|link| link.label == "Wikipedia");
+    if !has_wikipedia_source {
+        return true;
+    }
+    note.cache_version >= CONTEXT_CACHE_VERSION
 }
 
 fn is_cache_fresh(note: &ContextNotesResponse) -> bool {
@@ -1532,10 +1564,19 @@ fn is_valid_direct_artist_article(
     if score_artist_name_match(&normalized, base_title, request.kind).is_none() {
         return false;
     }
+    let lead_text = if !article.extract.is_empty() {
+        article.extract.as_str()
+    } else {
+        article
+            .sections
+            .first()
+            .map(|s| s.content.as_str())
+            .unwrap_or_default()
+    };
     let combined = format!(
         "{} {}",
         article.description.as_deref().unwrap_or_default(),
-        article.extract
+        lead_text
     );
     has_music_context(&combined, request.kind)
 }
@@ -2416,8 +2457,9 @@ fn parse_wikidata_enwiki_response(
 
 fn extract_wikipedia_article(parsed: WikiQueryResponse) -> Option<WikipediaArticle> {
     let page = parsed.query.pages.into_iter().find(|p| !p.missing)?;
-    let extract = page.extract.unwrap_or_default().trim().to_string();
-    if extract.is_empty() {
+    let raw_extract = page.extract.unwrap_or_default();
+    let (extract, sections) = parse_wikipedia_extract_sections(&raw_extract);
+    if extract.is_empty() && sections.is_empty() {
         return None;
     }
 
@@ -2446,9 +2488,141 @@ fn extract_wikipedia_article(parsed: WikiQueryResponse) -> Option<WikipediaArtic
         title: page.title,
         description,
         extract,
+        sections,
         thumbnail_url: page.thumbnail.map(|t| t.source),
         page_url,
     })
+}
+
+fn parse_wiki_heading_line(line: &str) -> Option<(u8, String)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("==") || !trimmed.ends_with("==") {
+        return None;
+    }
+    let leading_eq = trimmed.bytes().take_while(|&b| b == b'=').count();
+    let trailing_eq = trimmed.bytes().rev().take_while(|&b| b == b'=').count();
+    let level = leading_eq.min(trailing_eq);
+    if !(2..=6).contains(&level) || trimmed.len() <= leading_eq + trailing_eq {
+        return None;
+    }
+    let title = trimmed[level..trimmed.len() - level].trim();
+    if title.is_empty() || title.bytes().all(|b| b == b'=') {
+        return None;
+    }
+    Some((level as u8, title.to_string()))
+}
+
+fn is_wikipedia_boilerplate_section(title: &str) -> bool {
+    matches!(
+        title.trim().to_lowercase().as_str(),
+        "references"
+            | "notes"
+            | "footnotes"
+            | "citations"
+            | "sources"
+            | "bibliography"
+            | "further reading"
+            | "external links"
+            | "see also"
+            | "works cited"
+            | "notes and references"
+            | "references and notes"
+            | "citations and references"
+            | "general and cited references"
+            | "general references"
+            | "cited sources"
+            | "cited works"
+            | "reference list"
+    )
+}
+
+fn format_wiki_paragraphs(lines: &[String]) -> String {
+    lines
+        .iter()
+        .map(|line| line.trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn prune_wiki_sections(sections: Vec<ContextArticleSection>) -> Vec<ContextArticleSection> {
+    sections
+        .into_iter()
+        .filter_map(|mut section| {
+            if is_wikipedia_boilerplate_section(&section.title) {
+                return None;
+            }
+            section.subsections = prune_wiki_sections(section.subsections);
+            if section.content.is_empty() && section.subsections.is_empty() {
+                return None;
+            }
+            Some(section)
+        })
+        .collect()
+}
+
+fn parse_wikipedia_extract_sections(raw: &str) -> (String, Vec<ContextArticleSection>) {
+    struct SectionBuilder {
+        title: String,
+        level: u8,
+        lines: Vec<String>,
+        subsections: Vec<ContextArticleSection>,
+    }
+
+    impl SectionBuilder {
+        fn build(self) -> ContextArticleSection {
+            ContextArticleSection {
+                title: self.title,
+                level: self.level,
+                content: format_wiki_paragraphs(&self.lines),
+                subsections: self.subsections,
+            }
+        }
+    }
+
+    let mut lead_lines: Vec<String> = Vec::new();
+    let mut root_sections: Vec<ContextArticleSection> = Vec::new();
+    let mut stack: Vec<SectionBuilder> = Vec::new();
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((level, title)) = parse_wiki_heading_line(trimmed) {
+            while stack.last().is_some_and(|top| top.level >= level) {
+                let finished = stack.pop().expect("stack non-empty").build();
+                if let Some(parent) = stack.last_mut() {
+                    parent.subsections.push(finished);
+                } else {
+                    root_sections.push(finished);
+                }
+            }
+            stack.push(SectionBuilder {
+                title,
+                level,
+                lines: Vec::new(),
+                subsections: Vec::new(),
+            });
+        } else if let Some(current) = stack.last_mut() {
+            current.lines.push(trimmed.to_string());
+        } else {
+            lead_lines.push(trimmed.to_string());
+        }
+    }
+
+    while let Some(finished) = stack.pop() {
+        let built = finished.build();
+        if let Some(parent) = stack.last_mut() {
+            parent.subsections.push(built);
+        } else {
+            root_sections.push(built);
+        }
+    }
+
+    let lead = format_wiki_paragraphs(&lead_lines);
+    let sections = prune_wiki_sections(root_sections);
+    (lead, sections)
 }
 
 // --- Deserialization structs for MusicBrainz & MediaWiki ---
@@ -3094,5 +3268,122 @@ mod tests {
             Some("Symphony by Anton Bruckner (1865–1866)"),
             "Symphony No. 1 in C minor, WAB 101, was completed by Anton Bruckner in 1866."
         ));
+    }
+
+    #[test]
+    fn parse_wikipedia_extract_builds_hierarchy_and_prunes_boilerplate() {
+        let raw = "\
+The Symphony No. 5 in C minor, Op. 67, was written by Ludwig van Beethoven.
+It was first performed in Vienna in 1808.
+
+== History ==
+Beethoven began sketching themes in 1804.
+
+=== Composition ===
+Work continued alongside the Pastoral Symphony.
+
+==== Early sketches ====
+Drafts appear in the Landsberg 6 sketchbook.
+
+=== Premiere ===
+The premiere took place at the Theater an der Wien.
+
+== Instrumentation ==
+The work is scored for piccolo, flutes, oboes, clarinets, bassoons, horns, trumpets, trombones, timpani, and strings.
+
+== Empty Section ==
+
+== See also ==
+List of compositions by Ludwig van Beethoven
+
+== References ==
+Grove Music Online.
+
+== External links ==
+IMSLP score.
+";
+
+        let (lead, sections) = parse_wikipedia_extract_sections(raw);
+        assert_eq!(
+            lead,
+            "The Symphony No. 5 in C minor, Op. 67, was written by Ludwig van Beethoven.\n\nIt was first performed in Vienna in 1808."
+        );
+        assert_eq!(sections.len(), 2);
+
+        let history = &sections[0];
+        assert_eq!(history.title, "History");
+        assert_eq!(history.level, 2);
+        assert_eq!(history.content, "Beethoven began sketching themes in 1804.");
+        assert_eq!(history.subsections.len(), 2);
+
+        let composition = &history.subsections[0];
+        assert_eq!(composition.title, "Composition");
+        assert_eq!(composition.level, 3);
+        assert_eq!(
+            composition.content,
+            "Work continued alongside the Pastoral Symphony."
+        );
+        assert_eq!(composition.subsections.len(), 1);
+        assert_eq!(composition.subsections[0].title, "Early sketches");
+        assert_eq!(composition.subsections[0].level, 4);
+
+        let premiere = &history.subsections[1];
+        assert_eq!(premiere.title, "Premiere");
+        assert_eq!(premiere.level, 3);
+
+        let instrumentation = &sections[1];
+        assert_eq!(instrumentation.title, "Instrumentation");
+        assert_eq!(instrumentation.level, 2);
+        assert!(instrumentation.subsections.is_empty());
+    }
+
+    #[test]
+    fn has_current_wiki_payload_upgrades_legacy_wikipedia_cache_entries() {
+        let legacy_wiki = ContextNotesResponse {
+            cache_key: "composer:ludwig-van-beethoven".to_string(),
+            kind: ContextEntityKind::Composer,
+            found: true,
+            title: "Ludwig van Beethoven".to_string(),
+            subtitle: Some("German composer".to_string()),
+            summary: Some("Intro only.".to_string()),
+            sections: Vec::new(),
+            thumbnail_url: None,
+            facts: Vec::new(),
+            source_label: "Wikipedia + MusicBrainz".to_string(),
+            links: vec![ContextExternalLink {
+                label: "Wikipedia".to_string(),
+                url: "https://en.wikipedia.org/wiki/Ludwig_van_Beethoven".to_string(),
+            }],
+            fetched_at: Utc::now().to_rfc3339(),
+            from_cache: true,
+            is_ai_generated: false,
+            model_id: None,
+            cache_version: 0,
+        };
+        assert!(!has_current_wiki_payload(&legacy_wiki));
+
+        let upgraded_wiki = ContextNotesResponse {
+            cache_version: CONTEXT_CACHE_VERSION,
+            ..legacy_wiki.clone()
+        };
+        assert!(has_current_wiki_payload(&upgraded_wiki));
+
+        let ai_note = ContextNotesResponse {
+            is_ai_generated: true,
+            source_label: "Gemini (gemini-2.5-flash)".to_string(),
+            links: Vec::new(),
+            ..legacy_wiki.clone()
+        };
+        assert!(has_current_wiki_payload(&ai_note));
+
+        let mb_only = ContextNotesResponse {
+            source_label: "MusicBrainz".to_string(),
+            links: vec![ContextExternalLink {
+                label: "MusicBrainz".to_string(),
+                url: "https://musicbrainz.org/artist/example".to_string(),
+            }],
+            ..legacy_wiki
+        };
+        assert!(has_current_wiki_payload(&mb_only));
     }
 }

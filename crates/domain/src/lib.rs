@@ -14,8 +14,8 @@ pub mod settings;
 
 pub use android_paths::{android_cache_dir, android_files_dir, set_android_app_dirs};
 pub use context::{
-    ContextEntityKind, ContextExternalLink, ContextFact, ContextLookupRequest, ContextNotesResponse,
-    ContextSourceMode,
+    ContextArticleSection, ContextEntityKind, ContextExternalLink, ContextFact,
+    ContextLookupRequest, ContextNotesResponse, ContextSourceMode,
 };
 pub use events::{
     AppEvent, CachePrefetchEvent, GoogleAuthCompletedEvent, LibraryEvent, PlaybackEvent,

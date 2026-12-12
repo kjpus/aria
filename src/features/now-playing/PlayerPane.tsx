@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshIcon } from '../../components/RefreshIcon';
 import { SectionCard } from '../../components/SectionCard';
 import { TrackRawTagsDialog } from '../../components/TrackRawTagsDialog';
+import { WikipediaArticleSections } from './WikipediaArticleSections';
 import { cancelContextNotes, fetchContextNotes, openUrl, readTrackRawTags } from '../../lib/aria';
 import { toLocalImageSrc } from '../../lib/runtime';
 import type {
@@ -926,6 +927,14 @@ function PlayerPaneImpl({
                           })}
                       </div>
                     )}
+                    {!compositionNotes.isAiGenerated &&
+                      compositionNotes.sections &&
+                      compositionNotes.sections.length > 0 && (
+                        <WikipediaArticleSections
+                          key={`${compositionNotes.cacheKey}:${compositionNotes.fetchedAt}`}
+                          sections={compositionNotes.sections}
+                        />
+                      )}
                   </>
                 )}
               </div>
@@ -1065,6 +1074,12 @@ function PlayerPaneImpl({
                             ))}
                         </div>
                       </div>
+                    )}
+                    {artistNotes.sections && artistNotes.sections.length > 0 && (
+                      <WikipediaArticleSections
+                        key={`${artistNotes.cacheKey}:${artistNotes.fetchedAt}`}
+                        sections={artistNotes.sections}
+                      />
                     )}
                   </>
                 )}

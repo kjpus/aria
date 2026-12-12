@@ -156,6 +156,13 @@ export type ContextExternalLink = {
   url: string;
 };
 
+export type ContextArticleSection = {
+  title: string;
+  level: number;
+  content: string;
+  subsections: ContextArticleSection[];
+};
+
 export type ContextNotesResponse = {
   cacheKey: string;
   kind: ContextEntityKind;
@@ -163,6 +170,7 @@ export type ContextNotesResponse = {
   title: string;
   subtitle?: string | null;
   summary?: string | null;
+  sections?: ContextArticleSection[];
   thumbnailUrl?: string | null;
   facts: ContextFact[];
   sourceLabel: string;
@@ -171,6 +179,7 @@ export type ContextNotesResponse = {
   fromCache: boolean;
   isAiGenerated?: boolean;
   modelId?: string | null;
+  cacheVersion?: number;
 };
 
 export type AiNotesProvider = 'gemini';
