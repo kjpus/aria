@@ -110,6 +110,7 @@ type SettingsPaneProps = {
   onAutoSyncOnStartupChange?: (enabled: boolean) => void;
   remoteStorageOnly?: boolean;
   onRemoteStorageOnlyChange?: (enabled: boolean) => void;
+  onAndroidAutoTitleScrollChange?: (enabled: boolean) => void;
   onLoggingSettingsChange?: (settings: import('../../types/aria').LoggingSettings) => void;
   onAiNotesSettingsChange?: (settings: import('../../types/aria').AiNotesSettings) => void;
   isAndroid?: boolean;
@@ -145,6 +146,7 @@ export function SettingsPane({
   onAutoSyncOnStartupChange,
   remoteStorageOnly,
   onRemoteStorageOnlyChange,
+  onAndroidAutoTitleScrollChange,
   onLoggingSettingsChange,
   onAiNotesSettingsChange,
   isAndroid = false,
@@ -283,9 +285,11 @@ export function SettingsPane({
 
       <div className="settings-grid settings-grid--secondary">
         <PlaybackSettingsPanel
+          androidAutoTitleScroll={settings.androidAutoTitleScroll ?? true}
           collapsed={collapsedCards.has('playback')}
           collapsible
           currentOutputDevice={currentOutputDevice}
+          onAndroidAutoTitleScrollChange={onAndroidAutoTitleScrollChange}
           onChange={onPlaybackPreferencesChange}
           onCollapsedChange={(isCollapsed) => setCardCollapsed('playback', isCollapsed)}
           outputDevices={outputDevices}

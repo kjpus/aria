@@ -260,6 +260,7 @@ export type SettingsSnapshot = {
   playback: PlaybackPreferences;
   autoSyncOnStartup?: boolean;
   remoteStorageOnly?: boolean;
+  androidAutoTitleScroll?: boolean;
   logging?: LoggingSettings;
   aiNotes?: AiNotesSettings;
 };

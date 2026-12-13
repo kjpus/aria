@@ -1614,6 +1614,34 @@ pub fn stop_playback_service() {
     );
 }
 
+pub fn refresh_playback_service() {
+    let (mut env, _app_context, class_loader) = match get_android_jni() {
+        Some(j) => j,
+        None => return,
+    };
+
+    let class_name = match env.new_string("com.aria.player.AriaPlaybackService") {
+        Ok(cn) => cn,
+        Err(_) => return,
+    };
+
+    let service_class_obj = match env
+        .call_method(
+            &class_loader,
+            "loadClass",
+            "(Ljava/lang/String;)Ljava/lang/Class;",
+            &[(&class_name).into()],
+        )
+        .and_then(|v| v.l())
+    {
+        Ok(obj) => obj,
+        Err(_) => return,
+    };
+
+    let service_class: JClass = service_class_obj.into();
+    let _ = env.call_static_method(&service_class, "refreshNowPlaying", "()V", &[]);
+}
+
 #[derive(Debug, Clone)]
 pub struct AndroidOutputDeviceInfo {
     pub id: i32,

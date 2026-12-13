@@ -43,7 +43,7 @@ use self::exclusive_wasapi::{is_wasapi_device_id, ExclusivePlayer};
 #[cfg(target_os = "android")]
 use self::exclusive_android::ExclusivePlayer;
 #[cfg(target_os = "android")]
-pub use self::exclusive_android::register_android_context;
+pub use self::exclusive_android::{refresh_playback_service, register_android_context};
 
 #[derive(Debug, Error)]
 pub enum PlaybackError {

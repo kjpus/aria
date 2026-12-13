@@ -144,6 +144,10 @@ fn default_ai_disable_thinking() -> bool {
     true
 }
 
+fn default_android_auto_title_scroll() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AiNotesProvider {
@@ -278,6 +282,8 @@ pub struct SettingsSnapshot {
     pub auto_sync_on_startup: bool,
     #[serde(default)]
     pub remote_storage_only: bool,
+    #[serde(default = "default_android_auto_title_scroll")]
+    pub android_auto_title_scroll: bool,
     #[serde(default)]
     pub logging: crate::logging::LoggingSettings,
     #[serde(default)]
@@ -295,6 +301,7 @@ impl Default for SettingsSnapshot {
             playback: PlaybackPreferences::default(),
             auto_sync_on_startup: false,
             remote_storage_only: false,
+            android_auto_title_scroll: default_android_auto_title_scroll(),
             logging: crate::logging::LoggingSettings::default(),
             ai_notes: AiNotesSettings::default(),
         }

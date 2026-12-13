@@ -83,6 +83,14 @@ pub async fn update_remote_storage_only(
 }
 
 #[tauri::command]
+pub async fn update_android_auto_title_scroll(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<SettingsSnapshot, CommandError> {
+    Ok(state.core.update_android_auto_title_scroll(enabled).await)
+}
+
+#[tauri::command]
 pub async fn update_logging_settings(
     state: State<'_, AppState>,
     settings: aria_domain::LoggingSettings,

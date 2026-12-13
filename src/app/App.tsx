@@ -74,6 +74,7 @@ import {
   updatePlaybackPreferences,
   updateAutoSyncOnStartup,
   updateRemoteStorageOnly,
+  updateAndroidAutoTitleScroll,
   updateTrackTableSettings,
   pickPlaylistFile,
   syncAllRemoteTargets,
@@ -1265,6 +1266,16 @@ export function App() {
     }
   }
 
+  async function handleAndroidAutoTitleScrollChange(enabled: boolean) {
+    try {
+      const settings = await updateAndroidAutoTitleScroll(enabled);
+      setBootstrap((current) => (current ? { ...current, settings } : current));
+      setError(null);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
   function handleVolumeChange(volume: number) {
     if (!bootstrap) {
       return;
@@ -2222,6 +2233,7 @@ export function App() {
                 onAutoSyncOnStartupChange={handleAutoSyncOnStartupChange}
                 remoteStorageOnly={remoteStorageOnly}
                 onRemoteStorageOnlyChange={handleRemoteStorageOnlyChange}
+                onAndroidAutoTitleScrollChange={handleAndroidAutoTitleScrollChange}
                 onRemoveCatalogRule={handleRemoveCatalogRule}
                 onRemoveField={handleRemoveField}
                 onRemoveRoot={handleRemoveRoot}

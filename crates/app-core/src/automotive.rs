@@ -27,6 +27,10 @@ pub struct AutoItem {
 pub struct AutoNowPlaying {
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub composer: String,
+    #[serde(default)]
+    pub performers: String,
     pub album: String,
     pub spec: String,
     pub position_ms: u64,
@@ -36,6 +40,12 @@ pub struct AutoNowPlaying {
     pub album_id: Option<String>,
     pub artwork_path: Option<String>,
     pub active_queue_index: Option<usize>,
+    #[serde(default = "default_true")]
+    pub title_scroll_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub fn first_field<'a>(track: &'a ScannedTrack, key: &str) -> Option<&'a str> {
@@ -50,8 +60,62 @@ pub fn join_field(track: &ScannedTrack, key: &str) -> String {
     track
         .mapped_fields
         .get(key)
-        .map(|v| v.join(" / "))
+        .map(|values| {
+            values
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        })
         .unwrap_or_default()
+}
+
+pub fn first_value_field(track: &ScannedTrack, key: &str) -> String {
+    track
+        .mapped_fields
+        .get(key)
+        .and_then(|values| {
+            values.iter().find_map(|raw| {
+                raw.split([';', '\u{0}'])
+                    .flat_map(|part| part.split(" / "))
+                    .flat_map(|part| part.split(" | "))
+                    .map(str::trim)
+                    .find(|s| !s.is_empty())
+            })
+        })
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn normalize_credit_key(value: &str) -> String {
+    let lowered = value.trim().to_lowercase();
+    lowered
+        .strip_prefix("the ")
+        .map(str::trim_start)
+        .unwrap_or(&lowered)
+        .to_string()
+}
+
+pub fn track_performer_credits(track: &ScannedTrack) -> String {
+    let conductor = join_field(track, "conductor");
+    let ensemble = first_value_field(track, "ensemble");
+    let soloist = first_value_field(track, "soloist");
+
+    let mut credits: Vec<String> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+    for credit in [conductor, ensemble, soloist] {
+        if credit.is_empty() {
+            continue;
+        }
+        let key = normalize_credit_key(&credit);
+        if seen_keys.iter().any(|existing| existing == &key) {
+            continue;
+        }
+        seen_keys.push(key);
+        credits.push(credit);
+    }
+    credits.join(" / ")
 }
 
 pub fn track_display_title(track: &ScannedTrack) -> String {
@@ -79,30 +143,14 @@ pub fn track_display_title(track: &ScannedTrack) -> String {
 
 pub fn track_display_subtitle(track: &ScannedTrack) -> String {
     let composer = join_field(track, "composer");
-    let conductor = join_field(track, "conductor");
-    let ensemble = join_field(track, "ensemble");
-    let soloist = join_field(track, "soloist");
-
-    let mut credits = Vec::new();
-    if !conductor.is_empty() {
-        credits.push(conductor);
-    }
-    if !ensemble.is_empty() {
-        credits.push(ensemble);
-    }
-    if !soloist.is_empty() {
-        credits.push(soloist);
-    }
-    let perf = credits.join(" / ");
+    let perf = track_performer_credits(track);
 
     if !composer.is_empty() && !perf.is_empty() {
         format!("{composer} • {perf}")
     } else if !composer.is_empty() {
         composer
-    } else if !perf.is_empty() {
-        perf
     } else {
-        join_field(track, "artist")
+        perf
     }
 }
 
@@ -237,20 +285,7 @@ pub fn group_library_albums(tracks: &[ScannedTrack]) -> Vec<AlbumGroup> {
             .unwrap_or(&track.file_name)
             .to_string();
         let composer = join_field(track, "composer");
-        let conductor = join_field(track, "conductor");
-        let ensemble = join_field(track, "ensemble");
-        let soloist = join_field(track, "soloist");
-        let mut perf_parts = Vec::new();
-        if !conductor.is_empty() {
-            perf_parts.push(conductor);
-        }
-        if !ensemble.is_empty() {
-            perf_parts.push(ensemble);
-        }
-        if !soloist.is_empty() {
-            perf_parts.push(soloist);
-        }
-        let credit = perf_parts.join(" / ");
+        let credit = track_performer_credits(track);
 
         if let Some(&idx) = album_map.get(&alb_id) {
             let grp = &mut groups[idx];
@@ -295,10 +330,10 @@ impl AppCore {
     pub async fn auto_get_queue(&self) -> Vec<AutoItem> {
         let snapshot = self.playback.snapshot().await;
         let library = self.library.snapshot().await;
-        let art_map: HashMap<&str, &str> = library
+        let track_map: HashMap<&str, &ScannedTrack> = library
             .tracks
             .iter()
-            .filter_map(|t| t.album_art_path.as_deref().map(|p| (t.id.as_str(), p)))
+            .map(|t| (t.id.as_str(), t))
             .collect();
 
         snapshot
@@ -306,11 +341,16 @@ impl AppCore {
             .into_iter()
             .enumerate()
             .map(|(index, item)| {
-                let artwork_path = art_map.get(item.id.as_str()).map(|s| s.to_string());
+                let track_info = track_map.get(item.id.as_str()).copied();
+                let artwork_path = track_info.and_then(|t| t.album_art_path.clone());
+                let subtitle = match track_info {
+                    Some(track) => track_display_subtitle(track),
+                    None => item.subtitle,
+                };
                 AutoItem {
                     id: format!("queue:{index}"),
                     title: item.title,
-                    subtitle: item.subtitle,
+                    subtitle,
                     duration_ms: item.duration_ms,
                     is_playable: true,
                     is_browsable: false,
@@ -613,10 +653,10 @@ impl AppCore {
     pub async fn auto_get_recent(&self) -> Vec<AutoItem> {
         let snapshot = self.playback.snapshot().await;
         let library = self.library.snapshot().await;
-        let art_map: HashMap<&str, &str> = library
+        let track_map: HashMap<&str, &ScannedTrack> = library
             .tracks
             .iter()
-            .filter_map(|t| t.album_art_path.as_deref().map(|p| (t.id.as_str(), p)))
+            .map(|t| (t.id.as_str(), t))
             .collect();
 
         if let Some(current) = snapshot.current_track {
@@ -625,11 +665,16 @@ impl AppCore {
                 .iter()
                 .position(|q| q.id == current.id)
                 .unwrap_or(0);
-            let artwork_path = art_map.get(current.id.as_str()).map(|s| s.to_string());
+            let track_info = track_map.get(current.id.as_str()).copied();
+            let artwork_path = track_info.and_then(|t| t.album_art_path.clone());
+            let subtitle = match track_info {
+                Some(track) => track_display_subtitle(track),
+                None => current.subtitle,
+            };
             return vec![AutoItem {
                 id: format!("queue:{queue_idx}"),
                 title: current.title,
-                subtitle: current.subtitle,
+                subtitle,
                 duration_ms: current.duration_ms,
                 is_playable: true,
                 is_browsable: false,
@@ -638,11 +683,16 @@ impl AppCore {
         }
 
         if let Some(first) = snapshot.queue.into_iter().next() {
-            let artwork_path = art_map.get(first.id.as_str()).map(|s| s.to_string());
+            let track_info = track_map.get(first.id.as_str()).copied();
+            let artwork_path = track_info.and_then(|t| t.album_art_path.clone());
+            let subtitle = match track_info {
+                Some(track) => track_display_subtitle(track),
+                None => first.subtitle,
+            };
             return vec![AutoItem {
                 id: "queue:0".into(),
                 title: first.title,
-                subtitle: first.subtitle,
+                subtitle,
                 duration_ms: first.duration_ms,
                 is_playable: true,
                 is_browsable: false,
@@ -925,9 +975,19 @@ impl AppCore {
         let library = self.library.snapshot().await;
         let track_info = library.tracks.iter().find(|t| t.id == current.id);
 
+        let (composer, performers, artist) = match track_info {
+            Some(track) => (
+                join_field(track, "composer"),
+                track_performer_credits(track),
+                track_display_subtitle(track),
+            ),
+            None => (String::new(), String::new(), current.subtitle),
+        };
         let album = track_info
             .and_then(|t| first_field(t, "album"))
-            .unwrap_or("Aria")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default()
             .to_string();
         let album_id = track_info.map(album_id_for_track);
         let artwork_path = track_info.and_then(|t| t.album_art_path.clone());
@@ -941,11 +1001,15 @@ impl AppCore {
                     _ => fmt,
                 }
             })
-            .unwrap_or_else(|| "Audio".into());
+            .unwrap_or_default();
+
+        let title_scroll_enabled = self.settings.snapshot().await.android_auto_title_scroll;
 
         Some(AutoNowPlaying {
             title: current.title,
-            artist: current.subtitle,
+            artist,
+            composer,
+            performers,
             album,
             spec,
             position_ms: snapshot.position_ms,
@@ -955,6 +1019,7 @@ impl AppCore {
             album_id,
             artwork_path,
             active_queue_index,
+            title_scroll_enabled,
         })
     }
 }
@@ -1040,6 +1105,8 @@ mod tests {
         let info = AutoNowPlaying {
             title: "I. Allegro".into(),
             artist: "Beethoven • Karajan".into(),
+            composer: "Beethoven".into(),
+            performers: "Karajan".into(),
             album: "Symphony No. 5".into(),
             spec: "FLAC 96kHz / 24-bit".into(),
             position_ms: 12000,
@@ -1049,6 +1116,7 @@ mod tests {
             album_id: Some("alb1".into()),
             artwork_path: Some("/art/b5.jpg".into()),
             active_queue_index: Some(2),
+            title_scroll_enabled: true,
         };
         let json = serde_json::to_string(&info).expect("serialize AutoNowPlaying");
         assert!(json.contains("\"activeQueueIndex\":2"));
@@ -1169,5 +1237,120 @@ mod tests {
             .collect();
         assert_eq!(phrase_matching.len(), 1);
         assert!(phrase_matching[0].credit.contains("Karajan"));
+    }
+
+    #[test]
+    fn test_track_display_subtitle_uses_first_ensemble_and_soloist_and_ignores_missing() {
+        let mut full = make_test_track(
+            "t1",
+            "/music/concerto/01.flac",
+            "Violin Concerto",
+            "I. Allegro",
+            "Ludwig van Beethoven",
+            "Herbert von Karajan",
+            1,
+            1,
+            600000,
+        );
+        full.mapped_fields.insert(
+            "ensemble".into(),
+            vec![
+                "Berliner Philharmoniker".into(),
+                "Wiener Philharmoniker".into(),
+            ],
+        );
+        full.mapped_fields.insert(
+            "soloist".into(),
+            vec!["Anne-Sophie Mutter".into(), "Yo-Yo Ma".into()],
+        );
+        assert_eq!(
+            track_display_subtitle(&full),
+            "Ludwig van Beethoven • Herbert von Karajan / Berliner Philharmoniker / Anne-Sophie Mutter"
+        );
+
+        // Delimiter-separated multi-values in a single string also yield only the first value
+        let mut delimited = make_test_track(
+            "t2",
+            "/music/concerto/02.flac",
+            "Double Concerto",
+            "I. Allegro",
+            "Johannes Brahms",
+            "",
+            1,
+            1,
+            500000,
+        );
+        delimited.mapped_fields.insert(
+            "ensemble".into(),
+            vec!["  ".into(), "Concertgebouw Orchestra; Choir".into()],
+        );
+        delimited.mapped_fields.insert(
+            "soloist".into(),
+            vec!["David Oistrakh / Mstislav Rostropovich".into()],
+        );
+        assert_eq!(
+            track_display_subtitle(&delimited),
+            "Johannes Brahms • Concertgebouw Orchestra / David Oistrakh"
+        );
+
+        // Missing composer, conductor, ensemble -> soloist only
+        let mut soloist_only = make_test_track(
+            "t3",
+            "/music/solo/01.flac",
+            "Sonatas",
+            "Sonata No. 1",
+            "",
+            "",
+            1,
+            1,
+            240000,
+        );
+        soloist_only
+            .mapped_fields
+            .insert("soloist".into(), vec!["Glenn Gould".into()]);
+        assert_eq!(track_display_subtitle(&soloist_only), "Glenn Gould");
+
+        // All four missing -> empty string
+        let empty = make_test_track(
+            "t4",
+            "/music/empty/01.flac",
+            "Unknown",
+            "Track 1",
+            "",
+            "",
+            1,
+            1,
+            120000,
+        );
+        assert_eq!(track_display_subtitle(&empty), "");
+
+        // Duplicate performer name across ensemble and soloist is not repeated
+        let mut dup = make_test_track(
+            "t5",
+            "/music/symphony/01.flac",
+            "Symphony",
+            "I. Allegro",
+            "Gustav Mahler",
+            "Claudio Abbado",
+            1,
+            1,
+            400000,
+        );
+        dup.mapped_fields
+            .insert("ensemble".into(), vec!["The Brodsky Quartet".into()]);
+        dup.mapped_fields
+            .insert("soloist".into(), vec!["Brodsky Quartet".into()]);
+        assert_eq!(
+            track_display_subtitle(&dup),
+            "Gustav Mahler • Claudio Abbado / The Brodsky Quartet"
+        );
+
+        // Album grouping also takes only the first ensemble and soloist
+        let groups = group_library_albums(&[full]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].credit,
+            "Herbert von Karajan / Berliner Philharmoniker / Anne-Sophie Mutter"
+        );
     }
 }

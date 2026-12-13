@@ -865,7 +865,9 @@ function PlayerPaneImpl({
                             : 'AI program notes have not been generated for this composition yet.'
                         : aiAutoPending
                           ? `No Wikipedia/MusicBrainz match found. Generating AI notes with ${aiModel} shortly…`
-                          : 'No matching Wikipedia or MusicBrainz entry was found for this work.'}
+                          : compositionNotes.links.length > 0
+                            ? 'No Wikipedia article was found for this work. Reference links are available below.'
+                            : 'No matching Wikipedia or MusicBrainz entry was found for this work.'}
                     </p>
                     {aiEnabled && aiKeyConfigured && (
                       <button
@@ -1032,7 +1034,9 @@ function PlayerPaneImpl({
                 )}
                 {!artistLoading && !artistError && artistNotes && !artistNotes.found && (
                   <p className="player-pane__note-placeholder">
-                    No matching Wikipedia or MusicBrainz profile was found for {activeArtistEntity?.name}.
+                    {artistNotes.links.length > 0
+                      ? `No Wikipedia article was found for ${activeArtistEntity?.name}. Reference links are available below.`
+                      : `No matching Wikipedia or MusicBrainz profile was found for ${activeArtistEntity?.name}.`}
                   </p>
                 )}
                 {artistNotes?.found && (

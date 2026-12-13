@@ -305,6 +305,11 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
             }
         }
 
+        @JvmStatic
+        fun refreshNowPlaying() {
+            instance?.syncWithNowPlaying()
+        }
+
         fun loadArtworkBitmap(path: String?, maxDimension: Int = 384): Bitmap? {
             if (path.isNullOrBlank()) return null
             return try {
@@ -336,8 +341,10 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var mediaSession: MediaSessionCompat? = null
     private var currentTitle: String = "Aria"
-    private var currentArtist: String = "Playing audio"
-    private var currentAlbum: String = "Aria"
+    private var currentArtist: String = ""
+    private var currentComposer: String = ""
+    private var currentPerformers: String = ""
+    private var currentAlbum: String = ""
     private var currentAudioSpec: String = ""
     private var currentPositionMs: Long = 0L
     private var currentDurationMs: Long = 0L
@@ -353,6 +360,65 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
     private var hasAudioFocus: Boolean = false
     private var resumeOnFocusGain: Boolean = false
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var titleScrollOffset: Int = 0
+    private var titleScrollTargetTitle: String = ""
+    private var titleScrollScheduled: Boolean = false
+    private var isTitleScrollEnabled: Boolean = true
+
+    private val titleScrollRunnable = object : Runnable {
+        override fun run() {
+            val carMode = AriaBitPerfectPlayer.isCarModeActive(this@AriaPlaybackService)
+            if (!isPlaying || !AutoTitleFormatter.shouldScrollTitle(currentTitle, carMode, isTitleScrollEnabled)) {
+                stopTitleScroll(resetOffset = !carMode || !isTitleScrollEnabled)
+                return
+            }
+            val loopLen = AutoTitleFormatter.loopLength(currentTitle)
+            if (loopLen <= 0) {
+                stopTitleScroll(resetOffset = true)
+                return
+            }
+            titleScrollOffset = (titleScrollOffset + 1) % loopLen
+            pushSessionMetadata()
+            val delayMs = if (titleScrollOffset == 0) {
+                AutoTitleFormatter.INITIAL_HOLD_MS
+            } else {
+                AutoTitleFormatter.STEP_MS
+            }
+            mainHandler.postDelayed(this, delayMs)
+        }
+    }
+
+    private fun stopTitleScroll(resetOffset: Boolean = false) {
+        mainHandler.removeCallbacks(titleScrollRunnable)
+        titleScrollScheduled = false
+        if (resetOffset) {
+            titleScrollOffset = 0
+            titleScrollTargetTitle = ""
+        }
+    }
+
+    private fun syncTitleScrollSchedule() {
+        val carMode = AriaBitPerfectPlayer.isCarModeActive(this)
+        val shouldScroll = isPlaying && AutoTitleFormatter.shouldScrollTitle(
+            currentTitle,
+            carMode,
+            isTitleScrollEnabled
+        )
+        if (!shouldScroll) {
+            stopTitleScroll(resetOffset = !carMode || !isTitleScrollEnabled || currentTitle != titleScrollTargetTitle)
+            return
+        }
+        if (currentTitle != titleScrollTargetTitle) {
+            mainHandler.removeCallbacks(titleScrollRunnable)
+            titleScrollTargetTitle = currentTitle
+            titleScrollOffset = 0
+            titleScrollScheduled = true
+            mainHandler.postDelayed(titleScrollRunnable, AutoTitleFormatter.INITIAL_HOLD_MS)
+        } else if (!titleScrollScheduled) {
+            titleScrollScheduled = true
+            mainHandler.postDelayed(titleScrollRunnable, AutoTitleFormatter.STEP_MS)
+        }
+    }
 
     private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
@@ -482,6 +548,10 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
             clientPackageName.contains("automotive", ignoreCase = true)
         ) {
             isAndroidAutoConnected = true
+            mainHandler.post {
+                pushSessionMetadata()
+                syncTitleScrollSchedule()
+            }
         }
 
         val extras = Bundle().apply {
@@ -1083,12 +1153,15 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 if (!jsonStr.isNullOrBlank()) {
                     val obj = JSONObject(jsonStr)
                     val title = obj.optString("title", currentTitle)
-                    val artist = obj.optString("artist", currentArtist)
-                    val album = obj.optString("album", currentAlbum)
-                    val spec = obj.optString("spec", currentAudioSpec)
+                    val artist = if (obj.has("artist") && !obj.isNull("artist")) obj.optString("artist", "") else null
+                    val composer = if (obj.has("composer") && !obj.isNull("composer")) obj.optString("composer", "") else null
+                    val performers = if (obj.has("performers") && !obj.isNull("performers")) obj.optString("performers", "") else null
+                    val album = if (obj.has("album") && !obj.isNull("album")) obj.optString("album", "") else null
+                    val spec = if (obj.has("spec") && !obj.isNull("spec")) obj.optString("spec", "") else null
                     val pos = obj.optLong("positionMs", currentPositionMs)
                     val dur = obj.optLong("durationMs", currentDurationMs)
                     val playing = obj.optBoolean("isPlaying", isPlaying)
+                    val scrollEnabled = obj.optBoolean("titleScrollEnabled", isTitleScrollEnabled)
                     val activeQueueIdx = if (obj.has("activeQueueIndex") && !obj.isNull("activeQueueIndex")) {
                         obj.optInt("activeQueueIndex", -1)
                     } else {
@@ -1106,13 +1179,16 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
 
                     mainHandler.post {
                         if (!title.isNullOrBlank() && title != "Aria") currentTitle = title
-                        if (!artist.isNullOrBlank() && artist != "Playing audio") currentArtist = artist
-                        if (!album.isNullOrBlank()) currentAlbum = album
-                        if (!spec.isNullOrBlank()) currentAudioSpec = spec
+                        if (artist != null && artist != "Playing audio") currentArtist = artist
+                        if (composer != null) currentComposer = composer
+                        if (performers != null) currentPerformers = performers
+                        if (album != null) currentAlbum = album
+                        if (spec != null) currentAudioSpec = spec
                         currentPositionMs = pos
                         currentDurationMs = dur
                         currentActiveQueueIndex = activeQueueIdx
                         isPlaying = playing
+                        isTitleScrollEnabled = scrollEnabled
                         if (artPath != currentArtworkPath) {
                             currentArtworkPath = artPath
                             currentCachedArtBitmap = decodedBitmap
@@ -1277,6 +1353,7 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 Log.i(TAG, "Stopping playback service")
                 isPlaying = false
                 hasEnteredForeground = false
+                stopTitleScroll(resetOffset = true)
                 abandonAudioFocus()
                 releaseLocks()
                 mediaSession?.let { session ->
@@ -1312,6 +1389,10 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 val newIsPlaying = intent?.getBooleanExtra(EXTRA_IS_PLAYING, true) ?: true
 
                 if (!newTitle.isNullOrBlank() && newTitle != "Aria") {
+                    if (newTitle != currentTitle) {
+                        currentComposer = ""
+                        currentPerformers = ""
+                    }
                     currentTitle = newTitle
                 }
                 if (!newArtist.isNullOrBlank() && newArtist != "Playing audio") {
@@ -1334,6 +1415,51 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun pushSessionMetadata() {
+        val session = mediaSession ?: return
+        val carMode = AriaBitPerfectPlayer.isCarModeActive(this)
+        val displayTitle = AutoTitleFormatter.formatTitleAtOffset(
+            currentTitle,
+            titleScrollOffset,
+            carMode,
+            isTitleScrollEnabled
+        )
+        val displaySubtitle = AutoTitleFormatter.formatSubtitle(
+            currentComposer,
+            currentPerformers,
+            currentArtist,
+            carMode
+        )
+        val metaBuilder = MediaMetadataCompat.Builder()
+            .putString(MediaMetadataCompat.METADATA_KEY_TITLE, displayTitle)
+            .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, displayTitle)
+            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, displaySubtitle)
+            .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, displaySubtitle)
+            .putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ARTIST, currentArtist)
+
+        if (currentAlbum.isNotBlank()) {
+            metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM, currentAlbum)
+        }
+
+        if (currentDurationMs > 0) {
+            metaBuilder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, currentDurationMs)
+        }
+
+        val artUri = AriaArtworkProvider.getArtworkUri(this, currentArtworkPath)?.toString()
+        if (!artUri.isNullOrBlank()) {
+            metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, artUri)
+            metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON_URI, artUri)
+        }
+
+        val art = currentCachedArtBitmap
+        if (art != null) {
+            metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, art)
+            metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, art)
+        }
+
+        session.setMetadata(metaBuilder.build())
     }
 
     private fun updateSessionAndNotification() {
@@ -1391,38 +1517,11 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
             }
             session.setPlaybackState(stateBuilder.build())
 
-            val contentText = if (currentAudioSpec.isNotBlank()) {
-                "$currentArtist • $currentAudioSpec"
-            } else {
-                currentArtist
+            if (currentTitle != titleScrollTargetTitle) {
+                titleScrollOffset = 0
             }
-
-            val metaBuilder = MediaMetadataCompat.Builder()
-                .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
-                .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, contentText)
-                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, currentAlbum)
-                .putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ARTIST, currentArtist)
-                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, currentTitle)
-                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, contentText)
-                .putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_DESCRIPTION, currentAudioSpec)
-
-            if (currentDurationMs > 0) {
-                metaBuilder.putLong(MediaMetadataCompat.METADATA_KEY_DURATION, currentDurationMs)
-            }
-
-            val artUri = AriaArtworkProvider.getArtworkUri(this, currentArtworkPath)?.toString()
-            if (!artUri.isNullOrBlank()) {
-                metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, artUri)
-                metaBuilder.putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON_URI, artUri)
-            }
-
-            val art = currentCachedArtBitmap
-            if (art != null) {
-                metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, art)
-                metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, art)
-            }
-
-            session.setMetadata(metaBuilder.build())
+            pushSessionMetadata()
+            syncTitleScrollSchedule()
         }
 
         try {
@@ -1517,15 +1616,9 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         }
         val playPauseTitle = if (isPlaying) "Pause" else "Play"
 
-        val contentText = if (currentAudioSpec.isNotBlank()) {
-            "$currentArtist • $currentAudioSpec"
-        } else {
-            currentArtist
-        }
-
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle(currentTitle)
-            .setContentText(contentText)
+            .setContentText(currentArtist)
             .setSmallIcon(R.drawable.ic_player_notification)
             .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
@@ -1657,6 +1750,7 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         }
         isServiceRunning = false
         isAndroidAutoConnected = false
+        stopTitleScroll(resetOffset = true)
         abandonAudioFocus()
         unregisterNoisyReceiver()
         unregisterAudioDeviceCallback()

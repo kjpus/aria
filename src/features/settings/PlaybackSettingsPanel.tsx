@@ -9,6 +9,8 @@ type PlaybackSettingsPanelProps = {
   outputDevices: OutputDeviceSnapshot[];
   currentOutputDevice: OutputDeviceSnapshot;
   onChange: (playback: PlaybackPreferences) => void;
+  androidAutoTitleScroll?: boolean;
+  onAndroidAutoTitleScrollChange?: (enabled: boolean) => void;
   collapsible?: boolean;
   collapsed?: boolean;
   onCollapsedChange?: (collapsed: boolean) => void;
@@ -19,6 +21,8 @@ export function PlaybackSettingsPanel({
   outputDevices,
   currentOutputDevice,
   onChange,
+  androidAutoTitleScroll = true,
+  onAndroidAutoTitleScrollChange,
   collapsible = false,
   collapsed,
   onCollapsedChange,
@@ -99,6 +103,23 @@ export function PlaybackSettingsPanel({
           ? 'Aria will use a dedicated bit-accurate path for the selected device (WASAPI exclusive on Windows, direct bit-perfect routing for USB DACs, or direct HD audio routing for Bluetooth on Android) and prefer track-native PCM layouts first. If exclusive playback cannot be opened, Aria will not fall back to shared mode while this setting is enabled. The player-strip volume control is software attenuation, so leave it at 100% if you want an unchanged digital stream.'
           : 'Exclusive mode / bit-accurate path is available for supported endpoints that Aria can address directly (such as external USB DACs or Bluetooth HD headsets on Android, or WASAPI devices on Windows).'}
       </p>
+
+      {onAndroidAutoTitleScrollChange ? (
+        <>
+          <label className="checkbox-row" htmlFor="android-auto-title-scroll-checkbox">
+            <input
+              checked={androidAutoTitleScroll}
+              id="android-auto-title-scroll-checkbox"
+              onChange={(event) => onAndroidAutoTitleScrollChange(event.target.checked)}
+              type="checkbox"
+            />
+            <span>Scroll long track titles in Android Auto</span>
+          </label>
+          <p className="dialog-section__note">
+            Slowly scrolls long track titles across Row 1 on Android Auto while keeping Composer on Row 2 and Conductor / Ensemble / Soloist on Row 3. Turn off to keep Row 1 static.
+          </p>
+        </>
+      ) : null}
     </SectionCard>
   );
 }

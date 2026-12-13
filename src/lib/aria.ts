@@ -265,6 +265,7 @@ let previewBootstrap: AppBootstrap = {
     },
     autoSyncOnStartup: false,
     remoteStorageOnly: false,
+    androidAutoTitleScroll: true,
   },
 };
 
@@ -1312,6 +1313,22 @@ export async function updateRemoteStorageOnly(
     return previewBootstrap.settings;
   }
   return invoke<SettingsSnapshot>('update_remote_storage_only', { enabled });
+}
+
+export async function updateAndroidAutoTitleScroll(
+  enabled: boolean,
+): Promise<SettingsSnapshot> {
+  if (!isTauriRuntime) {
+    previewBootstrap = {
+      ...previewBootstrap,
+      settings: {
+        ...previewBootstrap.settings,
+        androidAutoTitleScroll: enabled,
+      },
+    };
+    return previewBootstrap.settings;
+  }
+  return invoke<SettingsSnapshot>('update_android_auto_title_scroll', { enabled });
 }
 
 export async function updateLoggingSettings(

@@ -1331,6 +1331,7 @@ mod tests {
             },
             auto_sync_on_startup: false,
             remote_storage_only: false,
+            android_auto_title_scroll: true,
             logging: Default::default(),
             ai_notes: Default::default(),
         };

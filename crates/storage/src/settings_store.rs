@@ -71,6 +71,12 @@ impl SettingsStore {
         state.clone()
     }
 
+    pub async fn update_android_auto_title_scroll(&self, enabled: bool) -> SettingsSnapshot {
+        let mut state = self.state.write().await;
+        state.android_auto_title_scroll = enabled;
+        state.clone()
+    }
+
     pub async fn update_logging(&self, logging: aria_domain::LoggingSettings) -> SettingsSnapshot {
         let mut state = self.state.write().await;
         state.logging = logging;

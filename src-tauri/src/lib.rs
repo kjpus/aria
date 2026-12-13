@@ -157,6 +157,7 @@ pub fn run() {
             commands::settings::update_playback_preferences,
             commands::settings::update_auto_sync_on_startup,
             commands::settings::update_remote_storage_only,
+            commands::settings::update_android_auto_title_scroll,
             commands::settings::update_logging_settings,
             commands::settings::get_diagnostic_logs,
             commands::settings::clear_diagnostic_logs,

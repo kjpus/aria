@@ -1335,6 +1335,14 @@ impl AppCore {
         snapshot
     }
 
+    pub async fn update_android_auto_title_scroll(&self, enabled: bool) -> SettingsSnapshot {
+        let snapshot = self.settings.update_android_auto_title_scroll(enabled).await;
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
+        #[cfg(target_os = "android")]
+        aria_playback::refresh_playback_service();
+        snapshot
+    }
+
     pub async fn update_logging_settings(&self, settings: aria_domain::LoggingSettings) -> SettingsSnapshot {
         aria_domain::DiagnosticLogger::global().update_settings(settings.clone());
         let snapshot = self.settings.update_logging(settings).await;

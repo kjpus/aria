@@ -238,7 +238,9 @@ impl ContextService {
                 let cache_matches_entity = if !cached.found || has_explicit_mbid {
                     true
                 } else if request.kind.is_composition() {
-                    !looks_like_person_biography(
+                    is_valid_composition_article(
+                        &request,
+                        &cached.title,
                         cached.subtitle.as_deref(),
                         cached.summary.as_deref().unwrap_or_default(),
                     )
@@ -264,13 +266,13 @@ impl ContextService {
             }
         }
 
-        let mut had_network_success = false;
-        let mut last_error: Option<String> = None;
+        let mut mb_succeeded = false;
+        let mut mb_error: Option<String> = None;
 
         let mb_info = if request.kind.is_composition() {
             match self.lookup_musicbrainz_work(&request).await {
                 Ok(info) => {
-                    had_network_success = true;
+                    mb_succeeded = true;
                     info
                 }
                 Err(err) => {
@@ -283,14 +285,14 @@ impl ContextService {
                         ),
                         None,
                     );
-                    last_error = Some(err);
+                    mb_error = Some(err);
                     None
                 }
             }
         } else {
             match self.lookup_musicbrainz_artist(&request).await {
                 Ok(info) => {
-                    had_network_success = true;
+                    mb_succeeded = true;
                     info
                 }
                 Err(err) => {
@@ -303,7 +305,7 @@ impl ContextService {
                         ),
                         None,
                     );
-                    last_error = Some(err);
+                    mb_error = Some(err);
                     None
                 }
             }
@@ -316,7 +318,6 @@ impl ContextService {
             if let Some(qid) = mb_info.as_ref().and_then(|mb| mb.wikidata_qid.as_deref()) {
                 match self.resolve_wikidata_enwiki(qid).await {
                     Ok((title, desc)) => {
-                        had_network_success = true;
                         wiki_title = title;
                         wikidata_description = desc;
                     }
@@ -327,25 +328,104 @@ impl ContextService {
                             format!("Context Wikidata lookup failed for {qid}: {err}"),
                             None,
                         );
-                        last_error = Some(err);
                     }
                 }
             }
         }
 
-        let mut direct_wiki_article: Option<WikipediaArticle> = None;
-        if wiki_title.is_none() && !request.kind.is_composition() {
+        let mut wiki_succeeded = false;
+        let mut wiki_error: Option<String> = None;
+        let mut wiki_article: Option<WikipediaArticle> = None;
+        let mut tried_wiki_titles: Vec<String> = Vec::new();
+
+        if let Some(ref title) = wiki_title {
+            tried_wiki_titles.push(title.clone());
+            match self.fetch_wikipedia_article(title).await {
+                Ok(article) => {
+                    wiki_succeeded = true;
+                    wiki_article = article.filter(|a| {
+                        !request.kind.is_composition()
+                            || is_valid_composition_article(
+                                &request,
+                                &a.title,
+                                a.description.as_deref(),
+                                &a.extract,
+                            )
+                    });
+                }
+                Err(err) => {
+                    log_diagnostic(
+                        DiagnosticSubsystem::General,
+                        DiagnosticLogLevel::Warn,
+                        format!("Context Wikipedia article fetch failed for '{title}': {err}"),
+                        None,
+                    );
+                    wiki_error = Some(err);
+                }
+            }
+        }
+
+        if wiki_article.is_none() && request.kind.is_composition() {
+            let composer_surname = request.composer.as_deref().and_then(extract_surname);
+            let cleaned = clean_composition_title_with_composer(
+                &request.title,
+                composer_surname.as_deref(),
+            );
+            if let Some(canonical_title) =
+                canonical_numbered_work_wiki_title(&cleaned, composer_surname.as_deref())
+            {
+                let already_tried = tried_wiki_titles
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&canonical_title));
+                if !already_tried {
+                    tried_wiki_titles.push(canonical_title.clone());
+                    match self.fetch_wikipedia_article(&canonical_title).await {
+                        Ok(Some(article)) => {
+                            wiki_succeeded = true;
+                            if is_valid_composition_article(
+                                &request,
+                                &article.title,
+                                article.description.as_deref(),
+                                &article.extract,
+                            ) {
+                                wiki_article = Some(article);
+                            }
+                        }
+                        Ok(None) => {
+                            wiki_succeeded = true;
+                        }
+                        Err(err) => {
+                            log_diagnostic(
+                                DiagnosticSubsystem::General,
+                                DiagnosticLogLevel::Warn,
+                                format!(
+                                    "Context Wikipedia canonical lookup failed for '{canonical_title}': {err}"
+                                ),
+                                None,
+                            );
+                            wiki_error = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        if wiki_article.is_none() && !request.kind.is_composition() {
             let normalized_name = normalize_artist_name(&request.title);
-            if !normalized_name.is_empty() {
+            let already_tried = tried_wiki_titles
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&normalized_name));
+            if !normalized_name.is_empty() && !already_tried {
+                tried_wiki_titles.push(normalized_name.clone());
                 match self.fetch_wikipedia_article(&normalized_name).await {
                     Ok(Some(article)) => {
-                        had_network_success = true;
+                        wiki_succeeded = true;
                         if is_valid_direct_artist_article(&request, &article) {
-                            direct_wiki_article = Some(article);
+                            wiki_article = Some(article);
                         }
                     }
                     Ok(None) => {
-                        had_network_success = true;
+                        wiki_succeeded = true;
                     }
                     Err(err) => {
                         log_diagnostic(
@@ -357,17 +437,49 @@ impl ContextService {
                             ),
                             None,
                         );
-                        last_error = Some(err);
+                        wiki_error = Some(err);
                     }
                 }
             }
         }
 
-        if wiki_title.is_none() && direct_wiki_article.is_none() {
+        if wiki_article.is_none() {
             match self.search_wikipedia_title(&request).await {
-                Ok(title) => {
-                    had_network_success = true;
-                    wiki_title = title;
+                Ok(Some(found_title)) => {
+                    wiki_succeeded = true;
+                    let already_tried = tried_wiki_titles
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&found_title));
+                    if !already_tried {
+                        match self.fetch_wikipedia_article(&found_title).await {
+                            Ok(article) => {
+                                wiki_succeeded = true;
+                                wiki_article = article.filter(|a| {
+                                    !request.kind.is_composition()
+                                        || is_valid_composition_article(
+                                            &request,
+                                            &a.title,
+                                            a.description.as_deref(),
+                                            &a.extract,
+                                        )
+                                });
+                            }
+                            Err(err) => {
+                                log_diagnostic(
+                                    DiagnosticSubsystem::General,
+                                    DiagnosticLogLevel::Warn,
+                                    format!(
+                                        "Context Wikipedia article fetch failed for '{found_title}': {err}"
+                                    ),
+                                    None,
+                                );
+                                wiki_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {
+                    wiki_succeeded = true;
                 }
                 Err(err) => {
                     log_diagnostic(
@@ -379,52 +491,12 @@ impl ContextService {
                         ),
                         None,
                     );
-                    last_error = Some(err);
+                    wiki_error = Some(err);
                 }
             }
         }
 
-        let wiki_article = if let Some(article) = direct_wiki_article {
-            Some(article)
-        } else if let Some(ref title) = wiki_title {
-            match self.fetch_wikipedia_article(title).await {
-                Ok(article) => {
-                    had_network_success = true;
-                    article
-                }
-                Err(err) => {
-                    log_diagnostic(
-                        DiagnosticSubsystem::General,
-                        DiagnosticLogLevel::Warn,
-                        format!("Context Wikipedia article fetch failed for '{title}': {err}"),
-                        None,
-                    );
-                    last_error = Some(err);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let wiki_article = wiki_article.filter(|article| {
-            if !request.kind.is_composition() {
-                return true;
-            }
-            !looks_like_person_biography(article.description.as_deref(), &article.extract)
-        });
-
-        if !had_network_success {
-            if let Some(fallback) = stale_cached_fallback {
-                return Ok(fallback);
-            }
-            let detail = last_error.unwrap_or_else(|| "network error".to_string());
-            return Err(format!(
-                "Unable to reach Wikipedia or MusicBrainz ({detail}). Check your internet connection and try again."
-            ));
-        }
-
-        let mut response = assemble_context_response(
+        let response = assemble_context_response(
             &request,
             cache_key.clone(),
             mb_info,
@@ -432,16 +504,14 @@ impl ContextService {
             wiki_article,
         );
 
-        if !response.found {
-            if let Some(fallback) = stale_cached_fallback {
-                return Ok(fallback);
-            }
-            if let Some(err) = last_error {
-                return Err(format!(
-                    "Lookup incomplete due to network/API error ({err}). Tap Refresh to retry."
-                ));
-            }
-        }
+        let (mut response, should_cache) = finalize_context_lookup(
+            response,
+            stale_cached_fallback,
+            mb_succeeded,
+            mb_error.as_deref(),
+            wiki_succeeded,
+            wiki_error.as_deref(),
+        )?;
 
         if let Some(remote_thumb) = response
             .thumbnail_url
@@ -452,13 +522,15 @@ impl ContextService {
             response.thumbnail_url = self.fetch_thumbnail_data_uri(&remote_thumb).await;
         }
 
-        if let Err(err) = self.save_cached_note_async(&cache_key, &response).await {
-            log_diagnostic(
-                DiagnosticSubsystem::General,
-                DiagnosticLogLevel::Warn,
-                format!("Failed to cache context note '{cache_key}': {err}"),
-                None,
-            );
+        if should_cache {
+            if let Err(err) = self.save_cached_note_async(&cache_key, &response).await {
+                log_diagnostic(
+                    DiagnosticSubsystem::General,
+                    DiagnosticLogLevel::Warn,
+                    format!("Failed to cache context note '{cache_key}': {err}"),
+                    None,
+                );
+            }
         }
 
         Ok(response)
@@ -592,45 +664,65 @@ impl ContextService {
         &self,
         request: &ContextLookupRequest,
     ) -> Result<Option<MusicBrainzEntityInfo>, String> {
-        let mbid = if let Some(id) = request
+        if let Some(id) = request
             .musicbrainz_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(id.to_string())
-        } else {
-            let composer_surname = request
-                .composer
-                .as_deref()
-                .and_then(extract_surname)
-                .unwrap_or_default();
-            let cleaned = clean_composition_title_with_composer(
-                &request.title,
-                (!composer_surname.is_empty()).then_some(composer_surname.as_str()),
-            );
-            let catalog = request
-                .catalog
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let mut url = Url::parse(&format!("https://musicbrainz.org/ws/2/work/{id}"))
+                .map_err(|e| e.to_string())?;
+            url.query_pairs_mut()
+                .append_pair("inc", "url-rels+artist-rels")
+                .append_pair("fmt", "json");
 
-            let strict_query = build_mb_work_query(&cleaned, catalog, &composer_surname);
-            let mut candidates = self.search_mb_works(&strict_query).await?;
-
-            if candidates.is_empty() && (!composer_surname.is_empty() || catalog.is_some()) {
-                let fallback_query =
-                    build_mb_work_fallback_query(&cleaned, catalog, &composer_surname);
-                if fallback_query != strict_query {
-                    candidates = self.search_mb_works(&fallback_query).await?;
+            match self.mb_get_json::<MbWorkDetail>(url).await {
+                Ok(detail) => return Ok(Some(extract_mb_work_info(detail))),
+                Err(err) => {
+                    log_diagnostic(
+                        DiagnosticSubsystem::General,
+                        DiagnosticLogLevel::Warn,
+                        format!(
+                            "MusicBrainz direct work MBID '{id}' lookup failed ({err}); falling back to search"
+                        ),
+                        None,
+                    );
                 }
             }
+        }
 
-            select_best_mb_work(&candidates, &cleaned, catalog, &composer_surname)
-                .map(|w| w.id.clone())
-        };
+        let composer_surname = request
+            .composer
+            .as_deref()
+            .and_then(extract_surname)
+            .unwrap_or_default();
+        let cleaned = clean_composition_title_with_composer(
+            &request.title,
+            (!composer_surname.is_empty()).then_some(composer_surname.as_str()),
+        );
+        if escape_lucene(&cleaned).is_empty() {
+            return Ok(None);
+        }
+        let cleaned_catalog = request
+            .catalog
+            .as_deref()
+            .map(clean_catalog_for_lookup)
+            .filter(|s| !s.is_empty());
+        let catalog = cleaned_catalog.as_deref();
 
-        let Some(mbid) = mbid else {
+        let strict_query = build_mb_work_query(&cleaned, catalog, &composer_surname);
+        let mut candidates = self.search_mb_works(&strict_query).await?;
+
+        if candidates.is_empty() && (!composer_surname.is_empty() || catalog.is_some()) {
+            let fallback_query = build_mb_work_fallback_query(&cleaned, catalog, &composer_surname);
+            if !fallback_query.is_empty() && fallback_query != strict_query {
+                candidates = self.search_mb_works(&fallback_query).await?;
+            }
+        }
+
+        let Some(mbid) = select_best_mb_work(&candidates, &cleaned, catalog, &composer_surname)
+            .map(|w| w.id.clone())
+        else {
             return Ok(None);
         };
 
@@ -659,30 +751,50 @@ impl ContextService {
         &self,
         request: &ContextLookupRequest,
     ) -> Result<Option<MusicBrainzEntityInfo>, String> {
-        let mbid = if let Some(id) = request
+        if let Some(id) = request
             .musicbrainz_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(id.to_string())
-        } else {
-            let normalized_name = normalize_artist_name(&request.title);
-            let escaped = escape_lucene(&normalized_name);
-            let query = format!("artist:\"{escaped}\"");
-            let mut url =
-                Url::parse("https://musicbrainz.org/ws/2/artist").map_err(|e| e.to_string())?;
+            let mut url = Url::parse(&format!("https://musicbrainz.org/ws/2/artist/{id}"))
+                .map_err(|e| e.to_string())?;
             url.query_pairs_mut()
-                .append_pair("query", &query)
-                .append_pair("limit", "10")
+                .append_pair("inc", "url-rels")
                 .append_pair("fmt", "json");
 
-            let resp: MbArtistSearchResponse = self.mb_get_json(url).await?;
-            select_best_mb_artist(&resp.artists, &normalized_name, request.kind)
-                .map(|a| a.id.clone())
-        };
+            match self.mb_get_json::<MbArtistDetail>(url).await {
+                Ok(detail) => return Ok(Some(extract_mb_artist_info(detail))),
+                Err(err) => {
+                    log_diagnostic(
+                        DiagnosticSubsystem::General,
+                        DiagnosticLogLevel::Warn,
+                        format!(
+                            "MusicBrainz direct artist MBID '{id}' lookup failed ({err}); falling back to search"
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
 
-        let Some(mbid) = mbid else {
+        let normalized_name = normalize_artist_name(&request.title);
+        let escaped = escape_lucene(&normalized_name);
+        if escaped.is_empty() {
+            return Ok(None);
+        }
+        let query = format!("artist:\"{escaped}\"");
+        let mut url =
+            Url::parse("https://musicbrainz.org/ws/2/artist").map_err(|e| e.to_string())?;
+        url.query_pairs_mut()
+            .append_pair("query", &query)
+            .append_pair("limit", "10")
+            .append_pair("fmt", "json");
+
+        let resp: MbArtistSearchResponse = self.mb_get_json(url).await?;
+        let Some(mbid) = select_best_mb_artist(&resp.artists, &normalized_name, request.kind)
+            .map(|a| a.id.clone())
+        else {
             return Ok(None);
         };
 
@@ -736,18 +848,35 @@ impl ContextService {
         request: &ContextLookupRequest,
     ) -> Result<Option<String>, String> {
         let primary_query = build_wikipedia_search_query(request);
+        if primary_query.trim().is_empty() {
+            return Ok(None);
+        }
         if let Some(title) = self.query_wikipedia_search(&primary_query, request).await? {
             return Ok(Some(title));
         }
 
         if request.kind.is_composition() {
+            let surname = request.composer.as_deref().and_then(extract_surname);
+            let cleaned =
+                clean_composition_title_with_composer(&request.title, surname.as_deref());
+            if let Some(concise_query) =
+                concise_numbered_work_search_query(&cleaned, surname.as_deref())
+            {
+                if concise_query.to_lowercase() != primary_query.to_lowercase() {
+                    if let Some(title) =
+                        self.query_wikipedia_search(&concise_query, request).await?
+                    {
+                        return Ok(Some(title));
+                    }
+                }
+            }
             if let Some(catalog) = request
                 .catalog
                 .as_deref()
-                .map(str::trim)
+                .map(clean_catalog_for_lookup)
                 .filter(|s| !s.is_empty())
             {
-                if let Some(surname) = request.composer.as_deref().and_then(extract_surname) {
+                if let Some(surname) = surname {
                     let catalog_query = format!("{surname} {catalog}");
                     if catalog_query.to_lowercase() != primary_query.to_lowercase() {
                         if let Some(title) =
@@ -968,6 +1097,43 @@ fn has_current_wiki_payload(note: &ContextNotesResponse) -> bool {
         return true;
     }
     note.cache_version >= CONTEXT_CACHE_VERSION
+}
+
+fn finalize_context_lookup(
+    response: ContextNotesResponse,
+    stale_cached_fallback: Option<ContextNotesResponse>,
+    mb_succeeded: bool,
+    mb_error: Option<&str>,
+    wiki_succeeded: bool,
+    wiki_error: Option<&str>,
+) -> Result<(ContextNotesResponse, bool), String> {
+    let any_source_succeeded = mb_succeeded || wiki_succeeded;
+    let any_source_errored = mb_error.is_some() || wiki_error.is_some();
+
+    if response.found {
+        // At least one source produced usable info; ignore any failure from the other source.
+        return Ok((response, true));
+    }
+
+    if let Some(fallback) = stale_cached_fallback {
+        return Ok((fallback, false));
+    }
+
+    if any_source_succeeded {
+        // At least one source succeeded with no results; ignore errors from the other source
+        // instead of surfacing an error banner, and skip negative caching if a source errored.
+        return Ok((response, !any_source_errored));
+    }
+
+    let detail = match (wiki_error, mb_error) {
+        (Some(w), Some(m)) => format!("{w}; {m}"),
+        (Some(w), None) => w.to_string(),
+        (None, Some(m)) => m.to_string(),
+        (None, None) => "network error".to_string(),
+    };
+    Err(format!(
+        "Unable to reach Wikipedia or MusicBrainz ({detail}). Check your internet connection and try again."
+    ))
 }
 
 fn is_cache_fresh(note: &ContextNotesResponse) -> bool {
@@ -1236,6 +1402,63 @@ fn build_mb_work_fallback_query(
     tokens.join(" ")
 }
 
+fn clean_catalog_for_lookup(raw: &str) -> String {
+    static TRAILING_MOVEMENT_ROMAN_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TRAILING_MOVEMENT_ROMAN_RE.get_or_init(|| {
+        Regex::new(r"(?i)\s*[:,]\s*(?:[IVX]{1,4})\s*$").expect("valid trailing roman regex")
+    });
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_ascii_digit()) {
+        let stripped = re.replace(trimmed, "").trim().to_string();
+        if stripped.chars().any(|c| c.is_ascii_digit()) {
+            return stripped;
+        }
+    }
+    trimmed.to_string()
+}
+
+fn extract_work_number(text: &str) -> Option<u32> {
+    static WORK_NUM_RE: OnceLock<Regex> = OnceLock::new();
+    let re = WORK_NUM_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:no\.?|nr\.?|number)\s*(\d{1,4})\b").expect("valid work number regex")
+    });
+    re.captures(text)
+        .and_then(|caps| caps.get(1))
+        .and_then(|m| m.as_str().parse::<u32>().ok())
+}
+
+fn extract_numbered_work_head(cleaned_title: &str) -> Option<String> {
+    static NUMBERED_HEAD_RE: OnceLock<Regex> = OnceLock::new();
+    let re = NUMBERED_HEAD_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^((?:[A-Za-zÀ-ÖØ-öø-ÿ'-]+\s+){0,2}(?:Symphony|Concerto|Sonata|Quartet|Quintet|Sextet|Septet|Octet|Trio|Suite|Partita|Etude|Étude|Nocturne|Ballade|Scherzo|Rhapsody|Prelude|Impromptu|Mass|Cantata))\s+No\.?\s*(\d{1,4})\b",
+        )
+        .expect("valid numbered work head regex")
+    });
+    let caps = re.captures(cleaned_title.trim())?;
+    let form = caps.get(1)?.as_str().trim();
+    let num = caps.get(2)?.as_str();
+    Some(format!("{form} No. {num}"))
+}
+
+fn canonical_numbered_work_wiki_title(
+    cleaned_title: &str,
+    composer_surname: Option<&str>,
+) -> Option<String> {
+    let head = extract_numbered_work_head(cleaned_title)?;
+    let surname = composer_surname.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{head} ({surname})"))
+}
+
+fn concise_numbered_work_search_query(
+    cleaned_title: &str,
+    composer_surname: Option<&str>,
+) -> Option<String> {
+    let head = extract_numbered_work_head(cleaned_title)?;
+    let surname = composer_surname.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(format!("{head} {surname}"))
+}
+
 fn build_wikipedia_search_query(request: &ContextLookupRequest) -> String {
     if request.kind.is_composition() {
         let surname = request.composer.as_deref().and_then(extract_surname);
@@ -1244,11 +1467,11 @@ fn build_wikipedia_search_query(request: &ContextLookupRequest) -> String {
         if let Some(cat) = request
             .catalog
             .as_deref()
-            .map(str::trim)
+            .map(clean_catalog_for_lookup)
             .filter(|s| !s.is_empty())
         {
             if !cleaned.to_lowercase().contains(&cat.to_lowercase()) {
-                parts.push(cat.to_string());
+                parts.push(cat);
             }
         }
         if let Some(surname) = surname {
@@ -1415,8 +1638,10 @@ fn select_best_wikipedia_hit(
         let catalog_folded = request
             .catalog
             .as_deref()
-            .map(fold_key)
+            .map(clean_catalog_for_lookup)
+            .map(|s| fold_key(&s))
             .filter(|s| !s.is_empty());
+        let requested_work_num = extract_work_number(&cleaned);
 
         let significant_words: Vec<String> = cleaned_folded
             .split('-')
@@ -1424,7 +1649,19 @@ fn select_best_wikipedia_hit(
                 w.len() >= 4
                     && !matches!(
                         *w,
-                        "major" | "minor" | "opus" | "from" | "with" | "into" | "over" | "part"
+                        "major"
+                            | "minor"
+                            | "flat"
+                            | "sharp"
+                            | "opus"
+                            | "from"
+                            | "with"
+                            | "into"
+                            | "over"
+                            | "part"
+                            | "work"
+                            | "works"
+                            | "complete"
                     )
                     && *w != composer_surname.as_str()
             })
@@ -1441,11 +1678,28 @@ fn select_best_wikipedia_hit(
                     return None;
                 }
                 let plain_snippet = strip_html_tags(&hit.snippet);
-                if looks_like_person_biography(None, &plain_snippet) {
+                if looks_like_person_biography(None, &plain_snippet)
+                    || looks_like_non_composition_article(None, &plain_snippet)
+                {
                     return None;
                 }
 
                 let (base_title, paren_hint) = strip_trailing_parenthetical(&hit.title);
+                if has_conflicting_composer_parenthetical(paren_hint, &composer_surname) {
+                    return None;
+                }
+
+                let hit_work_num = extract_work_number(&hit.title);
+                if let (Some(req_n), Some(hit_n)) = (requested_work_num, hit_work_num) {
+                    if req_n != hit_n {
+                        return None;
+                    }
+                }
+                let work_num_in_title = requested_work_num.is_some()
+                    && requested_work_num == hit_work_num;
+                let work_num_in_snippet = requested_work_num.is_some()
+                    && requested_work_num == extract_work_number(&plain_snippet);
+
                 let title_folded = fold_key(&hit.title);
                 let base_title_folded = fold_key(base_title);
                 let snippet_folded = fold_key(&plain_snippet);
@@ -1488,13 +1742,17 @@ fn select_best_wikipedia_hit(
 
                 let qualifies_by_title = exact_title_match
                     || catalog_in_title
+                    || (work_num_in_title && title_word_matches >= 1 && has_composer)
                     || (title_word_matches >= 1
+                        && (requested_work_num.is_none() || work_num_in_title || work_num_in_snippet || catalog_in_snippet)
                         && (has_composer
                             || catalog_in_snippet
                             || title_word_matches >= 2
                             || has_work_parenthetical));
                 let qualifies_by_translation = has_composer
-                    && (catalog_in_snippet || snippet_word_matches >= 2)
+                    && (catalog_in_snippet
+                        || (requested_work_num.is_none() && snippet_word_matches >= 2)
+                        || (work_num_in_snippet && snippet_word_matches >= 1))
                     && (has_work_parenthetical || snippet_describes_work);
 
                 if !qualifies_by_title && !qualifies_by_translation {
@@ -1504,6 +1762,11 @@ fn select_best_wikipedia_hit(
                 let mut rank = if qualifies_by_title { 40 } else { 10 };
                 if exact_title_match {
                     rank += 150;
+                }
+                if work_num_in_title {
+                    rank += 60;
+                } else if work_num_in_snippet {
+                    rank += 20;
                 }
                 if catalog_in_title {
                     rank += 45;
@@ -1796,6 +2059,175 @@ pub(crate) fn looks_like_person_biography(description: Option<&str>, extract: &s
     }
 
     false
+}
+
+/// Returns true when a Wikipedia title has a parenthetical like "(Shostakovich)" that clearly
+/// disambiguates a different composer than the requested `composer_surname`.
+fn has_conflicting_composer_parenthetical(
+    paren_hint: Option<&str>,
+    composer_surname_folded: &str,
+) -> bool {
+    if composer_surname_folded.is_empty() {
+        return false;
+    }
+    let Some(hint) = paren_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let hint_folded = fold_key(hint);
+    if hint_folded.contains(composer_surname_folded) {
+        return false;
+    }
+    let hint_lower = hint.to_lowercase();
+    if has_composition_keyword(&hint_lower)
+        || hint_lower.contains("music")
+        || hint_lower.contains("song")
+        || hint_lower.contains("album")
+        || hint_lower.contains("film")
+        || hint.chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let word_count = hint.split_whitespace().count();
+    (1..=3).contains(&word_count)
+}
+
+/// Returns true when a Wikipedia short description or opening extract clearly describes a
+/// non-composition subject such as a musical instrument (e.g., "Cor anglais: Double-reed
+/// woodwind instrument"), a generic musical form/key, or an ensemble/venue/label.
+pub(crate) fn looks_like_non_composition_article(
+    description: Option<&str>,
+    extract: &str,
+) -> bool {
+    const EXPLICIT_WORK_PHRASES: &[&str] = &[
+        "composed by",
+        "written by",
+        "symphony by",
+        "concerto by",
+        "concerto for",
+        "sonata by",
+        "sonata for",
+        "quartet by",
+        "quintet by",
+        "trio by",
+        "suite by",
+        "opera by",
+        "ballet by",
+        "mass by",
+        "requiem by",
+        "cantata by",
+        "oratorio by",
+        "symphonic poem",
+        "tone poem",
+        "musical composition",
+        "musical work",
+        "piece by",
+        "work by",
+    ];
+    const NON_COMPOSITION_PHRASES: &[&str] = &[
+        "musical instrument",
+        "woodwind instrument",
+        "brass instrument",
+        "string instrument",
+        "stringed instrument",
+        "percussion instrument",
+        "keyboard instrument",
+        "reed instrument",
+        "transposing instrument",
+        "double-reed",
+        "single-reed",
+        "instrument in the ",
+        "musical form",
+        "musical genre",
+        "musical key",
+        "major scale",
+        "minor scale",
+        "musical scale",
+        "musical interval",
+        "musical notation",
+        "tempo marking",
+        "record label",
+        "concert hall",
+        "opera house",
+        "symphony orchestra",
+        "philharmonic orchestra",
+        "chamber orchestra",
+        "music festival",
+        "radio station",
+        "music publishing",
+    ];
+
+    if let Some(desc) = description.map(str::trim).filter(|s| !s.is_empty()) {
+        let desc_lower = desc.to_lowercase();
+        if !EXPLICIT_WORK_PHRASES.iter().any(|p| desc_lower.contains(p))
+            && NON_COMPOSITION_PHRASES.iter().any(|p| desc_lower.contains(p))
+        {
+            return true;
+        }
+    }
+
+    let head: String = extract.chars().take(320).collect();
+    if !head.is_empty() {
+        let head_lower = head.to_lowercase();
+        let first_sentence = head_lower.split('.').next().unwrap_or(&head_lower);
+        if !EXPLICIT_WORK_PHRASES
+            .iter()
+            .any(|p| first_sentence.contains(p))
+            && NON_COMPOSITION_PHRASES
+                .iter()
+                .any(|p| first_sentence.contains(p))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Validates that a fetched or cached Wikipedia article actually corresponds to the requested
+/// classical composition rather than a biography, musical instrument, wrong work number, or
+/// different composer's work.
+pub(crate) fn is_valid_composition_article(
+    request: &ContextLookupRequest,
+    article_title: &str,
+    description: Option<&str>,
+    extract: &str,
+) -> bool {
+    if is_excluded_artist_wiki_title(article_title) {
+        return false;
+    }
+    if looks_like_person_biography(description, extract)
+        || looks_like_non_composition_article(description, extract)
+    {
+        return false;
+    }
+
+    let composer_surname_raw = request.composer.as_deref().and_then(extract_surname);
+    let composer_surname_folded = composer_surname_raw
+        .as_deref()
+        .map(fold_key)
+        .unwrap_or_default();
+    let cleaned =
+        clean_composition_title_with_composer(&request.title, composer_surname_raw.as_deref());
+
+    if looks_like_composer_relative_title(article_title, &composer_surname_folded, &cleaned) {
+        return false;
+    }
+
+    let (_, paren_hint) = strip_trailing_parenthetical(article_title);
+    if has_conflicting_composer_parenthetical(paren_hint, &composer_surname_folded) {
+        return false;
+    }
+
+    if let (Some(req_num), Some(art_num)) = (
+        extract_work_number(&cleaned),
+        extract_work_number(article_title),
+    ) {
+        if req_num != art_num {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn strip_trailing_parenthetical(title: &str) -> (&str, Option<&str>) {
@@ -3385,5 +3817,206 @@ IMSLP score.
             ..legacy_wiki
         };
         assert!(has_current_wiki_payload(&mb_only));
+    }
+
+    #[test]
+    fn finalize_context_lookup_ignores_single_source_failures() {
+        let wiki_only_found = ContextNotesResponse {
+            cache_key: "composition:beethoven:op67:symphony-5".to_string(),
+            kind: ContextEntityKind::Composition,
+            found: true,
+            title: "Symphony No. 5 (Beethoven)".to_string(),
+            subtitle: Some("Symphony by Ludwig van Beethoven".to_string()),
+            summary: Some("Written between 1804 and 1808.".to_string()),
+            sections: Vec::new(),
+            thumbnail_url: None,
+            facts: Vec::new(),
+            source_label: "Wikipedia".to_string(),
+            links: vec![ContextExternalLink {
+                label: "Wikipedia".to_string(),
+                url: "https://en.wikipedia.org/wiki/Symphony_No._5_(Beethoven)".to_string(),
+            }],
+            fetched_at: Utc::now().to_rfc3339(),
+            from_cache: false,
+            is_ai_generated: false,
+            model_id: None,
+            cache_version: CONTEXT_CACHE_VERSION,
+        };
+
+        // Wiki found + MusicBrainz failed -> ignore MusicBrainz failure and return Wikipedia only.
+        let (res, should_cache) = finalize_context_lookup(
+            wiki_only_found.clone(),
+            None,
+            false,
+            Some("MusicBrainz returned status 503"),
+            true,
+            None,
+        )
+        .expect("wiki-only result should succeed despite MB error");
+        assert!(res.found);
+        assert_eq!(res.source_label, "Wikipedia");
+        assert!(should_cache);
+
+        // MusicBrainz found + Wiki failed -> ignore Wikipedia failure and return MusicBrainz only.
+        let mb_only_found = ContextNotesResponse {
+            summary: None,
+            facts: vec![ContextFact {
+                label: "Key".to_string(),
+                value: "C minor".to_string(),
+            }],
+            source_label: "MusicBrainz".to_string(),
+            links: vec![ContextExternalLink {
+                label: "MusicBrainz".to_string(),
+                url: "https://musicbrainz.org/work/example".to_string(),
+            }],
+            ..wiki_only_found.clone()
+        };
+        let (res, should_cache) = finalize_context_lookup(
+            mb_only_found,
+            None,
+            true,
+            None,
+            false,
+            Some("Wikipedia article HTTP error: timeout"),
+        )
+        .expect("MB-only result should succeed despite Wiki error");
+        assert!(res.found);
+        assert_eq!(res.source_label, "MusicBrainz");
+        assert!(should_cache);
+
+        // Wiki returned no results + MusicBrainz failed -> ignore MB error, return found=false without caching.
+        let not_found = ContextNotesResponse {
+            found: false,
+            summary: None,
+            facts: Vec::new(),
+            source_label: "Wikipedia / MusicBrainz".to_string(),
+            links: Vec::new(),
+            ..wiki_only_found.clone()
+        };
+        let (res, should_cache) = finalize_context_lookup(
+            not_found.clone(),
+            None,
+            false,
+            Some("MusicBrainz returned status 503"),
+            true,
+            None,
+        )
+        .expect("no-result wiki + MB error should not surface an error");
+        assert!(!res.found);
+        assert!(!should_cache);
+
+        // Both succeeded with no results -> return found=false and cache negative result.
+        let (res, should_cache) =
+            finalize_context_lookup(not_found.clone(), None, true, None, true, None)
+                .expect("both empty should return Ok(not found)");
+        assert!(!res.found);
+        assert!(should_cache);
+
+        // Both failed -> return Err when no stale cache fallback exists.
+        let err = finalize_context_lookup(
+            not_found,
+            None,
+            false,
+            Some("MB timeout"),
+            false,
+            Some("Wiki timeout"),
+        )
+        .expect_err("both sources failing should return an error");
+        assert!(err.contains("Wiki timeout"));
+        assert!(err.contains("MB timeout"));
+    }
+
+    #[test]
+    fn numbered_symphony_rejects_instrument_and_wrong_symphony_hits() {
+        let req = ContextLookupRequest {
+            kind: ContextEntityKind::Composition,
+            title: "Symphony No. 11 in E-Flat Major, Hob. I:11: IV. Finale. Presto".to_string(),
+            composer: Some("Joseph Haydn".to_string()),
+            catalog: Some("Hob. I:11: IV".to_string()),
+            movement: None,
+            album: Some("Haydn: The Complete Symphonies".to_string()),
+            musicbrainz_id: None,
+            force_refresh: false,
+            source_mode: ContextSourceMode::Auto,
+            cache_only: false,
+        };
+
+        assert_eq!(clean_catalog_for_lookup("Hob. I:11: IV"), "Hob. I:11");
+        let cleaned = clean_composition_title_with_composer(&req.title, Some("Haydn"));
+        assert_eq!(cleaned, "Symphony No. 11 in E-Flat Major, Hob. I:11");
+        assert_eq!(
+            canonical_numbered_work_wiki_title(&cleaned, Some("Haydn")).as_deref(),
+            Some("Symphony No. 11 (Haydn)")
+        );
+        assert_eq!(
+            build_wikipedia_search_query(&req),
+            "Symphony No. 11 in E-Flat Major, Hob. I:11 Haydn"
+        );
+
+        let bad_hits = vec![
+            WikiSearchHit {
+                title: "Cor anglais".to_string(),
+                snippet: "The cor anglais is a double-reed woodwind instrument in the oboe family. Haydn used it in his Symphony No. 22 in E-flat major.".to_string(),
+            },
+            WikiSearchHit {
+                title: "Symphony No. 22 (Haydn)".to_string(),
+                snippet: "Symphony No. 22 in E-flat major, Hob. I:22, by Joseph Haydn is nicknamed The Philosopher.".to_string(),
+            },
+            WikiSearchHit {
+                title: "Symphony No. 11 (Shostakovich)".to_string(),
+                snippet: "Symphony No. 11 in G minor, Op. 103, by Dmitri Shostakovich.".to_string(),
+            },
+        ];
+        assert!(select_best_wikipedia_hit(&bad_hits, &req).is_none());
+
+        let mut mixed_hits = bad_hits;
+        mixed_hits.push(WikiSearchHit {
+            title: "Symphony No. 11 (Haydn)".to_string(),
+            snippet: "Symphony No. 11 in E-flat major, Hoboken I/11, is a symphony by Joseph Haydn.".to_string(),
+        });
+        assert_eq!(
+            select_best_wikipedia_hit(&mixed_hits, &req).as_deref(),
+            Some("Symphony No. 11 (Haydn)")
+        );
+
+        // Post-fetch / stale-cache guard rejects Cor anglais, wrong symphony number, and wrong composer.
+        assert!(!is_valid_composition_article(
+            &req,
+            "Cor anglais",
+            Some("Double-reed woodwind instrument"),
+            "The cor anglais is a double-reed woodwind instrument in the oboe family."
+        ));
+        assert!(!is_valid_composition_article(
+            &req,
+            "Symphony No. 22 (Haydn)",
+            Some("Symphony by Joseph Haydn"),
+            "Symphony No. 22 in E-flat major by Joseph Haydn."
+        ));
+        assert!(!is_valid_composition_article(
+            &req,
+            "Symphony No. 11 (Shostakovich)",
+            Some("Symphony by Dmitri Shostakovich"),
+            "Symphony No. 11 in G minor by Dmitri Shostakovich."
+        ));
+        assert!(is_valid_composition_article(
+            &req,
+            "Symphony No. 11 (Haydn)",
+            Some("Symphony by Joseph Haydn"),
+            "Symphony No. 11 in E-flat major, Hoboken I/11, is a symphony by Joseph Haydn."
+        ));
+
+        // Instrument concertos / sonatas must still be accepted even if an instrument is mentioned.
+        let concerto_req = ContextLookupRequest {
+            title: "Oboe Concerto in C major, K. 314".to_string(),
+            composer: Some("Wolfgang Amadeus Mozart".to_string()),
+            catalog: Some("K. 314".to_string()),
+            ..req
+        };
+        assert!(is_valid_composition_article(
+            &concerto_req,
+            "Oboe Concerto (Mozart)",
+            Some("Concerto for oboe and orchestra by Wolfgang Amadeus Mozart"),
+            "The Oboe Concerto in C major, K. 314, was composed by Wolfgang Amadeus Mozart for the oboe, a woodwind instrument."
+        ));
     }
 }
