@@ -1,24 +1,31 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use futures_util::stream::{self, StreamExt};
 
 use aria_domain::{
-    AlbumManifest, ManifestTrack, MasterAlbumSummary, Playlist, RemotePlaylistManifest,
+    default_catalog_rules, default_field_mappings, AlbumManifest, ManifestTrack,
+    MasterAlbumSummary, MasterLibraryIndex, Playlist, RemotePlaylistManifest,
     RemotePlaylistSummary, RemotePlaylistTrack, RemoteSyncProgressEvent, RemoteSyncedItem,
-    RemoteTarget, ScannedTrack, UploadFailedItem, UploadProgressEvent,
+    RemoteTarget, ScannedTrack, UploadFailedItem, UploadProgressEvent, PORTABLE_INDEX_ART_DIR,
+    PORTABLE_INDEX_DIR, PORTABLE_INDEX_FILE_GZ, PORTABLE_INDEX_FILE_JSON,
 };
-use aria_library::manifest::{
-    build_album_manifest_with_path, build_master_album_summary,
-    build_master_library_index, build_master_playlist_index, build_remote_playlist_manifest,
-    build_remote_playlist_m3u8, compute_file_sha256, derive_album_relative_path,
-    derive_systematic_folder_name, deserialize_manifest, deserialize_master_index,
-    deserialize_master_playlist_index, deserialize_playlist_manifest, sanitize_path_segment,
-    serialize_manifest, serialize_master_index, serialize_master_playlist_index,
-    serialize_playlist_manifest,
+use aria_library::{
+    is_valid_portable_art_file_name,
+    manifest::{
+        build_album_manifest_with_path, build_master_album_summary, build_master_library_index,
+        build_master_playlist_index, build_remote_playlist_manifest, build_remote_playlist_m3u8,
+        compute_album_content_fingerprint, compute_bytes_sha256, compute_file_sha256,
+        derive_album_relative_path, derive_systematic_folder_name, deserialize_manifest,
+        deserialize_master_index, deserialize_master_playlist_index, deserialize_playlist_manifest,
+        effective_album_directory, sanitize_path_segment, serialize_manifest,
+        serialize_master_index, serialize_master_playlist_index, serialize_playlist_manifest,
+    },
+    map_portable_track_fields, parse_portable_index_bytes, validate_portable_relative_path,
 };
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::error::RemoteStorageError;
@@ -30,6 +37,10 @@ pub struct UploadOptions {
     pub compute_checksums: bool,
     pub current_target_usage_bytes: u64,
     pub library_roots: Vec<String>,
+    /// When true, `upload_album` skips reading/writing `aria-library-index.json`
+    /// and returns `UploadAlbumResult::master_summary` so a multi-album sync can
+    /// batch all master-index updates into a single write.
+    pub defer_master_index_update: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -40,6 +51,127 @@ pub struct UploadAlbumResult {
     pub already_synced_tracks: usize,
     #[serde(default)]
     pub metadata_updated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master_summary: Option<MasterAlbumSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_album_id: Option<String>,
+}
+
+/// Lightweight local-only precheck for an album, used to skip unchanged albums
+/// against `aria-library-index.json` without making any per-album remote requests.
+#[derive(Debug, Clone)]
+pub struct LocalAlbumPrecheck {
+    pub album_id: String,
+    pub relative_folder: String,
+    pub track_count: usize,
+    pub total_size_bytes: u64,
+    pub content_fingerprint: String,
+}
+
+/// Computes a local-only content fingerprint for an album matching `MasterAlbumSummary::content_fingerprint`.
+pub fn compute_local_album_precheck(
+    album_title: &str,
+    tracks: &[ScannedTrack],
+    library_roots: &[String],
+) -> Result<LocalAlbumPrecheck, RemoteStorageError> {
+    if tracks.is_empty() {
+        return Err(RemoteStorageError::ProviderError("No tracks in album".into()));
+    }
+
+    let artwork_path = tracks.iter().find_map(|t| {
+        t.album_art_path.as_ref().and_then(|p| {
+            if Path::new(p).is_file() {
+                Some(p.clone())
+            } else {
+                None
+            }
+        })
+    });
+    let artwork_file_name = artwork_path.as_ref().map(|_| "cover.jpg".to_string());
+    let album_relative_path = derive_album_relative_path(tracks, library_roots);
+
+    let mut manifest = build_album_manifest_with_path(
+        album_title,
+        tracks,
+        album_relative_path.clone(),
+        artwork_file_name,
+        false,
+    )
+    .map_err(RemoteStorageError::Io)?;
+
+    let relative_folder = album_relative_path.unwrap_or_else(|| derive_systematic_folder_name(&manifest));
+    manifest.album_path = Some(relative_folder.clone());
+
+    if let Some(ref art_path) = artwork_path {
+        if let Ok(art_bytes) = std::fs::read(art_path) {
+            manifest.artwork_checksum_sha256 = Some(compute_bytes_sha256(&art_bytes));
+        }
+    }
+
+    let total_size_bytes: u64 = manifest.tracks.iter().map(|t| t.file_size_bytes).sum();
+    let content_fingerprint = compute_album_content_fingerprint(&manifest);
+
+    Ok(LocalAlbumPrecheck {
+        album_id: manifest.album_id,
+        relative_folder,
+        track_count: manifest.tracks.len(),
+        total_size_bytes,
+        content_fingerprint,
+    })
+}
+
+/// Reads remote `aria-library-index.json` once, returning `Ok(None)` only on `NotFound`.
+pub async fn read_remote_master_index(
+    backend: &dyn RemoteStorageBackend,
+) -> Result<Option<MasterLibraryIndex>, RemoteStorageError> {
+    match backend.read_bytes("aria-library-index.json").await {
+        Ok(bytes) => {
+            let json = String::from_utf8_lossy(&bytes);
+            let index = deserialize_master_index(&json).map_err(|e| {
+                RemoteStorageError::Serialization(format!(
+                    "Failed to parse existing aria-library-index.json: {e}"
+                ))
+            })?;
+            Ok(Some(index))
+        }
+        Err(RemoteStorageError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Batch-upserts one or more `(MasterAlbumSummary, Option<superseded_album_id>)` entries into
+/// `aria-library-index.json` using a single read-modify-write cycle.
+/// Initializes an empty index only on `RemoteStorageError::NotFound`.
+pub async fn upsert_master_index_summaries(
+    backend: &dyn RemoteStorageBackend,
+    updates: &[(MasterAlbumSummary, Option<String>)],
+) -> Result<(), RemoteStorageError> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+
+    let mut master_index = match read_remote_master_index(backend).await? {
+        Some(existing) => existing,
+        None => build_master_library_index(Vec::new()),
+    };
+
+    for (summary, old_album_id) in updates {
+        let old_id = old_album_id.as_deref();
+        master_index.albums.retain(|a| {
+            a.album_id != summary.album_id
+                && old_id != Some(a.album_id.as_str())
+                && !a.relative_folder.eq_ignore_ascii_case(&summary.relative_folder)
+        });
+        master_index.albums.push(summary.clone());
+    }
+
+    master_index.updated_at = Utc::now().to_rfc3339();
+
+    let master_json = serialize_master_index(&master_index)
+        .map_err(|e| RemoteStorageError::Serialization(e.to_string()))?;
+    backend
+        .write_bytes("aria-library-index.json", master_json.as_bytes())
+        .await
 }
 
 /// Executes the full upload pipeline for an album to a remote target.
@@ -113,16 +245,28 @@ pub async fn upload_album(
         Err(_) => None,
     };
 
-    // 4. Check cover art: does it already exist on remote with identical content?
+    // 4. Check cover art: compare local SHA-256 against manifest checksum (avoiding remote cover download)
     let mut cover_needs_upload = artwork_path.is_some();
     let mut art_data_cache: Option<Vec<u8>> = None;
     if let Some(ref art_path) = artwork_path {
         if let Ok(art_data) = tokio::fs::read(art_path).await {
-            let remote_cover_path = format!("{relative_folder}/cover.jpg");
-            if existing_manifest.as_ref().and_then(|m| m.artwork_file_name.as_ref()).is_some() {
-                if let Ok(existing_bytes) = backend.read_bytes(&remote_cover_path).await {
-                    if existing_bytes == art_data {
-                        cover_needs_upload = false;
+            let local_art_sha256 = compute_bytes_sha256(&art_data);
+            manifest.artwork_checksum_sha256 = Some(local_art_sha256.clone());
+
+            if let Some(ref ex) = existing_manifest {
+                if ex.artwork_file_name.is_some() {
+                    if let Some(ref remote_sha) = ex.artwork_checksum_sha256 {
+                        if remote_sha.eq_ignore_ascii_case(&local_art_sha256) {
+                            cover_needs_upload = false;
+                        }
+                    } else {
+                        // Legacy manifest without artwork_checksum_sha256: fall back once to byte comparison
+                        let remote_cover_path = format!("{relative_folder}/cover.jpg");
+                        if let Ok(existing_bytes) = backend.read_bytes(&remote_cover_path).await {
+                            if existing_bytes == art_data {
+                                cover_needs_upload = false;
+                            }
+                        }
                     }
                 }
             }
@@ -271,6 +415,12 @@ pub async fn upload_album(
             });
         }
         let total_album_size = manifest.tracks.iter().map(|t| t.file_size_bytes).sum();
+        let mut backfilled_summary = build_master_album_summary(&manifest, &relative_folder);
+        if let Some(ref ex) = existing_manifest {
+            // Preserve the existing remote updated_at so mobile pull-sync does not re-fetch unchanged manifests
+            backfilled_summary.updated_at = Some(ex.updated_at.clone());
+        }
+        let superseded_album_id = existing_manifest.as_ref().map(|ex| ex.album_id.clone());
         synced_items.push(RemoteSyncedItem {
             item_id: manifest.album_id.clone(),
             remote_target_id: target.id.clone(),
@@ -278,7 +428,7 @@ pub async fn upload_album(
             remote_path: relative_folder,
             remote_file_id: None,
             size_bytes: total_album_size,
-            checksum: None,
+            checksum: backfilled_summary.content_fingerprint.clone(),
             sync_status: "synced".to_string(),
             last_synced_at: now,
         });
@@ -303,6 +453,8 @@ pub async fn upload_album(
             new_tracks_uploaded: 0,
             already_synced_tracks: tracks.len(),
             metadata_updated: false,
+            master_summary: Some(backfilled_summary),
+            superseded_album_id,
         });
     }
 
@@ -329,6 +481,8 @@ pub async fn upload_album(
             new_tracks_uploaded: 0,
             already_synced_tracks: 0,
             metadata_updated: false,
+            master_summary: None,
+            superseded_album_id: None,
         });
     }
 
@@ -377,7 +531,7 @@ pub async fn upload_album(
         completed_files += 1;
     }
 
-    // 9. Upload audio files (skipping unchanged tracks, recording failures without aborting)
+    // 9. Upload audio files (skipping unchanged tracks, uploading changed tracks concurrently)
     let mut synced_items = Vec::new();
     let mut failed_items = Vec::new();
     let mut successful_manifest_track_ids = HashSet::new();
@@ -387,99 +541,43 @@ pub async fn upload_album(
     let mut already_synced_tracks = 0usize;
     let now = Utc::now().to_rfc3339();
 
+    struct PendingTrackUpload {
+        idx: usize,
+        local_path: std::path::PathBuf,
+        remote_file_path: String,
+        relative_file_name: String,
+        track_id: String,
+        track_title: String,
+        track_path_str: String,
+        track_size: u64,
+        checksum: Option<String>,
+    }
+
+    let mut pending_uploads: Vec<PendingTrackUpload> = Vec::new();
+
     for (idx, (track, manifest_track)) in tracks.iter().zip(manifest.tracks.iter()).enumerate() {
-        let local_path = Path::new(&track.path);
         let remote_file_path = format!("{relative_folder}/{}", manifest_track.relative_file_name);
         let track_size = resolved_sizes[idx];
         let needs_upload = tracks_need_upload[idx];
 
-        let mut remote_file_id: Option<String> = None;
-
         if needs_upload {
-            emit_progress(
-                progress_tx.as_ref(),
-                target,
-                &manifest,
-                &manifest_track.relative_file_name,
-                0,
+            let track_title = track
+                .mapped_fields
+                .get("title")
+                .and_then(|t| t.first())
+                .cloned()
+                .unwrap_or_else(|| track.file_name.clone());
+            pending_uploads.push(PendingTrackUpload {
+                idx,
+                local_path: Path::new(&track.path).to_path_buf(),
+                remote_file_path,
+                relative_file_name: manifest_track.relative_file_name.clone(),
+                track_id: manifest_track.track_id.clone(),
+                track_title,
+                track_path_str: track.path.clone(),
                 track_size,
-                total_files,
-                completed_files,
-                total_bytes,
-                completed_bytes,
-                "uploading_track",
-            );
-
-            match backend.upload_file(local_path, &remote_file_path, None).await {
-                Ok(file_ref) => {
-                    remote_file_id = Some(file_ref.remote_id);
-                    completed_bytes += track_size;
-                    completed_files += 1;
-                    new_tracks_uploaded += 1;
-
-                    emit_progress(
-                        progress_tx.as_ref(),
-                        target,
-                        &manifest,
-                        &manifest_track.relative_file_name,
-                        track_size,
-                        track_size,
-                        total_files,
-                        completed_files,
-                        total_bytes,
-                        completed_bytes,
-                        "track_uploaded",
-                    );
-
-                    successful_manifest_track_ids.insert(manifest_track.track_id.clone());
-                    if let Some(ref track_match) = track_matches[idx] {
-                        replaced_existing_indices.insert(track_match.existing_index);
-                        if let Some(ref old_name) = track_match.old_relative_file_name {
-                            stale_remote_file_names.push(old_name.clone());
-                        }
-                    }
-                    synced_items.push(RemoteSyncedItem {
-                        item_id: manifest_track.track_id.clone(),
-                        remote_target_id: target.id.clone(),
-                        item_type: "track".to_string(),
-                        remote_path: remote_file_path,
-                        remote_file_id,
-                        size_bytes: track_size,
-                        checksum: manifest_track.audio_checksum_sha256.clone(),
-                        sync_status: "synced".to_string(),
-                        last_synced_at: now.clone(),
-                    });
-                }
-                Err(e) => {
-                    completed_files += 1;
-                    let title = track
-                        .mapped_fields
-                        .get("title")
-                        .and_then(|t| t.first())
-                        .cloned()
-                        .unwrap_or_else(|| track.file_name.clone());
-                    failed_items.push(UploadFailedItem {
-                        item_id: Some(manifest_track.track_id.clone()),
-                        title,
-                        path: track.path.clone(),
-                        error: e.to_string(),
-                    });
-
-                    emit_progress(
-                        progress_tx.as_ref(),
-                        target,
-                        &manifest,
-                        &manifest_track.relative_file_name,
-                        0,
-                        track_size,
-                        total_files,
-                        completed_files,
-                        total_bytes,
-                        completed_bytes,
-                        "track_failed",
-                    );
-                }
-            }
+                checksum: manifest_track.audio_checksum_sha256.clone(),
+            });
         } else {
             completed_bytes += track_size;
             completed_files += 1;
@@ -508,12 +606,135 @@ pub async fn upload_album(
                 remote_target_id: target.id.clone(),
                 item_type: "track".to_string(),
                 remote_path: remote_file_path,
-                remote_file_id,
+                remote_file_id: None,
                 size_bytes: track_size,
                 checksum: manifest_track.audio_checksum_sha256.clone(),
                 sync_status: "synced".to_string(),
                 last_synced_at: now.clone(),
             });
+        }
+    }
+
+    if !pending_uploads.is_empty() {
+        const TRACK_UPLOAD_CONCURRENCY: usize = 3;
+        let completed_files_atomic = Arc::new(AtomicUsize::new(completed_files));
+        let completed_bytes_atomic = Arc::new(AtomicU64::new(completed_bytes));
+
+        let mut upload_outcomes: Vec<(
+            usize,
+            PendingTrackUpload,
+            Result<crate::types::RemoteFileRef, RemoteStorageError>,
+        )> = stream::iter(pending_uploads)
+            .map(|job| {
+                let backend = backend.clone();
+                let progress_tx = progress_tx.clone();
+                let target_clone = target.clone();
+                let manifest_clone = manifest.clone();
+                let completed_files_atomic = completed_files_atomic.clone();
+                let completed_bytes_atomic = completed_bytes_atomic.clone();
+
+                async move {
+                    emit_progress(
+                        progress_tx.as_ref(),
+                        &target_clone,
+                        &manifest_clone,
+                        &job.relative_file_name,
+                        0,
+                        job.track_size,
+                        total_files,
+                        completed_files_atomic.load(Ordering::Relaxed),
+                        total_bytes,
+                        completed_bytes_atomic.load(Ordering::Relaxed),
+                        "uploading_track",
+                    );
+
+                    let res = backend
+                        .upload_file(&job.local_path, &job.remote_file_path, None)
+                        .await;
+
+                    match &res {
+                        Ok(_) => {
+                            let new_bytes = completed_bytes_atomic
+                                .fetch_add(job.track_size, Ordering::Relaxed)
+                                + job.track_size;
+                            let new_files =
+                                completed_files_atomic.fetch_add(1, Ordering::Relaxed) + 1;
+                            emit_progress(
+                                progress_tx.as_ref(),
+                                &target_clone,
+                                &manifest_clone,
+                                &job.relative_file_name,
+                                job.track_size,
+                                job.track_size,
+                                total_files,
+                                new_files,
+                                total_bytes,
+                                new_bytes,
+                                "track_uploaded",
+                            );
+                        }
+                        Err(_) => {
+                            let new_files =
+                                completed_files_atomic.fetch_add(1, Ordering::Relaxed) + 1;
+                            emit_progress(
+                                progress_tx.as_ref(),
+                                &target_clone,
+                                &manifest_clone,
+                                &job.relative_file_name,
+                                0,
+                                job.track_size,
+                                total_files,
+                                new_files,
+                                total_bytes,
+                                completed_bytes_atomic.load(Ordering::Relaxed),
+                                "track_failed",
+                            );
+                        }
+                    }
+
+                    (job.idx, job, res)
+                }
+            })
+            .buffer_unordered(TRACK_UPLOAD_CONCURRENCY)
+            .collect()
+            .await;
+
+        completed_files = completed_files_atomic.load(Ordering::Relaxed);
+        completed_bytes = completed_bytes_atomic.load(Ordering::Relaxed);
+        upload_outcomes.sort_by_key(|(idx, _, _)| *idx);
+
+        for (idx, job, outcome) in upload_outcomes {
+            match outcome {
+                Ok(file_ref) => {
+                    new_tracks_uploaded += 1;
+                    successful_manifest_track_ids.insert(job.track_id.clone());
+                    if let Some(ref track_match) = track_matches[idx] {
+                        replaced_existing_indices.insert(track_match.existing_index);
+                        if let Some(ref old_name) = track_match.old_relative_file_name {
+                            stale_remote_file_names.push(old_name.clone());
+                        }
+                    }
+                    synced_items.push(RemoteSyncedItem {
+                        item_id: job.track_id,
+                        remote_target_id: target.id.clone(),
+                        item_type: "track".to_string(),
+                        remote_path: job.remote_file_path,
+                        remote_file_id: Some(file_ref.remote_id),
+                        size_bytes: job.track_size,
+                        checksum: job.checksum,
+                        sync_status: "synced".to_string(),
+                        last_synced_at: now.clone(),
+                    });
+                }
+                Err(e) => {
+                    failed_items.push(UploadFailedItem {
+                        item_id: Some(job.track_id),
+                        title: job.track_title,
+                        path: job.track_path_str,
+                        error: e.to_string(),
+                    });
+                }
+            }
         }
     }
 
@@ -568,6 +789,9 @@ pub async fn upload_album(
 
             if manifest.artwork_file_name.is_none() {
                 manifest.artwork_file_name = ex.artwork_file_name.clone();
+                if manifest.artwork_checksum_sha256.is_none() {
+                    manifest.artwork_checksum_sha256 = ex.artwork_checksum_sha256.clone();
+                }
             }
 
             // Recompute album-level credits from the merged track set so tag corrections
@@ -613,6 +837,9 @@ pub async fn upload_album(
     }
 
     let mut metadata_updated = false;
+    let mut returned_master_summary: Option<MasterAlbumSummary> = None;
+    let superseded_album_id = existing_manifest.as_ref().map(|ex| ex.album_id.clone());
+
     if should_update_manifest {
         emit_progress(
             progress_tx.as_ref(),
@@ -644,60 +871,61 @@ pub async fn upload_album(
             }
         }
 
-        emit_progress(
-            progress_tx.as_ref(),
-            target,
-            &manifest,
-            "aria-library-index.json",
-            0,
-            0,
-            total_files,
-            completed_files,
-            total_bytes,
-            completed_bytes,
-            "updating_master_index",
-        );
-        let mut master_index = match backend.read_bytes("aria-library-index.json").await {
-            Ok(bytes) => {
-                let json = String::from_utf8_lossy(&bytes);
-                deserialize_master_index(&json).map_err(|e| {
-                    RemoteStorageError::Serialization(format!(
-                        "Failed to parse existing aria-library-index.json: {e}"
-                    ))
-                })?
-            }
-            Err(RemoteStorageError::NotFound(_)) => build_master_library_index(Vec::new()),
-            Err(e) => return Err(e),
-        };
-
         let summary = build_master_album_summary(&manifest, &relative_folder);
-        let old_album_id = existing_manifest.as_ref().map(|ex| ex.album_id.as_str());
-        master_index.albums.retain(|a| {
-            a.album_id != manifest.album_id
-                && old_album_id != Some(a.album_id.as_str())
-                && !a.relative_folder.eq_ignore_ascii_case(&relative_folder)
-        });
-        master_index.albums.push(summary);
-        master_index.updated_at = now.clone();
+        if options.defer_master_index_update {
+            returned_master_summary = Some(summary);
+        } else {
+            emit_progress(
+                progress_tx.as_ref(),
+                target,
+                &manifest,
+                "aria-library-index.json",
+                0,
+                0,
+                total_files,
+                completed_files,
+                total_bytes,
+                completed_bytes,
+                "updating_master_index",
+            );
+            // Propagate read/parse errors before overwriting to protect index integrity
+            let mut master_index = match read_remote_master_index(backend.as_ref()).await? {
+                Some(existing) => existing,
+                None => build_master_library_index(Vec::new()),
+            };
+            let old_album_id = superseded_album_id.as_deref();
+            master_index.albums.retain(|a| {
+                a.album_id != summary.album_id
+                    && old_album_id != Some(a.album_id.as_str())
+                    && !a.relative_folder.eq_ignore_ascii_case(&relative_folder)
+            });
+            master_index.albums.push(summary.clone());
+            master_index.updated_at = now.clone();
 
-        if let Ok(master_json) = serialize_master_index(&master_index) {
-            if let Err(e) = backend
-                .write_bytes("aria-library-index.json", master_json.as_bytes())
-                .await
-            {
-                failed_items.push(UploadFailedItem {
-                    item_id: None,
-                    title: "Master Library Index".to_string(),
-                    path: "aria-library-index.json".to_string(),
-                    error: format!("Failed to update master index: {e}"),
-                });
+            if let Ok(master_json) = serialize_master_index(&master_index) {
+                if let Err(e) = backend
+                    .write_bytes("aria-library-index.json", master_json.as_bytes())
+                    .await
+                {
+                    failed_items.push(UploadFailedItem {
+                        item_id: None,
+                        title: "Master Library Index".to_string(),
+                        path: "aria-library-index.json".to_string(),
+                        error: format!("Failed to update master index: {e}"),
+                    });
+                }
             }
+            returned_master_summary = Some(summary);
         }
     }
 
     // 11. Create album synced item if any tracks exist remotely
     if any_tracks_remotely {
         let total_album_size = manifest.tracks.iter().map(|t| t.file_size_bytes).sum();
+        let album_fp = returned_master_summary
+            .as_ref()
+            .and_then(|s| s.content_fingerprint.clone())
+            .or_else(|| Some(compute_album_content_fingerprint(&manifest)));
         synced_items.push(RemoteSyncedItem {
             item_id: manifest.album_id.clone(),
             remote_target_id: target.id.clone(),
@@ -705,7 +933,7 @@ pub async fn upload_album(
             remote_path: relative_folder,
             remote_file_id: None,
             size_bytes: total_album_size,
-            checksum: None,
+            checksum: album_fp,
             sync_status: "synced".to_string(),
             last_synced_at: now,
         });
@@ -731,6 +959,8 @@ pub async fn upload_album(
         new_tracks_uploaded,
         already_synced_tracks,
         metadata_updated,
+        master_summary: returned_master_summary,
+        superseded_album_id,
     })
 }
 
@@ -1148,12 +1378,27 @@ pub async fn sync_remote_library(
     existing_album_sync_times: &HashMap<String, String>,
     progress_tx: Option<broadcast::Sender<RemoteSyncProgressEvent>>,
 ) -> Result<SyncRemoteResult, RemoteStorageError> {
-    // 1. Read master library index from remote target root
+    // 1. Read master library index from remote target root, falling back to a portable
+    // per-directory index (_aria_index/index.json.gz or _aria_index/index.json) if absent.
     let index_bytes = match backend.read_bytes("aria-library-index.json").await {
         Ok(bytes) => bytes,
         Err(RemoteStorageError::NotFound(_)) => {
+            if let Some(portable_result) = try_sync_remote_portable_index(
+                backend,
+                target,
+                artwork_cache_dir,
+                existing_remote_track_ids,
+                existing_remote_album_folders,
+                target_last_synced_at,
+                progress_tx,
+            )
+            .await?
+            {
+                return Ok(portable_result);
+            }
+
             tracing::info!(
-                "No aria-library-index.json found on target '{}', target has no uploaded library yet.",
+                "No aria-library-index.json or _aria_index found on target '{}', target has no uploaded library yet.",
                 target.name
             );
             return Ok(SyncRemoteResult {
@@ -1475,6 +1720,314 @@ pub async fn sync_remote_library(
         new_tracks_count,
         master_index_updated_at: Some(master_index.updated_at),
     })
+}
+
+fn portable_remote_hash_id(prefix: &str, target_id: &str, relative_key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(target_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(relative_key.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(prefix.len() + 16);
+    out.push_str(prefix);
+    for b in digest.iter().take(8) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Fallback remote library sync reading `<remote-root>/_aria_index/index.json.gz`
+/// (or plain `index.json`) and `<remote-root>/_aria_index/art/<hash>.<ext>`.
+/// Allows folders scanned locally on desktop and uploaded via Google Drive / rclone / SMB / WebDAV
+/// to be streamed directly as `remote://` tracks on Android, Android Auto, and desktop.
+async fn try_sync_remote_portable_index(
+    backend: Arc<dyn RemoteStorageBackend>,
+    target: &RemoteTarget,
+    artwork_cache_dir: &Path,
+    existing_remote_track_ids: &HashSet<String>,
+    existing_remote_album_folders: &HashSet<String>,
+    target_last_synced_at: Option<&str>,
+    progress_tx: Option<broadcast::Sender<RemoteSyncProgressEvent>>,
+) -> Result<Option<SyncRemoteResult>, RemoteStorageError> {
+    let gz_remote_path = format!("{PORTABLE_INDEX_DIR}/{PORTABLE_INDEX_FILE_GZ}");
+    let json_remote_path = format!("{PORTABLE_INDEX_DIR}/{PORTABLE_INDEX_FILE_JSON}");
+
+    let (index_bytes, is_gzip, source_label) = match backend.read_bytes(&gz_remote_path).await {
+        Ok(bytes) => (bytes, true, gz_remote_path),
+        Err(RemoteStorageError::NotFound(_)) => match backend.read_bytes(&json_remote_path).await {
+            Ok(bytes) => (bytes, false, json_remote_path),
+            Err(RemoteStorageError::NotFound(_)) => return Ok(None),
+            Err(err) => return Err(err),
+        },
+        Err(err) => return Err(err),
+    };
+
+    let portable_index = parse_portable_index_bytes(&index_bytes, is_gzip, &source_label)
+        .map_err(|e| RemoteStorageError::Serialization(e.to_string()))?;
+
+    let mut validated_entries = Vec::with_capacity(portable_index.tracks.len());
+    let mut valid_remote_folders: HashSet<String> = HashSet::new();
+    let mut unique_art_files: Vec<String> = Vec::new();
+    let mut seen_art_files: HashSet<String> = HashSet::new();
+
+    for entry in portable_index.tracks {
+        let rel_path = match validate_portable_relative_path(&entry.relative_path) {
+            Ok(valid) => valid,
+            Err(err) => {
+                tracing::warn!(
+                    "Skipping invalid portable index entry '{}' on target '{}': {err}",
+                    entry.relative_path,
+                    target.name
+                );
+                continue;
+            }
+        };
+
+        if let Some((parent_folder, _)) = rel_path.rsplit_once('/') {
+            valid_remote_folders.insert(parent_folder.to_string());
+        } else {
+            valid_remote_folders.insert(rel_path.clone());
+        }
+
+        let album_dir = effective_album_directory(&rel_path);
+        if !album_dir.is_empty() {
+            valid_remote_folders.insert(album_dir.clone());
+        }
+
+        let valid_art_file = entry
+            .art_file
+            .as_deref()
+            .filter(|name| is_valid_portable_art_file_name(name))
+            .map(str::to_string);
+        if let Some(ref art_name) = valid_art_file {
+            if seen_art_files.insert(art_name.clone()) {
+                unique_art_files.push(art_name.clone());
+            }
+        }
+
+        validated_entries.push((rel_path, album_dir, valid_art_file, entry));
+    }
+
+    let portable_art_cache_dir = artwork_cache_dir.join("portable");
+    let _ = tokio::fs::create_dir_all(&portable_art_cache_dir).await;
+
+    let missing_art_files: Vec<String> = unique_art_files
+        .iter()
+        .filter(|art_name| {
+            let local_file = portable_art_cache_dir.join(art_name);
+            !std::fs::metadata(&local_file)
+                .ok()
+                .is_some_and(|meta| meta.is_file() && meta.len() > 0)
+        })
+        .cloned()
+        .collect();
+
+    // Early exit if the portable index timestamp matches our last sync, tracks for this target
+    // already exist locally, and all referenced deduplicated artwork is cached.
+    if let Some(last_sync) = target_last_synced_at {
+        if last_sync == portable_index.generated_at
+            && !existing_remote_album_folders.is_empty()
+            && missing_art_files.is_empty()
+        {
+            tracing::info!(
+                "Target '{}' portable index unchanged and all artwork cached, early exiting.",
+                target.name
+            );
+            let total_art = unique_art_files.len();
+            if let Some(ref tx) = progress_tx {
+                let _ = tx.send(RemoteSyncProgressEvent {
+                    target_id: target.id.clone(),
+                    target_name: target.name.clone(),
+                    current_album: String::new(),
+                    completed_albums: total_art,
+                    total_albums: total_art,
+                    status: "completed".to_string(),
+                });
+            }
+            return Ok(Some(SyncRemoteResult {
+                target_id: target.id.clone(),
+                target_name: target.name.clone(),
+                synced_tracks: Vec::new(),
+                synced_items: Vec::new(),
+                valid_remote_folders,
+                new_albums_count: 0,
+                new_tracks_count: 0,
+                master_index_updated_at: Some(portable_index.generated_at),
+            }));
+        }
+    }
+
+    // Download only missing unique artwork files from _aria_index/art/
+    let total_art_count = unique_art_files.len();
+    let already_cached_art = total_art_count.saturating_sub(missing_art_files.len());
+    let completed_art = Arc::new(AtomicUsize::new(already_cached_art));
+    const ART_CONCURRENCY_LIMIT: usize = 4;
+
+    if !missing_art_files.is_empty() {
+        let _downloaded: Vec<()> = stream::iter(missing_art_files)
+            .map(|art_name| {
+                let backend = backend.clone();
+                let cache_dir = portable_art_cache_dir.clone();
+                let target_id = target.id.clone();
+                let target_name = target.name.clone();
+                let progress_tx = progress_tx.clone();
+                let completed_art = completed_art.clone();
+
+                async move {
+                    let remote_art_path = format!("{PORTABLE_INDEX_DIR}/{PORTABLE_INDEX_ART_DIR}/{art_name}");
+                    if let Ok(art_bytes) = backend.read_bytes(&remote_art_path).await {
+                        if !art_bytes.is_empty() {
+                            let dest_path = cache_dir.join(&art_name);
+                            let tmp_path = cache_dir.join(format!(
+                                "{art_name}.tmp.{}",
+                                std::process::id()
+                            ));
+                            if tokio::fs::write(&tmp_path, &art_bytes).await.is_ok()
+                                && tokio::fs::rename(&tmp_path, &dest_path).await.is_err()
+                            {
+                                let _ = tokio::fs::remove_file(&tmp_path).await;
+                                let _ = tokio::fs::write(&dest_path, &art_bytes).await;
+                            }
+                        }
+                    }
+
+                    let done = completed_art.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Some(ref tx) = progress_tx {
+                        let _ = tx.send(RemoteSyncProgressEvent {
+                            target_id,
+                            target_name,
+                            current_album: format!("Syncing cover art ({done}/{total_art_count})"),
+                            completed_albums: done,
+                            total_albums: total_art_count,
+                            status: "reading_manifest".to_string(),
+                        });
+                    }
+                }
+            })
+            .buffer_unordered(ART_CONCURRENCY_LIMIT)
+            .collect()
+            .await;
+    }
+
+    let default_mappings = default_field_mappings();
+    let default_rules = default_catalog_rules();
+    let now = Utc::now().to_rfc3339();
+
+    let mut synced_tracks = Vec::with_capacity(validated_entries.len());
+    let mut synced_items = Vec::with_capacity(validated_entries.len());
+    let mut album_totals: HashMap<String, (u64, bool)> = HashMap::new();
+    let mut new_tracks_count = 0usize;
+
+    for (rel_path, album_dir, valid_art_file, entry) in validated_entries {
+        let track_id = portable_remote_hash_id("pidx_", &target.id, &rel_path);
+        let is_new = !existing_remote_track_ids.contains(&track_id);
+        if is_new {
+            new_tracks_count += 1;
+        }
+
+        let mut mapped_fields = map_portable_track_fields(
+            &entry.raw_tags,
+            &entry.audio.format,
+            &default_mappings,
+            &default_rules,
+        );
+        if !album_dir.is_empty() {
+            mapped_fields.insert("album_path".to_string(), vec![album_dir.clone()]);
+        }
+
+        let local_art_path = valid_art_file.and_then(|art_name| {
+            let candidate = portable_art_cache_dir.join(&art_name);
+            std::fs::metadata(&candidate)
+                .ok()
+                .is_some_and(|meta| meta.is_file() && meta.len() > 0)
+                .then(|| candidate.to_string_lossy().into_owned())
+        });
+
+        let file_name = if entry.file_name.trim().is_empty() {
+            rel_path
+                .rsplit_once('/')
+                .map(|(_, f)| f.to_string())
+                .unwrap_or_else(|| rel_path.clone())
+        } else {
+            entry.file_name
+        };
+
+        let track_size = entry.file_size_bytes.unwrap_or(0);
+        let album_key = if album_dir.is_empty() {
+            rel_path.clone()
+        } else {
+            album_dir.clone()
+        };
+        let album_entry = album_totals.entry(album_key).or_insert((0, false));
+        album_entry.0 = album_entry.0.saturating_add(track_size);
+        if is_new {
+            album_entry.1 = true;
+        }
+
+        synced_tracks.push(ScannedTrack {
+            id: track_id.clone(),
+            path: format!("remote://{}/{rel_path}", target.id),
+            file_name,
+            album_art_path: local_art_path,
+            audio: entry.audio,
+            raw_tags: entry.raw_tags,
+            mapped_fields,
+        });
+
+        synced_items.push(RemoteSyncedItem {
+            item_id: track_id,
+            remote_target_id: target.id.clone(),
+            item_type: "track".to_string(),
+            remote_path: rel_path,
+            remote_file_id: None,
+            size_bytes: track_size,
+            checksum: None,
+            sync_status: "synced".to_string(),
+            last_synced_at: now.clone(),
+        });
+    }
+
+    let mut new_albums_count = 0usize;
+    for (album_folder, (total_size_bytes, has_new)) in album_totals {
+        if has_new {
+            new_albums_count += 1;
+        }
+        let album_id = portable_remote_hash_id("palb_", &target.id, &album_folder);
+        synced_items.push(RemoteSyncedItem {
+            item_id: album_id,
+            remote_target_id: target.id.clone(),
+            item_type: "album".to_string(),
+            remote_path: album_folder,
+            remote_file_id: None,
+            size_bytes: total_size_bytes,
+            checksum: None,
+            sync_status: "synced".to_string(),
+            last_synced_at: now.clone(),
+        });
+    }
+
+    if let Some(ref tx) = progress_tx {
+        let _ = tx.send(RemoteSyncProgressEvent {
+            target_id: target.id.clone(),
+            target_name: target.name.clone(),
+            current_album: "Processing tracks...".to_string(),
+            completed_albums: total_art_count,
+            total_albums: total_art_count,
+            status: "albums_fetched".to_string(),
+        });
+    }
+
+    Ok(Some(SyncRemoteResult {
+        target_id: target.id.clone(),
+        target_name: target.name.clone(),
+        synced_tracks,
+        synced_items,
+        valid_remote_folders,
+        new_albums_count,
+        new_tracks_count,
+        master_index_updated_at: Some(portable_index.generated_at),
+    }))
 }
 
 /// Discovers and synchronizes remote playlists from a target.

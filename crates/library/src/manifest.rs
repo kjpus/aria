@@ -425,9 +425,90 @@ pub fn build_album_manifest_with_path(
         catalog_numbers,
         year,
         artwork_file_name,
+        artwork_checksum_sha256: None,
         updated_at: Utc::now().to_rfc3339(),
         tracks: manifest_tracks,
     })
+}
+
+/// Computes lowercase hex SHA-256 of an in-memory byte slice (e.g., album cover artwork).
+pub fn compute_bytes_sha256(bytes: &[u8]) -> String {
+    let hash = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in hash {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Computes a deterministic SHA-256 content fingerprint for an album manifest covering
+/// album identity/metadata, cover artwork checksum, and every track's filename, size,
+/// audio properties, raw tags, and mapped fields.
+pub fn compute_album_content_fingerprint(manifest: &AlbumManifest) -> String {
+    let mut hasher = Sha256::new();
+    let feed_str = |h: &mut Sha256, s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    let feed_opt = |h: &mut Sha256, opt: Option<&str>| match opt {
+        Some(v) => {
+            h.update([1u8]);
+            feed_str(h, v);
+        }
+        None => h.update([0u8]),
+    };
+
+    hasher.update(b"aria-album-fp-v1\0");
+    feed_str(&mut hasher, &manifest.album_id);
+    feed_str(&mut hasher, &manifest.title);
+    feed_opt(&mut hasher, manifest.album_path.as_deref());
+    feed_opt(&mut hasher, manifest.artwork_file_name.as_deref());
+    feed_opt(&mut hasher, manifest.artwork_checksum_sha256.as_deref());
+
+    let mut ordered_tracks: Vec<&ManifestTrack> = manifest.tracks.iter().collect();
+    ordered_tracks.sort_by(|a, b| {
+        a.relative_file_name
+            .cmp(&b.relative_file_name)
+            .then_with(|| a.track_id.cmp(&b.track_id))
+    });
+
+    hasher.update((ordered_tracks.len() as u64).to_le_bytes());
+    for t in ordered_tracks {
+        feed_str(&mut hasher, &t.track_id);
+        feed_str(&mut hasher, &t.relative_file_name);
+        hasher.update(t.file_size_bytes.to_le_bytes());
+        feed_str(&mut hasher, &t.audio.format);
+        hasher.update(t.audio.duration_ms.to_le_bytes());
+        hasher.update(t.audio.sample_rate.unwrap_or(0).to_le_bytes());
+        hasher.update([t.audio.bit_depth.unwrap_or(0), t.audio.channels.unwrap_or(0)]);
+
+        hasher.update((t.mapped_fields.len() as u64).to_le_bytes());
+        for (k, vals) in &t.mapped_fields {
+            feed_str(&mut hasher, k);
+            hasher.update((vals.len() as u64).to_le_bytes());
+            for v in vals {
+                feed_str(&mut hasher, v);
+            }
+        }
+
+        hasher.update((t.raw_tags.len() as u64).to_le_bytes());
+        for (k, vals) in &t.raw_tags {
+            feed_str(&mut hasher, k);
+            hasher.update((vals.len() as u64).to_le_bytes());
+            for v in vals {
+                feed_str(&mut hasher, v);
+            }
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
 }
 
 /// Builds a systematic audio file name: e.g., "1-01 - Title.flac" or "01 - Title.flac".
@@ -497,6 +578,7 @@ pub fn build_master_album_summary(manifest: &AlbumManifest, relative_folder: &st
         total_duration_ms,
         total_size_bytes,
         updated_at: Some(manifest.updated_at.clone()),
+        content_fingerprint: Some(compute_album_content_fingerprint(manifest)),
     }
 }
 
@@ -795,6 +877,7 @@ mod tests {
             catalog_numbers: vec![],
             year: Some("1993".into()),
             artwork_file_name: None,
+            artwork_checksum_sha256: None,
             updated_at: "2026-10-30T00:00:00Z".into(),
             tracks: vec![],
         };
@@ -811,6 +894,7 @@ mod tests {
             catalog_numbers: vec![],
             year: Some("1981".into()),
             artwork_file_name: None,
+            artwork_checksum_sha256: None,
             updated_at: "2026-10-30T00:00:00Z".into(),
             tracks: vec![],
         };

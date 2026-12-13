@@ -295,8 +295,15 @@ impl LibraryService {
         state.clone()
     }
 
-    pub async fn merge_remote_tracks(&self, remote_tracks: Vec<ScannedTrack>) -> LibrarySnapshot {
+    pub async fn merge_remote_tracks(
+        &self,
+        mut remote_tracks: Vec<ScannedTrack>,
+    ) -> LibrarySnapshot {
         let mut state = self.state.write().await;
+
+        let mappings = state.field_mappings.clone();
+        let catalog_rules = compile_catalog_rules(&state.catalog_rules);
+        remap_tracks_preserving_synthetic_fields(&mut remote_tracks, &mappings, &catalog_rules);
 
         // For any remote album folders being refreshed, prune superseded remote track IDs
         // (e.g. tracks whose title/composer/album changed on another device).
@@ -366,10 +373,12 @@ impl LibraryService {
         let mut removed_ids = Vec::new();
         state.tracks.retain(|t| {
             if let Some(rel) = t.path.strip_prefix(&prefix) {
-                if let Some((folder, _)) = rel.rsplit_once('/') {
-                    if valid_folders.contains(folder) {
-                        return true;
-                    }
+                let folder_key = match rel.rsplit_once('/') {
+                    Some((folder, _)) => folder,
+                    None => rel,
+                };
+                if valid_folders.contains(folder_key) {
+                    return true;
                 }
                 removed_ids.push(t.id.clone());
                 false

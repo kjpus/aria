@@ -17,8 +17,9 @@ pub use prefetcher::{PlaybackPrefetcher, PrefetchCandidate, PrefetchCommand, Pat
 
 pub use factory::{create_backend_for_target, FilesystemConfig, GoogleDriveStoredConfig};
 pub use pipeline::{
-    sync_remote_library, sync_remote_playlists, upload_album, upload_playlist, SyncRemoteResult,
-    UploadAlbumResult, UploadOptions,
+    compute_local_album_precheck, read_remote_master_index, sync_remote_library,
+    sync_remote_playlists, upload_album, upload_playlist, upsert_master_index_summaries,
+    LocalAlbumPrecheck, SyncRemoteResult, UploadAlbumResult, UploadOptions,
 };
 
 pub use backends::{

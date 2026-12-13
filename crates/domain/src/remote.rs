@@ -84,6 +84,8 @@ pub struct AlbumManifest {
     pub catalog_numbers: Vec<String>,
     pub year: Option<String>,
     pub artwork_file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork_checksum_sha256: Option<String>,
     pub updated_at: String,
     pub tracks: Vec<ManifestTrack>,
 }
@@ -111,6 +113,8 @@ pub struct MasterAlbumSummary {
     pub total_size_bytes: u64,
     #[serde(default)]
     pub updated_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

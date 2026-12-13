@@ -42,6 +42,7 @@ Each `LibraryRoot` has a `mode` (`LocalScan` or `PortableIndex`), a configurable
 - **Local remapping:** The portable index stores `raw_tags` and audio properties so each machine applies its own per-format field mappings and catalog rules in memory.
 - **Auto-export & read-only protection:** When `export_index` is enabled on a `LocalScan` root, full scans, per-root rescans, tag edits, field exports, and album rescans automatically refresh `_aria_index/index.json.gz` (failing gracefully with a diagnostic warning if the directory is read-only). `PortableIndex` roots are treated as read-only for in-place tag edits and file rescans, and never crawl remote audio files during **Rescan all** or **Refresh index**.
 - **Adding indexed directories:** When adding a directory in `Settings -> Library`, Aria probes for `_aria_index/index.json.gz` (or `index.json`) and offers to import it directly in `PortableIndex` mode without scanning audio files. Removing a directory immediately prunes tracks belonging exclusively to that root while preserving other roots and `remote://` tracks.
+- **Unified mobile / remote streaming:** Remote storage targets (`Google Drive`, `WebDAV`, `SMB`, `Filesystem`) also read `_aria_index/index.json.gz` and `_aria_index/art/` as a fallback when `aria-library-index.json` is not present, turning the same uploaded folder into cached `remote://` tracks for Android, Android Auto, and desktop (see [REMOTE_STORAGE.md](./REMOTE_STORAGE.md)).
 
 `LibrarySnapshot` stores:
 

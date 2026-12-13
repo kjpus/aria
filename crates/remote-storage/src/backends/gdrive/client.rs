@@ -552,12 +552,12 @@ impl GoogleDriveBackend {
         Ok(final_root_id)
     }
 
-    /// Resolves a folder ID within a parent folder, creating it if it does not exist.
-    async fn resolve_child_folder(
+    /// Searches for an existing child folder ID within `parent_id` without creating one.
+    async fn find_child_folder(
         &self,
         parent_id: &str,
         folder_name: &str,
-    ) -> Result<String, RemoteStorageError> {
+    ) -> Result<Option<String>, RemoteStorageError> {
         let query = format!(
             "name = '{}' and '{}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
             escape_drive_query_string(folder_name),
@@ -583,7 +583,7 @@ impl GoogleDriveBackend {
             .map_err(|e| RemoteStorageError::Serialization(e.to_string()))?;
 
         if list.files.len() == 1 {
-            return Ok(list.files[0].id.clone());
+            return Ok(Some(list.files[0].id.clone()));
         }
 
         if list.files.len() > 1 {
@@ -607,15 +607,15 @@ impl GoogleDriveBackend {
                 {
                     if let Ok(c_list) = c_res.json::<DriveFileList>().await {
                         if !c_list.files.is_empty() {
-                            return Ok(cand.id.clone());
+                            return Ok(Some(cand.id.clone()));
                         }
                     }
                 }
             }
-            return Ok(list.files[0].id.clone());
+            return Ok(Some(list.files[0].id.clone()));
         }
 
-        // Fallback: Check parent folder listing before creating a duplicate folder
+        // Fallback: Check parent folder listing for exact name match
         let parent_query = format!(
             "'{}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
             escape_drive_query_string(parent_id)
@@ -634,9 +634,67 @@ impl GoogleDriveBackend {
         {
             if let Ok(parent_list) = parent_res.json::<DriveFileList>().await {
                 if let Some(entry) = parent_list.files.into_iter().find(|f| f.name == folder_name) {
-                    return Ok(entry.id);
+                    return Ok(Some(entry.id));
                 }
             }
+        }
+
+        Ok(None)
+    }
+
+    /// Resolves an existing directory path relative to the target root without creating missing folders.
+    async fn find_existing_directory(
+        &self,
+        path: &str,
+    ) -> Result<Option<String>, RemoteStorageError> {
+        let normalized = path.trim_matches(['/', '\\']);
+        if normalized.is_empty() {
+            return Ok(Some(self.get_or_create_root_folder().await?));
+        }
+
+        if let Some(id) = self.get_cached_folder(normalized).await {
+            return Ok(Some(id));
+        }
+
+        let mut current_id = self.get_or_create_root_folder().await?;
+        let segments: Vec<&str> = normalized
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let mut accumulated_path = String::new();
+        for segment in segments {
+            if !accumulated_path.is_empty() {
+                accumulated_path.push('/');
+            }
+            accumulated_path.push_str(segment);
+
+            if let Some(id) = self.get_cached_folder(&accumulated_path).await {
+                current_id = id;
+                continue;
+            }
+
+            match self.find_child_folder(&current_id, segment).await? {
+                Some(found_id) => {
+                    self.set_cached_folder(&accumulated_path, &found_id).await;
+                    current_id = found_id;
+                }
+                None => return Ok(None),
+            }
+        }
+
+        self.set_cached_folder(normalized, &current_id).await;
+        Ok(Some(current_id))
+    }
+
+    /// Resolves a folder ID within a parent folder, creating it if it does not exist.
+    async fn resolve_child_folder(
+        &self,
+        parent_id: &str,
+        folder_name: &str,
+    ) -> Result<String, RemoteStorageError> {
+        if let Some(existing_id) = self.find_child_folder(parent_id, folder_name).await? {
+            return Ok(existing_id);
         }
 
         // Create the child folder
@@ -1299,15 +1357,21 @@ impl RemoteStorageBackend for GoogleDriveBackend {
 
     async fn read_bytes(&self, remote_path: &str) -> Result<Vec<u8>, RemoteStorageError> {
         let (dir_part, file_name) = Self::split_path(remote_path);
+        let is_portable_index_path = remote_path
+            .trim_start_matches(['/', '\\'])
+            .starts_with(aria_domain::PORTABLE_INDEX_DIR);
         let parent_result = match dir_part {
-            Some(dir) => self.ensure_directory(dir).await,
-            None => self.get_or_create_root_folder().await,
+            Some(dir) => self.find_existing_directory(dir).await,
+            None => self.get_or_create_root_folder().await.map(Some),
         };
 
         let file_id = match parent_result {
-            Ok(parent_id) => {
+            Ok(Some(parent_id)) => {
                 match self.find_file_in_parent(&parent_id, file_name).await? {
                     Some(id) => id,
+                    None if is_portable_index_path => {
+                        return Err(RemoteStorageError::NotFound(remote_path.to_string()));
+                    }
                     None => {
                         tracing::info!(remote_path, file_name, "File not found in expected parent folder; searching Drive by name fallback");
                         match self.find_file_by_name(file_name, dir_part).await? {
@@ -1317,6 +1381,17 @@ impl RemoteStorageBackend for GoogleDriveBackend {
                     }
                 }
             }
+            Ok(None) if is_portable_index_path => {
+                return Err(RemoteStorageError::NotFound(remote_path.to_string()));
+            }
+            Ok(None) => {
+                tracing::info!(remote_path, file_name, "Parent directory not found; searching Drive by name fallback");
+                match self.find_file_by_name(file_name, dir_part).await? {
+                    Some(id) => id,
+                    None => return Err(RemoteStorageError::NotFound(remote_path.to_string())),
+                }
+            }
+            Err(e) if is_portable_index_path => return Err(e),
             Err(e) => {
                 tracing::info!(remote_path, file_name, err = %e, "Could not resolve parent directory; searching Drive by name fallback");
                 match self.find_file_by_name(file_name, dir_part).await? {

@@ -9,6 +9,8 @@ mod service;
 
 pub use error::LibraryError;
 pub use portable_index::{
-    export_portable_index, probe_portable_index, PortableIndexExportResult,
+    export_portable_index, is_valid_portable_art_file_name, map_portable_track_fields,
+    parse_portable_index_bytes, probe_portable_index, validate_portable_relative_path,
+    PortableIndexExportResult,
 };
 pub use service::{album_art_cache_root, LibraryService};

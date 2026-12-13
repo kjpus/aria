@@ -1,15 +1,15 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
-    io::{BufReader, BufWriter, Write},
+    io::{BufReader, BufWriter, Cursor, Write},
     path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
 use aria_domain::{
-    AppEvent, LibraryEvent, LibraryFieldMapping, PortableIndexProbe, PortableLibraryIndex,
-    PortableTrackEntry, ScanProgress, ScannedTrack, PORTABLE_INDEX_ART_DIR, PORTABLE_INDEX_DIR,
-    PORTABLE_INDEX_FILE_GZ, PORTABLE_INDEX_FILE_JSON, PORTABLE_INDEX_VERSION,
+    AppEvent, CatalogRule, LibraryEvent, LibraryFieldMapping, PortableIndexProbe,
+    PortableLibraryIndex, PortableTrackEntry, ScanProgress, ScannedTrack, PORTABLE_INDEX_ART_DIR,
+    PORTABLE_INDEX_DIR, PORTABLE_INDEX_FILE_GZ, PORTABLE_INDEX_FILE_JSON, PORTABLE_INDEX_VERSION,
 };
 use chrono::Utc;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
@@ -316,6 +316,78 @@ pub(crate) fn import_portable_index_with_compiled_rules(
         generated_at: index.generated_at,
         tracks,
     })
+}
+
+/// Parses a portable index from raw bytes (either gzip-compressed or plain UTF-8 JSON)
+/// and validates its schema version.
+pub fn parse_portable_index_bytes(
+    bytes: &[u8],
+    is_gzip: bool,
+    source_label: &str,
+) -> Result<PortableLibraryIndex, LibraryError> {
+    let index: PortableLibraryIndex = if is_gzip {
+        let decoder = GzDecoder::new(BufReader::new(Cursor::new(bytes)));
+        serde_json::from_reader(BufReader::new(decoder)).map_err(|err| {
+            LibraryError::PortableIndexInvalid {
+                path: source_label.to_string(),
+                message: format!("failed to parse gzipped index: {err}"),
+            }
+        })?
+    } else {
+        serde_json::from_slice(bytes).map_err(|err| LibraryError::PortableIndexInvalid {
+            path: source_label.to_string(),
+            message: format!("failed to parse JSON index: {err}"),
+        })?
+    };
+
+    if index.version == 0 || index.version > PORTABLE_INDEX_VERSION {
+        return Err(LibraryError::PortableIndexInvalid {
+            path: source_label.to_string(),
+            message: format!(
+                "unsupported portable index version {} (expected <= {})",
+                index.version, PORTABLE_INDEX_VERSION
+            ),
+        });
+    }
+
+    Ok(index)
+}
+
+/// Validates a POSIX relative path from a portable index (rejecting traversal, drive letters,
+/// absolute paths, and backslashes) and returns the validated relative string.
+pub fn validate_portable_relative_path(relative_path: &str) -> Result<String, LibraryError> {
+    let rebased = rebase_relative_path(Path::new(""), relative_path)?;
+    let normalized = rebased
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => os.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if normalized.is_empty() {
+        return Err(LibraryError::PortableIndexInvalid {
+            path: relative_path.to_string(),
+            message: "empty relative track path".into(),
+        });
+    }
+    Ok(normalized)
+}
+
+/// Validates an artwork filename inside `_aria_index/art/` (single safe filename, no traversal).
+pub fn is_valid_portable_art_file_name(name: &str) -> bool {
+    validate_art_file_name(name)
+}
+
+/// Applies field mappings and catalog rules to a portable track's raw tags.
+pub fn map_portable_track_fields(
+    raw_tags: &BTreeMap<String, Vec<String>>,
+    format: &str,
+    mappings: &[LibraryFieldMapping],
+    catalog_rules: &[CatalogRule],
+) -> BTreeMap<String, Vec<String>> {
+    let compiled = compile_catalog_rules(catalog_rules);
+    map_fields(raw_tags, mappings, format, &compiled)
 }
 
 fn read_portable_index(root_path: &Path) -> Result<PortableLibraryIndex, LibraryError> {

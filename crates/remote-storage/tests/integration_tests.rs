@@ -743,6 +743,7 @@ async fn test_upload_album_with_library_roots_and_multi_disc() {
         compute_checksums: false,
         current_target_usage_bytes: 0,
         library_roots: vec![library_root.to_string_lossy().to_string()],
+        ..Default::default()
     };
 
     let res = upload_album(
@@ -930,6 +931,7 @@ async fn test_upload_album_does_not_wipe_master_index_on_transient_read_error() 
             compute_checksums: false,
             current_target_usage_bytes: 0,
             library_roots: vec![],
+            ..Default::default()
         },
         None,
     )
@@ -1019,6 +1021,7 @@ async fn test_metadata_only_tag_edit_updates_manifest_and_index_without_reupload
         compute_checksums: false,
         current_target_usage_bytes: 0,
         library_roots: vec![library_root.to_string_lossy().into_owned()],
+        ..Default::default()
     };
 
     let first = upload_album(backend.clone(), &target, "Goldberg", &initial_tracks, options.clone(), None)
@@ -1163,6 +1166,7 @@ async fn test_renamed_track_replaces_manifest_entry_and_deletes_old_remote_file(
         compute_checksums: false,
         current_target_usage_bytes: 0,
         library_roots: vec![library_root.to_string_lossy().into_owned()],
+        ..Default::default()
     };
 
     let initial_tracks = vec![
@@ -1213,6 +1217,448 @@ async fn test_renamed_track_replaces_manifest_entry_and_deletes_old_remote_file(
     assert_eq!(manifest.tracks.len(), 2, "manifest must not keep stale renamed track entry");
     assert_eq!(manifest.tracks[0].relative_file_name, "01 - La Primavera - I. Allegro.flac");
     assert_eq!(manifest.tracks[1].relative_file_name, "2-01 - Summer - I. Allegro.flac");
+
+    let _ = tokio::fs::remove_dir_all(&temp_root).await;
+}
+
+#[tokio::test]
+async fn test_sync_remote_library_falls_back_to_portable_directory_index() {
+    use aria_domain::{AudioPropertiesSnapshot, RemoteBackendType, RemoteTarget, ScannedTrack};
+    use aria_library::manifest::album_id_for_track;
+    use aria_library::{export_portable_index, LibraryService};
+    use aria_remote_storage::{sync_remote_library, RemoteCacheManager};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::Arc;
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "aria_remote_portable_index_test_{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&temp_root).await;
+
+    let remote_dir = temp_root.join("uploaded_music_folder");
+    let art_cache_dir = temp_root.join("art_cache");
+    let audio_cache_dir = temp_root.join("audio_cache");
+
+    let bach_d1 = remote_dir.join("Bach").join("Goldberg").join("Disc 1");
+    let bach_d2 = remote_dir.join("Bach").join("Goldberg").join("Disc 2");
+    let mozart_dir = remote_dir.join("Mozart").join("Requiem");
+    tokio::fs::create_dir_all(&bach_d1).await.unwrap();
+    tokio::fs::create_dir_all(&bach_d2).await.unwrap();
+    tokio::fs::create_dir_all(&mozart_dir).await.unwrap();
+
+    let t1_path = bach_d1.join("01 - Aria.flac");
+    let t2_path = bach_d2.join("01 - Variation 16.flac");
+    let t3_path = mozart_dir.join("01 - Introitus.flac");
+    let cover_path = remote_dir.join("Bach").join("Goldberg").join("cover.jpg");
+    let jpeg_bytes = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+
+    tokio::fs::write(&t1_path, b"BACH DISC 1 FLAC BYTES").await.unwrap();
+    tokio::fs::write(&t2_path, b"BACH DISC 2 FLAC BYTES").await.unwrap();
+    tokio::fs::write(&t3_path, b"MOZART REQUIEM FLAC BYTES").await.unwrap();
+    tokio::fs::write(&cover_path, jpeg_bytes).await.unwrap();
+
+    let make_local = |p: &std::path::Path,
+                      album: &str,
+                      title: &str,
+                      composer: &str,
+                      art: Option<&std::path::Path>| ScannedTrack {
+        id: p.to_string_lossy().into_owned(),
+        path: p.to_string_lossy().into_owned(),
+        file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
+        album_art_path: art.map(|a| a.to_string_lossy().into_owned()),
+        audio: AudioPropertiesSnapshot {
+            format: "FLAC".into(),
+            duration_ms: 200_000,
+            sample_rate: Some(96_000),
+            bit_depth: Some(24),
+            channels: Some(2),
+        },
+        raw_tags: BTreeMap::from([
+            ("ALBUM".into(), vec![album.into()]),
+            ("TITLE".into(), vec![title.into()]),
+            ("COMPOSER".into(), vec![composer.into()]),
+            ("CUSTOM_LABEL".into(), vec!["Harmonia Mundi".into()]),
+        ]),
+        mapped_fields: BTreeMap::new(),
+    };
+
+    let local_tracks = vec![
+        make_local(
+            &t1_path,
+            "Goldberg Variations",
+            "Aria, BWV 988",
+            "Johann Sebastian Bach",
+            Some(&cover_path),
+        ),
+        make_local(
+            &t2_path,
+            "Goldberg Variations",
+            "Variation 16, BWV 988",
+            "Johann Sebastian Bach",
+            Some(&cover_path),
+        ),
+        make_local(
+            &t3_path,
+            "Requiem",
+            "Introitus, K. 626",
+            "Wolfgang Amadeus Mozart",
+            None,
+        ),
+    ];
+
+    // Export ONLY _aria_index/index.json.gz + _aria_index/art/ (no aria-library-index.json)
+    export_portable_index(&remote_dir, &local_tracks).expect("export portable index");
+    assert!(!remote_dir.join("aria-library-index.json").exists());
+
+    let backend = Arc::new(FilesystemBackend::new(&remote_dir));
+    let target = RemoteTarget {
+        id: "gdrive_portable".into(),
+        name: "Google Drive Music".into(),
+        backend_type: RemoteBackendType::Filesystem,
+        storage_limit_bytes: None,
+        is_enabled: true,
+        config_json: "{}".into(),
+    };
+
+    let first_sync = sync_remote_library(
+        backend.clone(),
+        &target,
+        &art_cache_dir,
+        &HashSet::new(),
+        &HashSet::new(),
+        None,
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .expect("portable index remote sync should succeed");
+
+    assert_eq!(first_sync.synced_tracks.len(), 3);
+    assert_eq!(first_sync.new_tracks_count, 3);
+    assert_eq!(first_sync.new_albums_count, 2);
+    assert!(first_sync.master_index_updated_at.is_some());
+
+    let bach_tracks: Vec<&ScannedTrack> = first_sync
+        .synced_tracks
+        .iter()
+        .filter(|t| t.path.contains("/Bach/Goldberg/"))
+        .collect();
+    assert_eq!(bach_tracks.len(), 2);
+    assert_eq!(
+        bach_tracks[0].mapped_fields.get("album_path"),
+        Some(&vec!["Bach/Goldberg".to_string()])
+    );
+    assert_eq!(
+        bach_tracks[1].mapped_fields.get("album_path"),
+        Some(&vec!["Bach/Goldberg".to_string()])
+    );
+    assert_eq!(
+        album_id_for_track(bach_tracks[0]),
+        album_id_for_track(bach_tracks[1]),
+        "multi-disc portable remote tracks must collapse into the same album ID"
+    );
+    assert_eq!(
+        bach_tracks[0].mapped_fields.get("catalog"),
+        Some(&vec!["BWV 988".to_string()])
+    );
+    assert_eq!(bach_tracks[0].album_art_path, bach_tracks[1].album_art_path);
+    let cached_art = bach_tracks[0]
+        .album_art_path
+        .as_deref()
+        .expect("cached cover art path");
+    assert!(std::path::Path::new(cached_art).is_file());
+
+    // Verify LRU playback cache downloads the synced portable track cleanly
+    let cache_mgr = RemoteCacheManager::new(audio_cache_dir, 1);
+    let rel_path = bach_tracks[0]
+        .path
+        .strip_prefix("remote://gdrive_portable/")
+        .expect("remote prefix");
+    let cached_audio = cache_mgr
+        .get_or_download_track(backend.as_ref(), rel_path, &bach_tracks[0].id, None, &[])
+        .await
+        .expect("get_or_download_track should download portable-index remote track");
+    assert_eq!(
+        tokio::fs::read(&cached_audio).await.unwrap(),
+        b"BACH DISC 1 FLAC BYTES"
+    );
+
+    // Merge into LibraryService with a custom field mapping and confirm raw_tags remap cleanly
+    let service = LibraryService::new();
+    let mut custom_mappings = service.snapshot().await.field_mappings;
+    custom_mappings.push(aria_domain::LibraryFieldMapping {
+        format: "DEFAULT".into(),
+        key: "label".into(),
+        label: "Record Label".into(),
+        tag_priorities: vec!["CUSTOM_LABEL".into()],
+    });
+    service.set_field_mappings(custom_mappings).await;
+    let merged = service
+        .merge_remote_tracks(first_sync.synced_tracks.clone())
+        .await;
+    let merged_bach = merged
+        .tracks
+        .iter()
+        .find(|t| t.id == bach_tracks[0].id)
+        .expect("merged bach track");
+    assert_eq!(
+        merged_bach.mapped_fields.get("label"),
+        Some(&vec!["Harmonia Mundi".to_string()])
+    );
+    assert_eq!(
+        merged_bach.mapped_fields.get("album_path"),
+        Some(&vec!["Bach/Goldberg".to_string()])
+    );
+
+    // Second sync with unchanged generated_at must early exit
+    let existing_ids: HashSet<String> = merged.tracks.iter().map(|t| t.id.clone()).collect();
+    let second_sync = sync_remote_library(
+        backend.clone(),
+        &target,
+        &art_cache_dir,
+        &existing_ids,
+        &first_sync.valid_remote_folders,
+        first_sync.master_index_updated_at.as_deref(),
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .expect("second sync should early exit");
+    assert!(second_sync.synced_tracks.is_empty());
+    assert_eq!(second_sync.new_tracks_count, 0);
+
+    // Remove Mozart from the portable index and re-sync -> pruning removes Mozart cleanly
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    export_portable_index(&remote_dir, &local_tracks[..2]).expect("re-export without mozart");
+    let third_sync = sync_remote_library(
+        backend.clone(),
+        &target,
+        &art_cache_dir,
+        &existing_ids,
+        &first_sync.valid_remote_folders,
+        first_sync.master_index_updated_at.as_deref(),
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .expect("third sync after deletion");
+    assert_eq!(third_sync.synced_tracks.len(), 2);
+
+    let (after_prune, removed_ids) = service
+        .prune_remote_tracks_not_in_folders(&target.id, &third_sync.valid_remote_folders)
+        .await;
+    assert_eq!(removed_ids.len(), 1);
+    assert_eq!(after_prune.tracks.len(), 2);
+
+    let _ = tokio::fs::remove_dir_all(&temp_root).await;
+}
+
+#[tokio::test]
+async fn test_upload_album_uses_artwork_checksum_and_fingerprint_precheck() {
+    use aria_domain::{AudioPropertiesSnapshot, RemoteBackendType, RemoteTarget, ScannedTrack};
+    use aria_remote_storage::{
+        compute_local_album_precheck, read_remote_master_index, upload_album,
+        upsert_master_index_summaries, RemoteFileRef, RemoteStorageBackend, RemoteStorageError,
+        StorageStatus, StorageUsage, TransferProgress, UploadOptions,
+    };
+    use async_trait::async_trait;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::mpsc;
+
+    struct CountingBackend {
+        inner: FilesystemBackend,
+        cover_reads: AtomicUsize,
+        master_index_writes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl RemoteStorageBackend for CountingBackend {
+        fn provider_id(&self) -> &'static str {
+            self.inner.provider_id()
+        }
+        async fn test_connection(&self) -> Result<StorageStatus, RemoteStorageError> {
+            self.inner.test_connection().await
+        }
+        async fn get_storage_usage(&self) -> Result<StorageUsage, RemoteStorageError> {
+            self.inner.get_storage_usage().await
+        }
+        async fn ensure_directory(&self, path: &str) -> Result<String, RemoteStorageError> {
+            self.inner.ensure_directory(path).await
+        }
+        async fn upload_file(
+            &self,
+            local_path: &Path,
+            remote_path: &str,
+            progress: Option<mpsc::Sender<TransferProgress>>,
+        ) -> Result<RemoteFileRef, RemoteStorageError> {
+            self.inner.upload_file(local_path, remote_path, progress).await
+        }
+        async fn write_bytes(&self, remote_path: &str, data: &[u8]) -> Result<(), RemoteStorageError> {
+            if remote_path == "aria-library-index.json" {
+                self.master_index_writes.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.write_bytes(remote_path, data).await
+        }
+        async fn read_bytes(&self, remote_path: &str) -> Result<Vec<u8>, RemoteStorageError> {
+            if remote_path.ends_with("/cover.jpg") {
+                self.cover_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.read_bytes(remote_path).await
+        }
+        async fn delete_file(&self, remote_path: &str) -> Result<(), RemoteStorageError> {
+            self.inner.delete_file(remote_path).await
+        }
+        async fn delete_directory(&self, remote_path: &str) -> Result<(), RemoteStorageError> {
+            self.inner.delete_directory(remote_path).await
+        }
+        async fn clear_all_data(&self) -> Result<(), RemoteStorageError> {
+            self.inner.clear_all_data().await
+        }
+    }
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "aria_fast_sync_opt_test_{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&temp_root).await;
+    let lib_root = temp_root.join("lib");
+    let remote_dir = temp_root.join("remote");
+    let alb1_dir = lib_root.join("Bach").join("Partitas");
+    let alb2_dir = lib_root.join("Haydn").join("Quartets");
+    tokio::fs::create_dir_all(&alb1_dir).await.unwrap();
+    tokio::fs::create_dir_all(&alb2_dir).await.unwrap();
+    tokio::fs::create_dir_all(&remote_dir).await.unwrap();
+
+    let t1_path = alb1_dir.join("01.flac");
+    let t2_path = alb2_dir.join("01.flac");
+    let cover1 = alb1_dir.join("cover.jpg");
+    let cover2 = alb2_dir.join("cover.jpg");
+    tokio::fs::write(&t1_path, b"BACH PARTITAS AUDIO").await.unwrap();
+    tokio::fs::write(&t2_path, b"HAYDN QUARTETS AUDIO").await.unwrap();
+    tokio::fs::write(&cover1, b"\xFF\xD8\xFF\xE0COVER1").await.unwrap();
+    tokio::fs::write(&cover2, b"\xFF\xD8\xFF\xE0COVER2").await.unwrap();
+
+    let make_track = |p: &Path, album: &str, title: &str, art: &Path| ScannedTrack {
+        id: p.to_string_lossy().into_owned(),
+        path: p.to_string_lossy().into_owned(),
+        file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
+        album_art_path: Some(art.to_string_lossy().into_owned()),
+        audio: AudioPropertiesSnapshot {
+            format: "FLAC".into(),
+            duration_ms: 150_000,
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            channels: Some(2),
+        },
+        raw_tags: BTreeMap::from([
+            ("ALBUM".into(), vec![album.into()]),
+            ("TITLE".into(), vec![title.into()]),
+        ]),
+        mapped_fields: BTreeMap::from([
+            ("album".into(), vec![album.into()]),
+            ("title".into(), vec![title.into()]),
+            ("track_number".into(), vec!["1".into()]),
+        ]),
+    };
+
+    let tracks1 = vec![make_track(&t1_path, "Partitas", "Partita No. 1", &cover1)];
+    let tracks2 = vec![make_track(&t2_path, "Quartets", "Op. 76 No. 1", &cover2)];
+
+    let backend = Arc::new(CountingBackend {
+        inner: FilesystemBackend::new(&remote_dir),
+        cover_reads: AtomicUsize::new(0),
+        master_index_writes: AtomicUsize::new(0),
+    });
+    let target = RemoteTarget {
+        id: "t_fast".into(),
+        name: "Fast Sync".into(),
+        backend_type: RemoteBackendType::Filesystem,
+        storage_limit_bytes: None,
+        is_enabled: true,
+        config_json: "{}".into(),
+    };
+
+    let batch_opts = UploadOptions {
+        compute_checksums: false,
+        current_target_usage_bytes: 0,
+        library_roots: vec![lib_root.to_string_lossy().into_owned()],
+        defer_master_index_update: true,
+    };
+
+    // Upload 2 albums with deferred master index update, then flush ONCE
+    let r1 = upload_album(backend.clone(), &target, "Partitas", &tracks1, batch_opts.clone(), None)
+        .await
+        .expect("upload album 1");
+    let r2 = upload_album(backend.clone(), &target, "Quartets", &tracks2, batch_opts.clone(), None)
+        .await
+        .expect("upload album 2");
+    assert_eq!(backend.master_index_writes.load(Ordering::SeqCst), 0);
+
+    let batch_updates = vec![
+        (r1.master_summary.clone().expect("summary 1"), r1.superseded_album_id),
+        (r2.master_summary.clone().expect("summary 2"), r2.superseded_album_id),
+    ];
+    upsert_master_index_summaries(backend.as_ref(), &batch_updates)
+        .await
+        .expect("batch flush master index");
+    assert_eq!(
+        backend.master_index_writes.load(Ordering::SeqCst),
+        1,
+        "2-album batch must write aria-library-index.json exactly once"
+    );
+
+    // 1. Verify compute_local_album_precheck matches MasterAlbumSummary.content_fingerprint identically
+    let remote_index = read_remote_master_index(backend.as_ref())
+        .await
+        .expect("read master index")
+        .expect("master index exists");
+    let precheck1 = compute_local_album_precheck(
+        "Partitas",
+        &tracks1,
+        &[lib_root.to_string_lossy().into_owned()],
+    )
+    .expect("precheck 1");
+    let remote_s1 = remote_index
+        .albums
+        .iter()
+        .find(|a| a.relative_folder == precheck1.relative_folder)
+        .expect("remote summary 1");
+    assert_eq!(
+        remote_s1.content_fingerprint.as_deref(),
+        Some(precheck1.content_fingerprint.as_str()),
+        "local precheck fingerprint must match remote MasterAlbumSummary fingerprint"
+    );
+
+    // 2. Verify re-running upload_album on an already-synced album performs ZERO cover.jpg downloads
+    backend.cover_reads.store(0, Ordering::SeqCst);
+    let r1_recheck = upload_album(backend.clone(), &target, "Partitas", &tracks1, batch_opts, None)
+        .await
+        .expect("recheck album 1");
+    assert_eq!(r1_recheck.new_tracks_uploaded, 0);
+    assert!(!r1_recheck.metadata_updated);
+    assert_eq!(
+        backend.cover_reads.load(Ordering::SeqCst),
+        0,
+        "unchanged cover.jpg must be skipped via artwork_checksum_sha256 without downloading"
+    );
+
+    // 3. Verify modifying cover bytes changes local precheck fingerprint immediately
+    tokio::fs::write(&cover1, b"\xFF\xD8\xFF\xE0COVER1_UPDATED").await.unwrap();
+    let precheck1_changed = compute_local_album_precheck(
+        "Partitas",
+        &tracks1,
+        &[lib_root.to_string_lossy().into_owned()],
+    )
+    .expect("precheck 1 after cover edit");
+    assert_ne!(
+        precheck1_changed.content_fingerprint,
+        precheck1.content_fingerprint,
+        "changing cover art must invalidate album content_fingerprint"
+    );
 
     let _ = tokio::fs::remove_dir_all(&temp_root).await;
 }
