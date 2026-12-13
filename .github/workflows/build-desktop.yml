@@ -78,7 +78,7 @@ jobs:
           Get-ChildItem -Path $stageDir
 
       - name: Upload Windows build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aria-windows-x64
           path: desktop-artifacts/*
@@ -143,7 +143,7 @@ jobs:
           ls -lh "$STAGE_DIR"
 
       - name: Upload macOS build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aria-macos-${{ inputs.macos_target }}
           path: desktop-artifacts/*
@@ -207,7 +207,7 @@ jobs:
           ls -lh "$STAGE_DIR"
 
       - name: Upload Linux build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aria-linux-x64
           path: desktop-artifacts/*
