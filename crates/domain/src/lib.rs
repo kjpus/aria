@@ -34,8 +34,10 @@ pub use remote::{
 pub use library::{
     canonical_field_mapping_format, default_catalog_rules, default_field_mappings,
     AudioPropertiesSnapshot, CatalogRule, FieldExportRequest, LibraryFieldMapping, LibraryRoot,
-    LibrarySnapshot, ScanProgress, ScannedTrack, TagInventoryEntry, TrackTagEditRequest,
-    TrackTagEditUpdate,
+    LibraryRootMode, LibraryRootUpdate, LibrarySnapshot, PortableIndexProbe, PortableLibraryIndex,
+    PortableTrackEntry, ScanProgress, ScannedTrack, TagInventoryEntry, TrackTagEditRequest,
+    TrackTagEditUpdate, PORTABLE_INDEX_ART_DIR, PORTABLE_INDEX_DIR, PORTABLE_INDEX_FILE_GZ,
+    PORTABLE_INDEX_FILE_JSON, PORTABLE_INDEX_VERSION,
 };
 pub use playback::{
     OutputDeviceSnapshot, PlayTrackRequest, PlaybackSessionSnapshot, PlaybackSnapshot,

@@ -36,4 +36,14 @@ pub enum LibraryError {
     TrackRescanFailure { path: String },
     #[error("invalid catalog rule for {label}: {message}")]
     InvalidCatalogRule { label: String, message: String },
+    #[error("library directory not found in configuration: {path}")]
+    RootNotFound { path: String },
+    #[error("no portable library index found in {path}")]
+    PortableIndexNotFound { path: String },
+    #[error("could not read portable library index in {path}: {message}")]
+    PortableIndexInvalid { path: String, message: String },
+    #[error("could not write portable library index in {path}: {message}")]
+    PortableIndexWriteFailure { path: String, message: String },
+    #[error("this directory uses a read-only portable index ({path}); edit tags on the source library and refresh the index, or switch the directory to Local Scan")]
+    PortableIndexReadOnly { path: String },
 }

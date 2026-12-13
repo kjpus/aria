@@ -1,5 +1,6 @@
 use aria_domain::{
-    CatalogRule, FieldExportRequest, LibraryFieldMapping, LibrarySnapshot, TrackTagEditRequest,
+    CatalogRule, FieldExportRequest, LibraryFieldMapping, LibraryRootMode, LibraryRootUpdate,
+    LibrarySnapshot, PortableIndexProbe, TrackTagEditRequest,
 };
 use std::collections::BTreeMap;
 use tauri::{AppHandle, Manager, State};
@@ -7,17 +8,38 @@ use tauri::{AppHandle, Manager, State};
 use crate::{error::CommandError, AppState};
 
 #[tauri::command]
+pub async fn inspect_library_root_index(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<PortableIndexProbe, CommandError> {
+    Ok(state.core.inspect_library_root_index(path).await?)
+}
+
+#[tauri::command]
 pub async fn add_library_root(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
+    mode: Option<LibraryRootMode>,
+    export_index: Option<bool>,
 ) -> Result<LibrarySnapshot, CommandError> {
-    let snapshot = state.core.add_library_root(path).await?;
+    let snapshot = state
+        .core
+        .add_library_root_with_options(path, mode.unwrap_or_default(), export_index)
+        .await?;
     let asset_scope = app.asset_protocol_scope();
     for root in &snapshot.roots {
         let _ = asset_scope.allow_directory(&root.path, true);
     }
     Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn update_library_root(
+    state: State<'_, AppState>,
+    update: LibraryRootUpdate,
+) -> Result<LibrarySnapshot, CommandError> {
+    Ok(state.core.update_library_root(update).await?)
 }
 
 #[tauri::command]
@@ -36,6 +58,22 @@ pub async fn clear_library(state: State<'_, AppState>) -> Result<LibrarySnapshot
 #[tauri::command]
 pub async fn start_library_scan(state: State<'_, AppState>) -> Result<(), CommandError> {
     Ok(state.core.start_library_scan().await?)
+}
+
+#[tauri::command]
+pub async fn refresh_library_root(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<(), CommandError> {
+    Ok(state.core.refresh_library_root(path).await?)
+}
+
+#[tauri::command]
+pub async fn export_library_root_index(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<LibrarySnapshot, CommandError> {
+    Ok(state.core.export_library_root_index(path).await?)
 }
 
 #[tauri::command]

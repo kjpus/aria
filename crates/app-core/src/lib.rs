@@ -11,9 +11,10 @@
 use aria_domain::{
     AiCacheStats, AiModelOption, AiNotesSettings, AiNotesSettingsUpdate, AppBootstrap, AppEvent,
     CatalogRule, ContextLookupRequest, ContextNotesResponse, FieldExportRequest, LibraryEvent,
-    LibraryFieldMapping, LibrarySnapshot, OutputDeviceSnapshot, PlayTrackRequest, PlaybackEvent,
-    PlaybackPreferences, PlaybackSessionSnapshot, PlaybackSnapshot, PlaybackStatus, Playlist,
-    PlaylistEvent, PlaylistImportPreview, PlaylistSnapshot, PreviewTrack, RemoteBackendType,
+    LibraryFieldMapping, LibraryRootMode, LibraryRootUpdate, LibrarySnapshot, OutputDeviceSnapshot,
+    PlayTrackRequest, PlaybackEvent, PlaybackPreferences, PlaybackSessionSnapshot,
+    PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistEvent, PlaylistImportPreview,
+    PlaylistSnapshot, PortableIndexProbe, PreviewTrack, RemoteBackendType,
     RemoteEvent, RemotePlaylistTrack, RemoteSyncCompletedEvent, RemoteSyncProgressEvent,
     RemoteSyncedItem, RemoteTarget, ScannedTrack, SettingsSnapshot, ThemePreference,
     TrackTableSettings, TrackTagEditRequest, UploadCompletedEvent, UploadFailedItem,
@@ -280,8 +281,45 @@ impl AppCore {
         Ok(AiCacheStats { entry_count: 0 })
     }
 
+    pub async fn inspect_library_root_index(
+        &self,
+        path: String,
+    ) -> Result<PortableIndexProbe, AppCoreError> {
+        let path_buf = std::path::PathBuf::from(path);
+        let probe = tokio::task::spawn_blocking(move || {
+            aria_library::probe_portable_index(&path_buf)
+        })
+        .await
+        .map_err(|err| AppCoreError::Custom(format!("failed to inspect portable index: {err}")))??;
+        Ok(probe)
+    }
+
     pub async fn add_library_root(&self, path: String) -> Result<LibrarySnapshot, AppCoreError> {
-        let snapshot = self.library.add_root(path).await?;
+        self.add_library_root_with_options(path, LibraryRootMode::LocalScan, None)
+            .await
+    }
+
+    pub async fn add_library_root_with_options(
+        &self,
+        path: String,
+        mode: LibraryRootMode,
+        export_index: Option<bool>,
+    ) -> Result<LibrarySnapshot, AppCoreError> {
+        let snapshot = self
+            .library
+            .add_root_with_options(path, mode, export_index)
+            .await?;
+        self.emit(AppEvent::Library(LibraryEvent::SnapshotChanged(
+            snapshot.clone(),
+        )));
+        Ok(snapshot)
+    }
+
+    pub async fn update_library_root(
+        &self,
+        update: LibraryRootUpdate,
+    ) -> Result<LibrarySnapshot, AppCoreError> {
+        let snapshot = self.library.update_root(update).await?;
         self.emit(AppEvent::Library(LibraryEvent::SnapshotChanged(
             snapshot.clone(),
         )));
@@ -556,6 +594,22 @@ impl AppCore {
     pub async fn start_library_scan(&self) -> Result<(), AppCoreError> {
         self.library.start_scan(self.events.clone()).await?;
         Ok(())
+    }
+
+    pub async fn refresh_library_root(&self, path: String) -> Result<(), AppCoreError> {
+        self.library.refresh_root(path, self.events.clone()).await?;
+        Ok(())
+    }
+
+    pub async fn export_library_root_index(
+        &self,
+        path: String,
+    ) -> Result<LibrarySnapshot, AppCoreError> {
+        let snapshot = self.library.export_root_index(path).await?;
+        self.emit(AppEvent::Library(LibraryEvent::SnapshotChanged(
+            snapshot.clone(),
+        )));
+        Ok(snapshot)
     }
 
     pub async fn read_track_raw_tags(

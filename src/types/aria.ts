@@ -19,9 +19,28 @@ export type PlaybackPreferences = {
   volume: number;
 };
 
+export type LibraryRootMode = 'localScan' | 'portableIndex';
+
 export type LibraryRoot = {
   path: string;
   label: string;
+  mode: LibraryRootMode;
+  exportIndex: boolean;
+  indexUpdatedAt: string | null;
+};
+
+export type LibraryRootUpdate = {
+  path: string;
+  mode?: LibraryRootMode;
+  exportIndex?: boolean;
+};
+
+export type PortableIndexProbe = {
+  found: boolean;
+  version: number | null;
+  generatedAt: string | null;
+  trackCount: number;
+  indexFile: string | null;
 };
 
 export type LibrarySnapshot = {

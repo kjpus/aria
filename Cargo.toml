@@ -25,6 +25,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["clock"] }
 deunicode = "1.6.2"
 dirs = "6"
+flate2 = "1"
 futures-util = "0.3"
 lofty = "0.23"
 regex = "1"

@@ -14,6 +14,8 @@ import type {
   ContextNotesResponse,
   FieldExportRequest,
   LibraryFieldMapping,
+  LibraryRootMode,
+  LibraryRootUpdate,
   LibrarySnapshot,
   OutputDeviceSnapshot,
   PlaybackPreferences,
@@ -22,6 +24,7 @@ import type {
   PlaylistSnapshot,
   PlaylistImportPreview,
   PlaybackSnapshot,
+  PortableIndexProbe,
   RemoteCacheStatus,
   RemoteSyncCompletedEvent,
   RemoteSyncedItem,
@@ -45,6 +48,9 @@ let previewBootstrap: AppBootstrap = {
       {
         path: 'C:\\Music\\Classical\\Great 50',
         label: 'Great 50',
+        mode: 'localScan',
+        exportIndex: true,
+        indexUpdatedAt: null,
       },
     ],
     isScanning: false,
@@ -293,7 +299,25 @@ export async function bootstrapApp(): Promise<AppBootstrap> {
   return invoke<AppBootstrap>('bootstrap');
 }
 
-export async function addLibraryRoot(path: string): Promise<LibrarySnapshot> {
+export async function inspectLibraryRootIndex(path: string): Promise<PortableIndexProbe> {
+  if (!isTauriRuntime) {
+    return {
+      found: false,
+      version: null,
+      generatedAt: null,
+      trackCount: 0,
+      indexFile: null,
+    };
+  }
+  return invoke<PortableIndexProbe>('inspect_library_root_index', { path });
+}
+
+export async function addLibraryRoot(
+  path: string,
+  options?: { mode?: LibraryRootMode; exportIndex?: boolean },
+): Promise<LibrarySnapshot> {
+  const mode = options?.mode ?? 'localScan';
+  const exportIndex = options?.exportIndex ?? mode === 'localScan';
   if (!isTauriRuntime) {
     previewBootstrap = {
       ...previewBootstrap,
@@ -301,13 +325,51 @@ export async function addLibraryRoot(path: string): Promise<LibrarySnapshot> {
         ...previewBootstrap.library,
         roots: [
           ...previewBootstrap.library.roots,
-          { path, label: path.split('\\').filter(Boolean).pop() ?? path },
+          {
+            path,
+            label: path.split(/[\\/]/).filter(Boolean).pop() ?? path,
+            mode,
+            exportIndex,
+            indexUpdatedAt: null,
+          },
         ],
       },
     };
     return previewBootstrap.library;
   }
-  return invoke<LibrarySnapshot>('add_library_root', { path });
+  return invoke<LibrarySnapshot>('add_library_root', {
+    path,
+    mode,
+    exportIndex,
+  });
+}
+
+export async function updateLibraryRoot(update: LibraryRootUpdate): Promise<LibrarySnapshot> {
+  if (!isTauriRuntime) {
+    previewBootstrap = {
+      ...previewBootstrap,
+      library: {
+        ...previewBootstrap.library,
+        roots: previewBootstrap.library.roots.map((root) => {
+          if (root.path !== update.path) {
+            return root;
+          }
+          const nextMode = update.mode ?? root.mode;
+          const nextExport =
+            nextMode === 'portableIndex'
+              ? false
+              : update.exportIndex ?? root.exportIndex;
+          return {
+            ...root,
+            mode: nextMode,
+            exportIndex: nextExport,
+          };
+        }),
+      },
+    };
+    return previewBootstrap.library;
+  }
+  return invoke<LibrarySnapshot>('update_library_root', { update });
 }
 
 export async function clearLibrary(): Promise<LibrarySnapshot> {
@@ -350,6 +412,31 @@ export async function startLibraryScan(): Promise<void> {
     return;
   }
   return invoke<void>('start_library_scan');
+}
+
+export async function refreshLibraryRoot(path: string): Promise<void> {
+  if (!isTauriRuntime) {
+    return;
+  }
+  return invoke<void>('refresh_library_root', { path });
+}
+
+export async function exportLibraryRootIndex(path: string): Promise<LibrarySnapshot> {
+  if (!isTauriRuntime) {
+    previewBootstrap = {
+      ...previewBootstrap,
+      library: {
+        ...previewBootstrap.library,
+        roots: previewBootstrap.library.roots.map((root) =>
+          root.path === path
+            ? { ...root, indexUpdatedAt: new Date().toISOString() }
+            : root,
+        ),
+      },
+    };
+    return previewBootstrap.library;
+  }
+  return invoke<LibrarySnapshot>('export_library_root_index', { path });
 }
 
 export async function createPlaylist(

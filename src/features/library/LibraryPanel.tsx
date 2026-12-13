@@ -1,22 +1,52 @@
 import { SectionCard } from '../../components/SectionCard';
-import type { LibrarySnapshot } from '../../types/aria';
+import type {
+  LibraryRootMode,
+  LibraryRootUpdate,
+  LibrarySnapshot,
+} from '../../types/aria';
 
 type LibraryPanelProps = {
   library: LibrarySnapshot;
+  exportingRootPath?: string | null;
   onAddDirectory: () => void;
   onClearLibrary: () => void;
   onRemoveRoot: (path: string) => void;
+  onRefreshRoot: (path: string) => void;
+  onExportRootIndex: (path: string) => void;
+  onUpdateRoot: (update: LibraryRootUpdate) => void;
+  onSwitchRootMode: (path: string, mode: LibraryRootMode) => void;
   onRescanAll: () => void;
   collapsible?: boolean;
   collapsed?: boolean;
   onCollapsedChange?: (collapsed: boolean) => void;
 };
 
+function formatIndexUpdatedAt(iso: string | null): string | null {
+  if (!iso) {
+    return null;
+  }
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
+  }
+  return date.toLocaleString(undefined, {
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export function LibraryPanel({
   library,
+  exportingRootPath = null,
   onAddDirectory,
   onClearLibrary,
   onRemoveRoot,
+  onRefreshRoot,
+  onExportRootIndex,
+  onUpdateRoot,
+  onSwitchRootMode,
   onRescanAll,
   collapsible = false,
   collapsed,
@@ -77,19 +107,104 @@ export function LibraryPanel({
         {library.roots.length === 0 ? (
           <li className="empty-state">No library directories yet.</li>
         ) : (
-          library.roots.map((root) => (
-            <li key={root.path}>
-              <span>{root.path}</span>
-              <button
-                className="ghost-button"
-                disabled={library.isScanning}
-                onClick={() => onRemoveRoot(root.path)}
-                type="button"
-              >
-                Remove
-              </button>
-            </li>
-          ))
+          library.roots.map((root) => {
+            const isIndexed = root.mode === 'portableIndex';
+            const isExporting = exportingRootPath === root.path;
+            const updatedLabel = formatIndexUpdatedAt(root.indexUpdatedAt);
+            const busy = library.isScanning || isExporting;
+
+            return (
+              <li className="root-item" key={root.path}>
+                <div className="root-item__info">
+                  <span className="root-item__path">{root.path}</span>
+                  <div className="root-item__meta">
+                    <span
+                      className={`pane-chip root-item__badge${isIndexed ? ' root-item__badge--indexed' : ''}`}
+                    >
+                      {isIndexed ? 'Portable index' : 'Local scan'}
+                    </span>
+                    {updatedLabel ? (
+                      <span
+                        className="root-item__timestamp"
+                        title={root.indexUpdatedAt ?? undefined}
+                      >
+                        Index: {updatedLabel}
+                      </span>
+                    ) : null}
+                    {!isIndexed ? (
+                      <label className="root-item__toggle">
+                        <input
+                          checked={root.exportIndex}
+                          disabled={busy}
+                          onChange={(event) =>
+                            onUpdateRoot({
+                              path: root.path,
+                              exportIndex: event.target.checked,
+                            })
+                          }
+                          type="checkbox"
+                        />
+                        <span>Auto-export index</span>
+                      </label>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="root-item__actions">
+                  <button
+                    className="ghost-button"
+                    disabled={busy}
+                    onClick={() => onRefreshRoot(root.path)}
+                    title={
+                      isIndexed
+                        ? 'Re-import tracks from _aria_index/index.json.gz without scanning audio files'
+                        : 'Rescan audio files in this directory'
+                    }
+                    type="button"
+                  >
+                    {isIndexed ? 'Refresh index' : 'Rescan'}
+                  </button>
+                  {!isIndexed ? (
+                    <button
+                      className="ghost-button"
+                      disabled={busy}
+                      onClick={() => onExportRootIndex(root.path)}
+                      title="Write _aria_index/index.json.gz and deduplicated cover art into this directory"
+                      type="button"
+                    >
+                      {isExporting ? 'Exporting...' : 'Export index'}
+                    </button>
+                  ) : null}
+                  <button
+                    className="ghost-button"
+                    disabled={busy}
+                    onClick={() =>
+                      onSwitchRootMode(
+                        root.path,
+                        isIndexed ? 'localScan' : 'portableIndex',
+                      )
+                    }
+                    title={
+                      isIndexed
+                        ? 'Switch this directory to scan audio files directly on disk'
+                        : 'Switch this directory to read _aria_index without scanning audio files'
+                    }
+                    type="button"
+                  >
+                    {isIndexed ? 'Scan locally' : 'Use index'}
+                  </button>
+                  <button
+                    className="ghost-button"
+                    disabled={busy}
+                    onClick={() => onRemoveRoot(root.path)}
+                    type="button"
+                  >
+                    Remove
+                  </button>
+                </div>
+              </li>
+            );
+          })
         )}
       </ul>
     </SectionCard>

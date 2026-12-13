@@ -129,6 +129,7 @@ dependencies = [
  "chrono",
  "deunicode",
  "dirs",
+ "flate2",
  "lofty",
  "regex",
  "serde_json",

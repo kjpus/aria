@@ -8,10 +8,11 @@ use std::{
 };
 
 use aria_domain::{
-    canonical_field_mapping_format, default_catalog_rules, AppEvent, AudioPropertiesSnapshot,
-    CatalogRule, FieldExportRequest, LibraryEvent, LibraryFieldMapping, LibraryRoot,
-    LibrarySnapshot, ScanProgress, ScannedTrack, TagInventoryEntry, TrackTagEditRequest,
-    TrackTagEditUpdate,
+    canonical_field_mapping_format, default_catalog_rules, log_diagnostic, AppEvent,
+    AudioPropertiesSnapshot, CatalogRule, DiagnosticLogLevel, DiagnosticSubsystem,
+    FieldExportRequest, LibraryEvent, LibraryFieldMapping, LibraryRoot, LibraryRootMode,
+    LibraryRootUpdate, LibrarySnapshot, ScanProgress, ScannedTrack, TagInventoryEntry,
+    TrackTagEditRequest, TrackTagEditUpdate, PORTABLE_INDEX_DIR,
 };
 use chrono::Utc;
 use lofty::{
@@ -35,7 +36,13 @@ use tokio::{
 };
 use walkdir::WalkDir;
 
-use crate::LibraryError;
+use crate::{
+    portable_index::{
+        export_portable_index, import_portable_index_with_compiled_rules, path_belongs_to_root,
+        portable_index_gz_path, portable_index_json_path,
+    },
+    LibraryError,
+};
 
 #[derive(Clone, Default)]
 pub struct LibraryService {
@@ -53,9 +60,10 @@ struct ScanArtifacts {
     tracks: Vec<ScannedTrack>,
     tag_inventory: Vec<TagInventoryEntry>,
     indexed_files: u64,
+    root_index_timestamps: HashMap<String, String>,
 }
 
-struct CompiledCatalogRule {
+pub(crate) struct CompiledCatalogRule {
     regex: Regex,
     composer_hints: Vec<String>,
     is_single_letter_label: bool,
@@ -161,6 +169,16 @@ impl LibraryService {
     }
 
     pub async fn add_root(&self, path: String) -> Result<LibrarySnapshot, LibraryError> {
+        self.add_root_with_options(path, LibraryRootMode::LocalScan, None)
+            .await
+    }
+
+    pub async fn add_root_with_options(
+        &self,
+        path: String,
+        mode: LibraryRootMode,
+        export_index: Option<bool>,
+    ) -> Result<LibrarySnapshot, LibraryError> {
         let normalized = normalize_root_path(&path);
         if normalized.is_empty() {
             return Err(LibraryError::EmptyRoot);
@@ -171,6 +189,11 @@ impl LibraryService {
             .and_then(|segment| segment.to_str())
             .map(|segment| segment.to_string())
             .unwrap_or_else(|| normalized.clone());
+
+        let effective_export_index = match mode {
+            LibraryRootMode::LocalScan => export_index.unwrap_or(true),
+            LibraryRootMode::PortableIndex => false,
+        };
 
         let mut state = self.state.write().await;
         if state
@@ -184,7 +207,54 @@ impl LibraryService {
         state.roots.push(LibraryRoot {
             path: normalized,
             label,
+            mode,
+            export_index: effective_export_index,
+            index_updated_at: None,
         });
+
+        Ok(state.clone())
+    }
+
+    pub async fn update_root(
+        &self,
+        update: LibraryRootUpdate,
+    ) -> Result<LibrarySnapshot, LibraryError> {
+        let normalized = normalize_root_path(&update.path);
+        let mut state = self.state.write().await;
+        if state.is_scanning {
+            return Err(LibraryError::AlreadyScanning);
+        }
+
+        let Some(root) = state
+            .roots
+            .iter_mut()
+            .find(|root| root_paths_equal(&root.path, &normalized))
+        else {
+            return Err(LibraryError::RootNotFound { path: update.path });
+        };
+
+        if let Some(new_mode) = update.mode {
+            let prev_mode = root.mode;
+            root.mode = new_mode;
+            match new_mode {
+                LibraryRootMode::PortableIndex => {
+                    root.export_index = false;
+                }
+                LibraryRootMode::LocalScan => {
+                    if prev_mode == LibraryRootMode::PortableIndex && update.export_index.is_none()
+                    {
+                        root.export_index = true;
+                    }
+                }
+            }
+        }
+
+        if let Some(export_index) = update.export_index {
+            root.export_index = match root.mode {
+                LibraryRootMode::LocalScan => export_index,
+                LibraryRootMode::PortableIndex => false,
+            };
+        }
 
         Ok(state.clone())
     }
@@ -192,8 +262,25 @@ impl LibraryService {
     pub async fn remove_root(&self, path: String) -> LibrarySnapshot {
         let normalized = normalize_root_path(&path);
         let mut state = self.state.write().await;
-        state.roots
+        state
+            .roots
             .retain(|root| !root_paths_equal(&root.path, &normalized));
+
+        let remaining_roots: Vec<String> = state.roots.iter().map(|r| r.path.clone()).collect();
+        state.tracks.retain(|track| {
+            if track.path.starts_with("remote://") {
+                return true;
+            }
+            if !path_belongs_to_root(&normalized, &track.path) {
+                return true;
+            }
+            remaining_roots
+                .iter()
+                .any(|other_root| path_belongs_to_root(other_root, &track.path))
+        });
+
+        state.tag_inventory = build_tag_inventory(&state.tracks);
+        state.indexed_files = state.tracks.len() as u64;
         state.clone()
     }
 
@@ -357,6 +444,7 @@ impl LibraryService {
         state.is_scanning = true;
         let started_snapshot = state.clone();
         let roots = state.roots.clone();
+        let existing_tracks = state.tracks.clone();
         let mappings = state.field_mappings.clone();
         let catalog_rules = state.catalog_rules.clone();
         drop(state);
@@ -371,8 +459,9 @@ impl LibraryService {
 
             let progress_events = events.clone();
             let scan_result = spawn_blocking(move || {
-                scan_library(
+                scan_library_mixed(
                     &roots,
+                    &existing_tracks,
                     &mappings,
                     &catalog_rules,
                     &cache_root,
@@ -385,7 +474,17 @@ impl LibraryService {
                 Ok(Ok(artifacts)) => {
                     let completed_snapshot = {
                         let mut state = state.write().await;
-                        let has_remote = state.tracks.iter().any(|t| t.path.starts_with("remote://"));
+                        for root in &mut state.roots {
+                            if let Some(ts) = artifacts
+                                .root_index_timestamps
+                                .get(&canonical_path_dedupe_key(Path::new(&root.path)))
+                            {
+                                root.index_updated_at = Some(ts.clone());
+                            }
+                        }
+
+                        let has_remote =
+                            state.tracks.iter().any(|t| t.path.starts_with("remote://"));
                         let (final_tracks, final_inventory, final_count) = if has_remote {
                             let mut combined_tracks = artifacts.tracks;
                             for track in &state.tracks {
@@ -399,7 +498,11 @@ impl LibraryService {
                             let inv = build_tag_inventory(&combined_tracks);
                             (combined_tracks, inv, count)
                         } else {
-                            (artifacts.tracks, artifacts.tag_inventory, artifacts.indexed_files)
+                            (
+                                artifacts.tracks,
+                                artifacts.tag_inventory,
+                                artifacts.indexed_files,
+                            )
                         };
 
                         state.is_scanning = false;
@@ -429,6 +532,222 @@ impl LibraryService {
         });
 
         Ok(())
+    }
+
+    /// Scans (for `LocalScan`) or imports from portable index (for `PortableIndex`) a single root,
+    /// merging its tracks into the existing library without rescanning other roots.
+    pub async fn refresh_root(
+        &self,
+        path: String,
+        events: broadcast::Sender<AppEvent>,
+    ) -> Result<(), LibraryError> {
+        let normalized = normalize_root_path(&path);
+        let mut state = self.state.write().await;
+        if state.is_scanning {
+            return Err(LibraryError::AlreadyScanning);
+        }
+
+        let Some(target_root) = state
+            .roots
+            .iter()
+            .find(|root| root_paths_equal(&root.path, &normalized))
+            .cloned()
+        else {
+            return Err(LibraryError::RootNotFound { path });
+        };
+
+        // Fail fast before setting is_scanning if a PortableIndex root has no index file on disk.
+        if target_root.mode == LibraryRootMode::PortableIndex {
+            let root_path = Path::new(&target_root.path);
+            if !portable_index_gz_path(root_path).is_file()
+                && !portable_index_json_path(root_path).is_file()
+            {
+                return Err(LibraryError::PortableIndexNotFound {
+                    path: target_root.path,
+                });
+            }
+        }
+
+        state.is_scanning = true;
+        let started_snapshot = state.clone();
+        let mappings = state.field_mappings.clone();
+        let catalog_rules = state.catalog_rules.clone();
+        drop(state);
+
+        let _ = events.send(AppEvent::Library(LibraryEvent::SnapshotChanged(
+            started_snapshot,
+        )));
+
+        let state = self.state.clone();
+        tokio::spawn(async move {
+            let cache_root = album_art_cache_root();
+            let progress_events = events.clone();
+            let root_for_task = target_root.clone();
+
+            let refresh_result = spawn_blocking(move || {
+                refresh_single_root(
+                    &root_for_task,
+                    &mappings,
+                    &catalog_rules,
+                    &cache_root,
+                    &progress_events,
+                )
+            })
+            .await;
+
+            match refresh_result {
+                Ok(Ok((root_tracks, updated_index_ts))) => {
+                    let completed_snapshot = {
+                        let mut state = state.write().await;
+
+                        if let Some(ts) = updated_index_ts {
+                            if let Some(root) = state
+                                .roots
+                                .iter_mut()
+                                .find(|r| root_paths_equal(&r.path, &target_root.path))
+                            {
+                                root.index_updated_at = Some(ts);
+                            }
+                        }
+
+                        let other_roots: Vec<String> = state
+                            .roots
+                            .iter()
+                            .filter(|r| !root_paths_equal(&r.path, &target_root.path))
+                            .map(|r| r.path.clone())
+                            .collect();
+
+                        // Keep all remote:// tracks and tracks outside target_root (or covered by another root)
+                        let mut merged: Vec<ScannedTrack> = state
+                            .tracks
+                            .iter()
+                            .filter(|track| {
+                                if track.path.starts_with("remote://") {
+                                    return true;
+                                }
+                                if !path_belongs_to_root(&target_root.path, &track.path) {
+                                    return true;
+                                }
+                                other_roots
+                                    .iter()
+                                    .any(|other| path_belongs_to_root(other, &track.path))
+                            })
+                            .cloned()
+                            .collect();
+
+                        let mut seen_local_keys: HashSet<String> = merged
+                            .iter()
+                            .filter(|t| !t.path.starts_with("remote://"))
+                            .map(|t| canonical_path_dedupe_key(Path::new(&t.path)))
+                            .collect();
+
+                        for track in root_tracks {
+                            let key = canonical_path_dedupe_key(Path::new(&track.path));
+                            if seen_local_keys.insert(key) {
+                                merged.push(track);
+                            } else if let Some(existing) = merged.iter_mut().find(|t| {
+                                !t.path.starts_with("remote://")
+                                    && canonical_path_dedupe_key(Path::new(&t.path))
+                                        == canonical_path_dedupe_key(Path::new(&track.path))
+                            }) {
+                                *existing = track;
+                            }
+                        }
+
+                        merged.sort_by(|left, right| left.path.cmp(&right.path));
+                        let tag_inventory = build_tag_inventory(&merged);
+                        let indexed_files = merged.len() as u64;
+
+                        state.is_scanning = false;
+                        state.indexed_files = indexed_files;
+                        state.last_scan_at = Some(Utc::now().to_rfc3339());
+                        state.tag_inventory = tag_inventory;
+                        state.tracks = merged;
+                        state.clone()
+                    };
+
+                    let _ = events.send(AppEvent::Library(LibraryEvent::SnapshotChanged(
+                        completed_snapshot,
+                    )));
+                }
+                Ok(Err(err)) => {
+                    log_diagnostic(
+                        DiagnosticSubsystem::Storage,
+                        DiagnosticLogLevel::Error,
+                        format!(
+                            "Failed to refresh library directory '{}': {err}",
+                            target_root.path
+                        ),
+                        None,
+                    );
+                    let failed_snapshot = {
+                        let mut state = state.write().await;
+                        state.is_scanning = false;
+                        state.clone()
+                    };
+
+                    let _ = events.send(AppEvent::Library(LibraryEvent::SnapshotChanged(
+                        failed_snapshot,
+                    )));
+                }
+                Err(_) => {
+                    let failed_snapshot = {
+                        let mut state = state.write().await;
+                        state.is_scanning = false;
+                        state.clone()
+                    };
+
+                    let _ = events.send(AppEvent::Library(LibraryEvent::SnapshotChanged(
+                        failed_snapshot,
+                    )));
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Exports `_aria_index/index.json.gz` and deduplicated artwork for a single `LocalScan` root.
+    pub async fn export_root_index(&self, path: String) -> Result<LibrarySnapshot, LibraryError> {
+        let normalized = normalize_root_path(&path);
+        let _write_guard = self.write_lock.lock().await;
+        let snapshot = self.state.read().await.clone();
+        if snapshot.is_scanning {
+            return Err(LibraryError::AlreadyScanning);
+        }
+
+        let Some(root) = snapshot
+            .roots
+            .iter()
+            .find(|r| root_paths_equal(&r.path, &normalized))
+            .cloned()
+        else {
+            return Err(LibraryError::RootNotFound { path });
+        };
+
+        if root.mode == LibraryRootMode::PortableIndex {
+            return Err(LibraryError::PortableIndexReadOnly { path: root.path });
+        }
+
+        let root_path_buf = PathBuf::from(&root.path);
+        let tracks = snapshot.tracks.clone();
+        let result = spawn_blocking(move || export_portable_index(&root_path_buf, &tracks))
+            .await
+            .map_err(|_| LibraryError::PortableIndexWriteFailure {
+                path: root.path.clone(),
+                message: "portable index export worker panicked".into(),
+            })??;
+
+        let mut state = self.state.write().await;
+        if let Some(stored_root) = state
+            .roots
+            .iter_mut()
+            .find(|r| root_paths_equal(&r.path, &root.path))
+        {
+            stored_root.index_updated_at = Some(result.generated_at);
+        }
+
+        Ok(state.clone())
     }
 
     pub async fn read_track_raw_tags(
@@ -474,6 +793,7 @@ impl LibraryService {
         if snapshot.is_scanning {
             return Err(LibraryError::AlreadyScanning);
         }
+        ensure_tracks_writable(&snapshot.roots, &track_paths)?;
 
         let field_exists = snapshot
             .field_mappings
@@ -513,18 +833,24 @@ impl LibraryService {
         .map_err(|_| LibraryError::FieldExportRefreshFailure)?;
 
         if !updated_tracks.is_empty() {
+            let updated_paths: Vec<String> =
+                updated_tracks.iter().map(|track| track.path.clone()).collect();
             let updated_track_lookup = updated_tracks
                 .into_iter()
                 .map(|track| (track.path.clone(), track))
                 .collect::<HashMap<_, _>>();
 
-            let mut state = self.state.write().await;
-            for track in &mut state.tracks {
-                if let Some(updated) = updated_track_lookup.get(&track.path) {
-                    *track = updated.clone();
+            {
+                let mut state = self.state.write().await;
+                for track in &mut state.tracks {
+                    if let Some(updated) = updated_track_lookup.get(&track.path) {
+                        *track = updated.clone();
+                    }
                 }
+                state.tag_inventory = build_tag_inventory(&state.tracks);
             }
-            state.tag_inventory = build_tag_inventory(&state.tracks);
+
+            self.auto_export_affected_roots(&updated_paths).await;
         }
 
         if let Some(err) = batch_error {
@@ -561,6 +887,7 @@ impl LibraryService {
         if snapshot.is_scanning {
             return Err(LibraryError::AlreadyScanning);
         }
+        ensure_tracks_writable(&snapshot.roots, &track_paths)?;
 
         let track_lookup = snapshot
             .tracks
@@ -586,18 +913,24 @@ impl LibraryService {
         .map_err(|_| LibraryError::FieldExportRefreshFailure)?;
 
         if !updated_tracks.is_empty() {
+            let updated_paths: Vec<String> =
+                updated_tracks.iter().map(|track| track.path.clone()).collect();
             let updated_track_lookup = updated_tracks
                 .into_iter()
                 .map(|track| (track.path.clone(), track))
                 .collect::<HashMap<_, _>>();
 
-            let mut state = self.state.write().await;
-            for track in &mut state.tracks {
-                if let Some(updated) = updated_track_lookup.get(&track.path) {
-                    *track = updated.clone();
+            {
+                let mut state = self.state.write().await;
+                for track in &mut state.tracks {
+                    if let Some(updated) = updated_track_lookup.get(&track.path) {
+                        *track = updated.clone();
+                    }
                 }
+                state.tag_inventory = build_tag_inventory(&state.tracks);
             }
-            state.tag_inventory = build_tag_inventory(&state.tracks);
+
+            self.auto_export_affected_roots(&updated_paths).await;
         }
 
         if let Some(err) = batch_error {
@@ -638,6 +971,7 @@ impl LibraryService {
         if snapshot.is_scanning {
             return Err(LibraryError::AlreadyScanning);
         }
+        ensure_tracks_writable(&snapshot.roots, &track_paths)?;
 
         let existing_paths = snapshot
             .tracks
@@ -660,18 +994,24 @@ impl LibraryService {
         .map_err(|_| LibraryError::ScanFailure)?;
 
         if !updated_tracks.is_empty() {
+            let updated_paths: Vec<String> =
+                updated_tracks.iter().map(|track| track.path.clone()).collect();
             let updated_track_lookup = updated_tracks
                 .into_iter()
                 .map(|track| (track.path.clone(), track))
                 .collect::<HashMap<_, _>>();
 
-            let mut state = self.state.write().await;
-            for track in &mut state.tracks {
-                if let Some(updated) = updated_track_lookup.get(&track.path) {
-                    *track = updated.clone();
+            {
+                let mut state = self.state.write().await;
+                for track in &mut state.tracks {
+                    if let Some(updated) = updated_track_lookup.get(&track.path) {
+                        *track = updated.clone();
+                    }
                 }
+                state.tag_inventory = build_tag_inventory(&state.tracks);
             }
-            state.tag_inventory = build_tag_inventory(&state.tracks);
+
+            self.auto_export_affected_roots(&updated_paths).await;
         }
 
         if let Some(err) = batch_error {
@@ -679,6 +1019,266 @@ impl LibraryService {
         }
 
         Ok(self.state.read().await.clone())
+    }
+
+    async fn auto_export_affected_roots(&self, updated_track_paths: &[String]) {
+        if updated_track_paths.is_empty() {
+            return;
+        }
+
+        let (affected_roots, all_tracks) = {
+            let state = self.state.read().await;
+            let affected: Vec<LibraryRoot> = state
+                .roots
+                .iter()
+                .filter(|root| {
+                    root.mode == LibraryRootMode::LocalScan
+                        && root.export_index
+                        && updated_track_paths
+                            .iter()
+                            .any(|tp| path_belongs_to_root(&root.path, tp))
+                })
+                .cloned()
+                .collect();
+            if affected.is_empty() {
+                return;
+            }
+            (affected, state.tracks.clone())
+        };
+
+        let updated_timestamps = spawn_blocking(move || {
+            let mut timestamps: Vec<(String, String)> = Vec::new();
+            for root in affected_roots {
+                match export_portable_index(Path::new(&root.path), &all_tracks) {
+                    Ok(res) => {
+                        timestamps.push((root.path, res.generated_at));
+                    }
+                    Err(err) => {
+                        log_diagnostic(
+                            DiagnosticSubsystem::Storage,
+                            DiagnosticLogLevel::Warn,
+                            format!(
+                                "Skipped automatic portable index update for '{}': {err}",
+                                root.path
+                            ),
+                            None,
+                        );
+                    }
+                }
+            }
+            timestamps
+        })
+        .await
+        .unwrap_or_default();
+
+        if !updated_timestamps.is_empty() {
+            let mut state = self.state.write().await;
+            for (root_path, ts) in updated_timestamps {
+                if let Some(root) = state
+                    .roots
+                    .iter_mut()
+                    .find(|r| root_paths_equal(&r.path, &root_path))
+                {
+                    root.index_updated_at = Some(ts);
+                }
+            }
+        }
+    }
+}
+
+fn ensure_tracks_writable(
+    roots: &[LibraryRoot],
+    track_paths: &[String],
+) -> Result<(), LibraryError> {
+    for track_path in track_paths {
+        let in_local_scan = roots.iter().any(|root| {
+            root.mode == LibraryRootMode::LocalScan && path_belongs_to_root(&root.path, track_path)
+        });
+        if in_local_scan {
+            continue;
+        }
+        if let Some(indexed_root) = roots.iter().find(|root| {
+            root.mode == LibraryRootMode::PortableIndex
+                && path_belongs_to_root(&root.path, track_path)
+        }) {
+            return Err(LibraryError::PortableIndexReadOnly {
+                path: indexed_root.path.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn scan_library_mixed(
+    roots: &[LibraryRoot],
+    existing_tracks: &[ScannedTrack],
+    mappings: &[LibraryFieldMapping],
+    catalog_rules: &[CatalogRule],
+    cache_root: &Path,
+    events: &broadcast::Sender<AppEvent>,
+) -> Result<ScanArtifacts, LibraryError> {
+    let compiled_catalog_rules = compile_catalog_rules(catalog_rules);
+    let local_roots: Vec<LibraryRoot> = roots
+        .iter()
+        .filter(|r| r.mode == LibraryRootMode::LocalScan)
+        .cloned()
+        .collect();
+    let indexed_roots: Vec<LibraryRoot> = roots
+        .iter()
+        .filter(|r| r.mode == LibraryRootMode::PortableIndex)
+        .cloned()
+        .collect();
+
+    let mut root_index_timestamps: HashMap<String, String> = HashMap::new();
+    let mut combined_tracks: Vec<ScannedTrack> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+
+    // 1. Scan LocalScan roots normally
+    if !local_roots.is_empty() {
+        let local_artifacts = scan_library(
+            &local_roots,
+            mappings,
+            catalog_rules,
+            cache_root,
+            events,
+        )?;
+
+        for root in &local_roots {
+            if root.export_index {
+                match export_portable_index(Path::new(&root.path), &local_artifacts.tracks) {
+                    Ok(res) => {
+                        root_index_timestamps.insert(
+                            canonical_path_dedupe_key(Path::new(&root.path)),
+                            res.generated_at,
+                        );
+                    }
+                    Err(err) => {
+                        log_diagnostic(
+                            DiagnosticSubsystem::Storage,
+                            DiagnosticLogLevel::Warn,
+                            format!(
+                                "Could not export portable index for '{}': {err}",
+                                root.path
+                            ),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        for track in local_artifacts.tracks {
+            let key = canonical_path_dedupe_key(Path::new(&track.path));
+            if seen_keys.insert(key) {
+                combined_tracks.push(track);
+            }
+        }
+    }
+
+    // 2. Import PortableIndex roots without scanning audio files on disk
+    for root in &indexed_roots {
+        match import_portable_index_with_compiled_rules(
+            Path::new(&root.path),
+            mappings,
+            &compiled_catalog_rules,
+            cache_root,
+            Some(events),
+        ) {
+            Ok(imported) => {
+                root_index_timestamps.insert(
+                    canonical_path_dedupe_key(Path::new(&root.path)),
+                    imported.generated_at,
+                );
+                for track in imported.tracks {
+                    let key = canonical_path_dedupe_key(Path::new(&track.path));
+                    if seen_keys.insert(key) {
+                        combined_tracks.push(track);
+                    }
+                }
+            }
+            Err(err) => {
+                log_diagnostic(
+                    DiagnosticSubsystem::Storage,
+                    DiagnosticLogLevel::Warn,
+                    format!(
+                        "Could not refresh portable index for '{}' (keeping cached tracks): {err}",
+                        root.path
+                    ),
+                    None,
+                );
+                // Preserve previously cached tracks for this root if the cloud drive is temporarily offline
+                for track in existing_tracks {
+                    if path_belongs_to_root(&root.path, &track.path) {
+                        let key = canonical_path_dedupe_key(Path::new(&track.path));
+                        if seen_keys.insert(key) {
+                            combined_tracks.push(track.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    combined_tracks.sort_by(|left, right| left.path.cmp(&right.path));
+    let tag_inventory = build_tag_inventory(&combined_tracks);
+    let indexed_files = combined_tracks.len() as u64;
+
+    Ok(ScanArtifacts {
+        tracks: combined_tracks,
+        tag_inventory,
+        indexed_files,
+        root_index_timestamps,
+    })
+}
+
+fn refresh_single_root(
+    root: &LibraryRoot,
+    mappings: &[LibraryFieldMapping],
+    catalog_rules: &[CatalogRule],
+    cache_root: &Path,
+    events: &broadcast::Sender<AppEvent>,
+) -> Result<(Vec<ScannedTrack>, Option<String>), LibraryError> {
+    match root.mode {
+        LibraryRootMode::LocalScan => {
+            let artifacts = scan_library(
+                std::slice::from_ref(root),
+                mappings,
+                catalog_rules,
+                cache_root,
+                events,
+            )?;
+            let mut updated_ts = None;
+            if root.export_index {
+                match export_portable_index(Path::new(&root.path), &artifacts.tracks) {
+                    Ok(res) => {
+                        updated_ts = Some(res.generated_at);
+                    }
+                    Err(err) => {
+                        log_diagnostic(
+                            DiagnosticSubsystem::Storage,
+                            DiagnosticLogLevel::Warn,
+                            format!(
+                                "Could not export portable index for '{}': {err}",
+                                root.path
+                            ),
+                            None,
+                        );
+                    }
+                }
+            }
+            Ok((artifacts.tracks, updated_ts))
+        }
+        LibraryRootMode::PortableIndex => {
+            let compiled = compile_catalog_rules(catalog_rules);
+            let imported = import_portable_index_with_compiled_rules(
+                Path::new(&root.path),
+                mappings,
+                &compiled,
+                cache_root,
+                Some(events),
+            )?;
+            Ok((imported.tracks, Some(imported.generated_at)))
+        }
     }
 }
 
@@ -728,6 +1328,7 @@ fn scan_library(
         indexed_files: tracks.len() as u64,
         tracks,
         tag_inventory,
+        root_index_timestamps: HashMap::new(),
     })
 }
 
@@ -750,7 +1351,10 @@ fn should_skip_entry(entry: &walkdir::DirEntry) -> bool {
     }
 
     let name_lower = name.to_lowercase();
-    if name_lower == "$recycle.bin" || name_lower == "system volume information" {
+    if name_lower == "$recycle.bin"
+        || name_lower == "system volume information"
+        || name_lower == PORTABLE_INDEX_DIR
+    {
         return true;
     }
 
@@ -1933,7 +2537,7 @@ fn build_tag_inventory(tracks: &[ScannedTrack]) -> Vec<TagInventoryEntry> {
     entries
 }
 
-fn map_fields(
+pub(crate) fn map_fields(
     raw_tags: &BTreeMap<String, Vec<String>>,
     mappings: &[LibraryFieldMapping],
     track_format: &str,
@@ -2125,7 +2729,7 @@ fn validate_catalog_rules(rules: &[CatalogRule]) -> Result<(), LibraryError> {
     Ok(())
 }
 
-fn compile_catalog_rules(rules: &[CatalogRule]) -> Vec<CompiledCatalogRule> {
+pub(crate) fn compile_catalog_rules(rules: &[CatalogRule]) -> Vec<CompiledCatalogRule> {
     rules
         .iter()
         .filter(|rule| rule.enabled)
@@ -2453,7 +3057,8 @@ mod tests {
     };
 
     use aria_domain::{
-        default_catalog_rules, default_field_mappings, LibraryRoot, LibrarySnapshot, ScannedTrack,
+        default_catalog_rules, default_field_mappings, AppEvent, AudioPropertiesSnapshot,
+        LibraryEvent, LibraryRoot, LibraryRootMode, LibrarySnapshot, ScannedTrack,
     };
     use lofty::{
         config::WriteOptions,
@@ -2594,6 +3199,9 @@ mod tests {
             &[LibraryRoot {
                 path: library_root.to_string_lossy().into_owned(),
                 label: "Fixture Library".into(),
+                mode: LibraryRootMode::LocalScan,
+                export_index: false,
+                index_updated_at: None,
             }],
             &default_field_mappings(),
             &default_catalog_rules(),
@@ -2716,6 +3324,9 @@ mod tests {
         let roots = vec![LibraryRoot {
             path: temp_dir.to_string_lossy().into_owned(),
             label: "Temp".into(),
+            mode: LibraryRootMode::LocalScan,
+            export_index: false,
+            index_updated_at: None,
         }];
 
         let discovered = super::discover_audio_files(&roots);
@@ -3295,10 +3906,16 @@ mod tests {
             LibraryRoot {
                 path: base.to_string_lossy().to_string(),
                 label: "base".into(),
+                mode: LibraryRootMode::LocalScan,
+                export_index: false,
+                index_updated_at: None,
             },
             LibraryRoot {
                 path: sub.to_string_lossy().to_string(),
                 label: "sub".into(),
+                mode: LibraryRootMode::LocalScan,
+                export_index: false,
+                index_updated_at: None,
             },
         ];
         let discovered = discover_audio_files(&roots);
@@ -3569,5 +4186,161 @@ mod tests {
         assert_eq!(probed, Some(2_000));
 
         let _ = std::fs::remove_file(&wav_path);
+    }
+
+    #[tokio::test]
+    async fn mixed_local_and_portable_roots_merge_prune_and_protect_readonly_tags() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let test_base = std::env::temp_dir().join(format!(
+            "aria_mixed_roots_test_{}_{unique}",
+            std::process::id()
+        ));
+        let local_root = test_base.join("local");
+        let cloud_root = test_base.join("cloud_mount");
+        let cache_root = test_base.join("cache");
+        std::fs::create_dir_all(&local_root).unwrap();
+        std::fs::create_dir_all(&cloud_root).unwrap();
+
+        // Create a real WAV fixture in local_root (and a decoy file inside _aria_index to ensure skip)
+        let local_wav = local_root.join("01-local.wav");
+        write_minimal_wav(
+            &local_wav,
+            &[
+                ("IPRD", "Local Album"),
+                ("INAM", "Local Symphony"),
+                ("IART", "Local Ensemble"),
+            ],
+        );
+        let ignored_dir = local_root.join(aria_domain::PORTABLE_INDEX_DIR);
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+        std::fs::write(ignored_dir.join("ignored.mp3"), b"stub").unwrap();
+
+        // Write a portable index into cloud_root (with NO audio files on disk)
+        let cloud_index_dir = cloud_root.join(aria_domain::PORTABLE_INDEX_DIR);
+        std::fs::create_dir_all(&cloud_index_dir).unwrap();
+        let cloud_index = aria_domain::PortableLibraryIndex {
+            version: aria_domain::PORTABLE_INDEX_VERSION,
+            generated_at: "2026-12-13T12:00:00Z".into(),
+            tracks: vec![aria_domain::PortableTrackEntry {
+                relative_path: "Beethoven/01-cloud.flac".into(),
+                file_name: "01-cloud.flac".into(),
+                file_size_bytes: Some(4096),
+                modified_unix_secs: Some(1_700_000_000),
+                art_file: None,
+                audio: AudioPropertiesSnapshot {
+                    format: "FLAC".into(),
+                    duration_ms: 300_000,
+                    sample_rate: Some(44_100),
+                    bit_depth: Some(16),
+                    channels: Some(2),
+                },
+                raw_tags: BTreeMap::from([
+                    ("ALBUM".into(), vec!["Cloud Album".into()]),
+                    ("TITLE".into(), vec!["Symphony No. 5, Op. 67".into()]),
+                    ("COMPOSER".into(), vec!["Ludwig van Beethoven".into()]),
+                ]),
+            }],
+        };
+        std::fs::write(
+            cloud_index_dir.join(aria_domain::PORTABLE_INDEX_FILE_JSON),
+            serde_json::to_vec(&cloud_index).unwrap(),
+        )
+        .unwrap();
+
+        let service = LibraryService::new();
+        service
+            .add_root_with_options(
+                local_root.to_string_lossy().into_owned(),
+                LibraryRootMode::LocalScan,
+                Some(true),
+            )
+            .await
+            .expect("add local root");
+        service
+            .add_root_with_options(
+                cloud_root.to_string_lossy().into_owned(),
+                LibraryRootMode::PortableIndex,
+                None,
+            )
+            .await
+            .expect("add portable root");
+
+        // Also merge a remote:// track to confirm it survives mixed scans and root removals
+        service
+            .merge_remote_tracks(vec![ScannedTrack {
+                id: "remote-1".into(),
+                path: "remote://gdrive_1/Mozart/01.flac".into(),
+                file_name: "01.flac".into(),
+                album_art_path: None,
+                audio: AudioPropertiesSnapshot::default(),
+                raw_tags: BTreeMap::new(),
+                mapped_fields: BTreeMap::from([("title".into(), vec!["Remote Track".into()])]),
+            }])
+            .await;
+
+        let (events, mut rx) = broadcast::channel(64);
+        service.start_scan(events).await.expect("start mixed scan");
+
+        // Wait for completed SnapshotChanged with is_scanning == false
+        let final_snapshot = loop {
+            match rx.recv().await {
+                Ok(AppEvent::Library(LibraryEvent::SnapshotChanged(snap)))
+                    if !snap.is_scanning =>
+                {
+                    break snap;
+                }
+                Ok(_) => continue,
+                Err(_) => panic!("event channel closed before scan completed"),
+            }
+        };
+
+        assert_eq!(final_snapshot.tracks.len(), 3, "expected local + cloud + remote track");
+        assert!(
+            local_root
+                .join(aria_domain::PORTABLE_INDEX_DIR)
+                .join(aria_domain::PORTABLE_INDEX_FILE_GZ)
+                .is_file(),
+            "LocalScan root with export_index=true should auto-export index.json.gz"
+        );
+
+        let cloud_track = final_snapshot
+            .tracks
+            .iter()
+            .find(|t| t.file_name == "01-cloud.flac")
+            .expect("cloud track should be imported");
+        assert_eq!(
+            cloud_track.mapped_fields.get("catalog"),
+            Some(&vec!["Op. 67".to_string()])
+        );
+
+        // Editing tags on a PortableIndex track must be rejected as read-only
+        let edit_err = service
+            .edit_track_tags(aria_domain::TrackTagEditRequest {
+                track_paths: vec![cloud_track.path.clone()],
+                updates: vec![aria_domain::TrackTagEditUpdate {
+                    tag_name: "TITLE".into(),
+                    values: vec!["Edited".into()],
+                }],
+            })
+            .await;
+        assert!(
+            matches!(edit_err, Err(LibraryError::PortableIndexReadOnly { .. })),
+            "expected PortableIndexReadOnly error, got: {edit_err:?}"
+        );
+
+        // Removing the cloud root immediately prunes only cloud tracks, keeping local + remote
+        let after_remove = service
+            .remove_root(cloud_root.to_string_lossy().into_owned())
+            .await;
+        assert_eq!(after_remove.roots.len(), 1);
+        assert_eq!(after_remove.tracks.len(), 2);
+        assert!(after_remove.tracks.iter().any(|t| t.file_name == "01-local.wav"));
+        assert!(after_remove.tracks.iter().any(|t| t.path.starts_with("remote://")));
+
+        let _ = std::fs::remove_dir_all(&test_base);
+        let _ = std::fs::remove_dir_all(&cache_root);
     }
 }

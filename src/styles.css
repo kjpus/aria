@@ -1440,6 +1440,72 @@ button:disabled {
   word-break: break-all;
 }
 
+.root-list--directories .root-item {
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 0.65rem 1rem;
+}
+
+.root-item__info {
+  flex: 1 1 18rem;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.root-item__path {
+  color: var(--text);
+  font-weight: 500;
+  word-break: break-all;
+}
+
+.root-item__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.75rem;
+  font-size: 0.8rem;
+}
+
+.root-list--directories .root-item__badge {
+  color: var(--text);
+  font-size: 0.74rem;
+  padding: 0.12rem 0.5rem;
+  word-break: normal;
+}
+
+.root-list--directories .root-item__badge--indexed {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.root-list--directories .root-item__timestamp {
+  color: var(--muted);
+  word-break: normal;
+}
+
+.root-item__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.root-list--directories .root-item__toggle span {
+  color: var(--muted);
+  word-break: normal;
+}
+
+.root-item__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
 .queue-list__item {
   min-width: 0;
   width: 100%;

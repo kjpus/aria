@@ -3,6 +3,8 @@ import { SectionCard } from '../../components/SectionCard';
 import type {
   CatalogRule,
   LibraryFieldMapping,
+  LibraryRootMode,
+  LibraryRootUpdate,
   LibrarySnapshot,
   OutputDeviceSnapshot,
   PlaybackPreferences,
@@ -88,9 +90,14 @@ type SettingsPaneProps = {
   onUiPrefsChange: (prefs: UiPreferences) => void;
   remoteTargets: import('../../types/aria').RemoteTarget[];
   onRemoteTargetsChange: (targets: import('../../types/aria').RemoteTarget[]) => void;
+  exportingRootPath?: string | null;
   onAddDirectory: () => void;
   onClearLibrary: () => void;
   onRemoveRoot: (path: string) => void;
+  onRefreshRoot: (path: string) => void;
+  onExportRootIndex: (path: string) => void;
+  onUpdateRoot: (update: LibraryRootUpdate) => void;
+  onSwitchRootMode: (path: string, mode: LibraryRootMode) => void;
   onRescanAll: () => void;
   onAddField: (format: FieldMappingFormat) => void;
   onAddCatalogRule: () => void;
@@ -128,9 +135,14 @@ export function SettingsPane({
   onUiPrefsChange,
   remoteTargets,
   onRemoteTargetsChange,
+  exportingRootPath = null,
   onAddDirectory,
   onClearLibrary,
   onRemoveRoot,
+  onRefreshRoot,
+  onExportRootIndex,
+  onUpdateRoot,
+  onSwitchRootMode,
   onRescanAll,
   onAddField,
   onAddCatalogRule,
@@ -219,12 +231,17 @@ export function SettingsPane({
         <LibraryPanel
           collapsed={collapsedCards.has('library')}
           collapsible
+          exportingRootPath={exportingRootPath}
           library={library}
           onAddDirectory={onAddDirectory}
           onClearLibrary={onClearLibrary}
           onCollapsedChange={(isCollapsed) => setCardCollapsed('library', isCollapsed)}
+          onExportRootIndex={onExportRootIndex}
+          onRefreshRoot={onRefreshRoot}
           onRemoveRoot={onRemoveRoot}
           onRescanAll={onRescanAll}
+          onSwitchRootMode={onSwitchRootMode}
+          onUpdateRoot={onUpdateRoot}
         />
         <div className="pane-stack settings-pane__group">
           <SectionCard

@@ -2,11 +2,96 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+pub const PORTABLE_INDEX_VERSION: u32 = 1;
+pub const PORTABLE_INDEX_DIR: &str = "_aria_index";
+pub const PORTABLE_INDEX_FILE_GZ: &str = "index.json.gz";
+pub const PORTABLE_INDEX_FILE_JSON: &str = "index.json";
+pub const PORTABLE_INDEX_ART_DIR: &str = "art";
+
+fn default_export_index() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum LibraryRootMode {
+    #[default]
+    LocalScan,
+    PortableIndex,
+}
+
+impl LibraryRootMode {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::LocalScan => "localScan",
+            Self::PortableIndex => "portableIndex",
+        }
+    }
+
+    pub fn from_db_str(raw: &str) -> Self {
+        match raw.trim() {
+            "portableIndex" | "portable_index" => Self::PortableIndex,
+            _ => Self::LocalScan,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryRoot {
     pub path: String,
     pub label: String,
+    #[serde(default)]
+    pub mode: LibraryRootMode,
+    #[serde(default = "default_export_index")]
+    pub export_index: bool,
+    #[serde(default)]
+    pub index_updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryRootUpdate {
+    pub path: String,
+    #[serde(default)]
+    pub mode: Option<LibraryRootMode>,
+    #[serde(default)]
+    pub export_index: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableLibraryIndex {
+    pub version: u32,
+    pub generated_at: String,
+    #[serde(default)]
+    pub tracks: Vec<PortableTrackEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableTrackEntry {
+    pub relative_path: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub file_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub modified_unix_secs: Option<i64>,
+    #[serde(default)]
+    pub art_file: Option<String>,
+    pub audio: AudioPropertiesSnapshot,
+    #[serde(default)]
+    pub raw_tags: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableIndexProbe {
+    pub found: bool,
+    pub version: Option<u32>,
+    pub generated_at: Option<String>,
+    pub track_count: u64,
+    pub index_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

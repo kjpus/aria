@@ -2,7 +2,7 @@ use std::{collections::HashMap, fs, path::PathBuf};
 
 use aria_domain::{
     canonical_field_mapping_format, default_catalog_rules, default_field_mappings, CatalogRule,
-    ContextNotesResponse, LibraryFieldMapping, LibraryRoot, LibrarySnapshot,
+    ContextNotesResponse, LibraryFieldMapping, LibraryRoot, LibraryRootMode, LibrarySnapshot,
     PlaybackSessionSnapshot, PlaylistSnapshot, RemoteBackendType, RemoteSyncedItem, RemoteTarget,
     ScannedTrack, SettingsSnapshot, TagInventoryEntry,
 };
@@ -140,13 +140,18 @@ impl AppDatabase {
 
         tx.execute("delete from library_roots", [])?;
         {
-            let mut statement = tx
-                .prepare("insert into library_roots (path, position, label) values (?1, ?2, ?3)")?;
+            let mut statement = tx.prepare(
+                "insert into library_roots (path, position, label, mode, export_index, index_updated_at)
+                 values (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
             for (index, root) in snapshot.roots.iter().enumerate() {
                 statement.execute(params![
                     root.path,
                     i64::try_from(index).unwrap_or(i64::MAX),
-                    root.label
+                    root.label,
+                    root.mode.as_db_str(),
+                    if root.export_index { 1 } else { 0 },
+                    root.index_updated_at.as_deref()
                 ])?;
             }
         }
@@ -235,6 +240,50 @@ impl AppDatabase {
         connection.execute_batch(include_str!("../migrations/0002_remote_storage.sql"))?;
         connection.execute_batch(include_str!("../migrations/0003_context_cache.sql"))?;
         self.ensure_field_mapping_format_column(&connection)?;
+        self.ensure_library_roots_portable_index_columns(&connection)?;
+        Ok(())
+    }
+
+    fn ensure_library_roots_portable_index_columns(
+        &self,
+        connection: &Connection,
+    ) -> Result<(), StorageError> {
+        let has_mode: i64 = connection.query_row(
+            "select count(*) from pragma_table_info('library_roots') where name = 'mode'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_mode == 0 {
+            connection.execute(
+                "alter table library_roots add column mode text not null default 'localScan'",
+                [],
+            )?;
+        }
+
+        let has_export_index: i64 = connection.query_row(
+            "select count(*) from pragma_table_info('library_roots') where name = 'export_index'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_export_index == 0 {
+            connection.execute(
+                "alter table library_roots add column export_index integer not null default 1",
+                [],
+            )?;
+        }
+
+        let has_index_updated_at: i64 = connection.query_row(
+            "select count(*) from pragma_table_info('library_roots') where name = 'index_updated_at'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_index_updated_at == 0 {
+            connection.execute(
+                "alter table library_roots add column index_updated_at text",
+                [],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -325,12 +374,20 @@ impl AppDatabase {
         &self,
         connection: &Connection,
     ) -> Result<Vec<LibraryRoot>, StorageError> {
-        let mut statement = connection
-            .prepare("select path, label from library_roots order by position asc, path asc")?;
+        let mut statement = connection.prepare(
+            "select path, label, mode, export_index, index_updated_at
+             from library_roots
+             order by position asc, path asc",
+        )?;
         let rows = statement.query_map([], |row| {
+            let mode_str: String = row.get(2)?;
+            let export_index: i64 = row.get(3)?;
             Ok(LibraryRoot {
                 path: row.get(0)?,
                 label: row.get(1)?,
+                mode: LibraryRootMode::from_db_str(&mode_str),
+                export_index: export_index != 0,
+                index_updated_at: row.get(4)?,
             })
         })?;
 
@@ -1257,9 +1314,11 @@ mod tests {
     };
 
     use aria_domain::{
-        default_field_mappings, CatalogRule, LibraryFieldMapping, LibrarySnapshot, PlayTrackRequest, PlaybackPreferences,
-        PlaybackSessionSnapshot, QueueItem, RemoteSyncedItem, SettingsSnapshot, ThemePreference, TrackTableSettings,
+        default_field_mappings, CatalogRule, LibraryFieldMapping, LibraryRoot, LibraryRootMode,
+        LibrarySnapshot, PlayTrackRequest, PlaybackPreferences, PlaybackSessionSnapshot, QueueItem,
+        RemoteSyncedItem, SettingsSnapshot, ThemePreference, TrackTableSettings,
     };
+    use rusqlite::Connection;
 
     use super::{
         legacy_default_only_field_mappings, legacy_field_mappings_for_format,
@@ -1283,6 +1342,9 @@ mod tests {
         library.roots.push(aria_domain::LibraryRoot {
             path: r"C:\Music\Test".into(),
             label: "Test".into(),
+            mode: LibraryRootMode::LocalScan,
+            export_index: true,
+            index_updated_at: Some("2026-04-06T10:00:00Z".into()),
         });
         library.indexed_files = 1;
         library.last_scan_at = Some("2026-04-06T10:00:00Z".into());
@@ -1874,6 +1936,70 @@ mod tests {
         );
         database.save_ai_notes_api_key(None).expect("clear key");
         assert!(database.get_ai_notes_api_key().expect("cleared").is_none());
+
+        let _ = fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn migrates_legacy_library_roots_and_persists_portable_index_columns() {
+        let test_root = std::env::temp_dir().join(format!(
+            "aria-storage-roots-migration-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&test_root).expect("create temp dir");
+        let db_path = test_root.join("aria.sqlite3");
+
+        // Create a legacy database containing the original 3-column library_roots table
+        {
+            let conn = Connection::open(&db_path).expect("open legacy sqlite");
+            conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+                .expect("apply initial migration");
+            conn.execute(
+                "insert into library_roots (path, position, label) values (?1, 0, ?2)",
+                rusqlite::params![r"D:\LegacyMusic", "LegacyMusic"],
+            )
+            .expect("insert legacy root");
+        }
+
+        // Opening via AppDatabase::at must add mode/export_index/index_updated_at with defaults
+        let database = AppDatabase::at(&db_path).expect("migrate legacy db");
+        let loaded = database.load_state().expect("load migrated state");
+        assert_eq!(loaded.library.roots.len(), 1);
+        assert_eq!(loaded.library.roots[0].path, r"D:\LegacyMusic");
+        assert_eq!(loaded.library.roots[0].mode, LibraryRootMode::LocalScan);
+        assert!(loaded.library.roots[0].export_index);
+        assert_eq!(loaded.library.roots[0].index_updated_at, None);
+
+        // Save mixed roots and verify round-trip
+        let mut updated = loaded.library;
+        updated.roots[0].export_index = false;
+        updated.roots.push(LibraryRoot {
+            path: r"G:\My Drive\Classical".into(),
+            label: "Classical".into(),
+            mode: LibraryRootMode::PortableIndex,
+            export_index: false,
+            index_updated_at: Some("2026-12-13T12:30:00Z".into()),
+        });
+        database
+            .save_library_snapshot(&updated)
+            .expect("save updated roots");
+
+        let reloaded = database.load_state().expect("reload state");
+        assert_eq!(reloaded.library.roots.len(), 2);
+        assert_eq!(reloaded.library.roots[0].mode, LibraryRootMode::LocalScan);
+        assert!(!reloaded.library.roots[0].export_index);
+        assert_eq!(
+            reloaded.library.roots[1].mode,
+            LibraryRootMode::PortableIndex
+        );
+        assert!(!reloaded.library.roots[1].export_index);
+        assert_eq!(
+            reloaded.library.roots[1].index_updated_at.as_deref(),
+            Some("2026-12-13T12:30:00Z")
+        );
 
         let _ = fs::remove_dir_all(&test_root);
     }

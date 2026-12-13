@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlbumPane } from '../features/albums/AlbumPane';
+import { AddDirectoryIndexDialog } from '../features/library/AddDirectoryIndexDialog';
 import { LibraryPane } from '../features/library/LibraryPane';
 import { PlayerPane } from '../features/now-playing/PlayerPane';
 import {
@@ -39,9 +40,12 @@ import {
   deletePlaylist,
   editTrackTags,
   exportFieldToTag,
+  exportLibraryRootIndex,
   exportPlaylistM3u,
   getPlaybackSnapshot,
+  inspectLibraryRootIndex,
   listOutputDevices,
+  refreshLibraryRoot,
   refreshOutputDevices,
   listenToAppEvents,
   nextTrack,
@@ -68,6 +72,7 @@ import {
   startLibraryScan,
   stop,
   shuffleQueue,
+  updateLibraryRoot,
   updateAlbumTrackTableSettings,
   updatePlaylistTrackTableSettings,
   updateTheme,
@@ -103,11 +108,14 @@ import type {
   AppEvent,
   CatalogRule,
   LibraryFieldMapping,
+  LibraryRootMode,
+  LibraryRootUpdate,
   OutputDeviceSnapshot,
   PlaybackPreferences,
   PlaybackSnapshot,
   Playlist,
   PlaylistSnapshot,
+  PortableIndexProbe,
   RemoteSyncProgressEvent,
   ScannedTrack,
   ThemePreference,
@@ -248,6 +256,12 @@ export function App() {
   const [rescanningAlbumTitle, setRescanningAlbumTitle] = useState<string | null>(null);
   const [rescanStatusMessage, setRescanStatusMessage] = useState<string | null>(null);
   const [artRefreshVersion, setArtRefreshVersion] = useState(0);
+  const [exportingRootPath, setExportingRootPath] = useState<string | null>(null);
+  const [pendingDirectoryIndexChoice, setPendingDirectoryIndexChoice] = useState<{
+    path: string;
+    probe: PortableIndexProbe;
+  } | null>(null);
+  const [isAddingDirectoryChoice, setIsAddingDirectoryChoice] = useState(false);
   const rescanStatusTimerRef = useRef<number | null>(null);
   const lastPlaybackEventAtRef = useRef<number>(Date.now());
   const playbackResyncInFlightRef = useRef<boolean>(false);
@@ -658,6 +672,18 @@ export function App() {
     setActivePane('tracks');
   }
 
+  async function commitAddDirectory(selectedPath: string, mode: LibraryRootMode) {
+    const library = await addLibraryRoot(selectedPath, {
+      mode,
+      exportIndex: mode === 'localScan',
+    });
+    setBootstrap((current) =>
+      current ? { ...current, library } : current,
+    );
+    await refreshLibraryRoot(selectedPath);
+    setError(null);
+  }
+
   async function handleAddDirectory() {
     if (!bootstrap || bootstrap.library.isScanning) {
       return;
@@ -674,12 +700,19 @@ export function App() {
         return;
       }
 
-      const library = await addLibraryRoot(selectedPath);
-      setBootstrap((current) =>
-        current ? { ...current, library } : current,
-      );
-      await startLibraryScan();
-      setError(null);
+      let probe: PortableIndexProbe | null = null;
+      try {
+        probe = await inspectLibraryRootIndex(selectedPath);
+      } catch (probeErr) {
+        setError(String(probeErr));
+      }
+
+      if (probe?.found) {
+        setPendingDirectoryIndexChoice({ path: selectedPath, probe });
+        return;
+      }
+
+      await commitAddDirectory(selectedPath, 'localScan');
     } catch (reason) {
       const message = String(reason);
       if (message.includes('already exists')) {
@@ -689,12 +722,95 @@ export function App() {
     }
   }
 
+  async function handleConfirmAddDirectoryMode(mode: LibraryRootMode) {
+    if (!pendingDirectoryIndexChoice || isAddingDirectoryChoice) {
+      return;
+    }
+    const { path } = pendingDirectoryIndexChoice;
+    setIsAddingDirectoryChoice(true);
+    try {
+      await commitAddDirectory(path, mode);
+      setPendingDirectoryIndexChoice(null);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setIsAddingDirectoryChoice(false);
+    }
+  }
+
   async function handleRemoveRoot(path: string) {
     try {
       const library = await removeLibraryRoot(path);
       setBootstrap((current) =>
         current ? { ...current, library } : current,
       );
+      setError(null);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function handleRefreshRoot(path: string) {
+    try {
+      await refreshLibraryRoot(path);
+      setError(null);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function handleExportRootIndex(path: string) {
+    if (exportingRootPath) {
+      return;
+    }
+    setExportingRootPath(path);
+    try {
+      const library = await exportLibraryRootIndex(path);
+      setBootstrap((current) =>
+        current ? { ...current, library } : current,
+      );
+      setError(null);
+    } catch (reason) {
+      setError(String(reason));
+    } finally {
+      setExportingRootPath(null);
+    }
+  }
+
+  async function handleUpdateRoot(update: LibraryRootUpdate) {
+    try {
+      const library = await updateLibraryRoot(update);
+      setBootstrap((current) =>
+        current ? { ...current, library } : current,
+      );
+      setError(null);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
+  async function handleSwitchRootMode(path: string, nextMode: LibraryRootMode) {
+    try {
+      if (nextMode === 'portableIndex') {
+        const probe = await inspectLibraryRootIndex(path);
+        if (!probe.found) {
+          setError(
+            `No portable index found in ${path}. Export the index first before switching to Portable index mode.`,
+          );
+          return;
+        }
+      }
+      const library = await updateLibraryRoot({
+        path,
+        mode: nextMode,
+        exportIndex: nextMode === 'localScan',
+      });
+      setBootstrap((current) =>
+        current ? { ...current, library } : current,
+      );
+      if (nextMode === 'portableIndex') {
+        await refreshLibraryRoot(path);
+      }
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -2224,16 +2340,19 @@ export function App() {
                 currentOutputDevice={bootstrap.playback.outputDevice}
                 draftCatalogRules={draftCatalogRules}
                 draftMappings={draftMappings}
+                exportingRootPath={exportingRootPath}
                 library={visibleLibrary}
                 onAddCatalogRule={handleAddCatalogRule}
                 onAddDirectory={handleAddDirectory}
                 onAddField={handleAddField}
                 onClearLibrary={handleClearLibrary}
+                onExportRootIndex={handleExportRootIndex}
                 onPlaybackPreferencesChange={handlePlaybackPreferencesChange}
                 onAutoSyncOnStartupChange={handleAutoSyncOnStartupChange}
                 remoteStorageOnly={remoteStorageOnly}
                 onRemoteStorageOnlyChange={handleRemoteStorageOnlyChange}
                 onAndroidAutoTitleScrollChange={handleAndroidAutoTitleScrollChange}
+                onRefreshRoot={handleRefreshRoot}
                 onRemoveCatalogRule={handleRemoveCatalogRule}
                 onRemoveField={handleRemoveField}
                 onRemoveRoot={handleRemoveRoot}
@@ -2243,10 +2362,12 @@ export function App() {
                 onSaveCatalogRules={handleSaveCatalogRules}
                 onSaveMappings={handleSaveMappings}
                 onSelectMappingFormat={setSelectedMappingFormat}
+                onSwitchRootMode={handleSwitchRootMode}
                 onThemeChange={handleThemeChange}
                 onUiPrefsChange={handleUiPrefsChange}
                 onUpdateCatalogRule={handleUpdateCatalogRule}
                 onUpdateField={handleUpdateField}
+                onUpdateRoot={handleUpdateRoot}
                 outputDevices={outputDevices}
                 remoteTargets={bootstrap.remoteTargets ?? []}
                 selectedMappingFormat={selectedMappingFormat}
@@ -2355,6 +2476,18 @@ export function App() {
         <RemoteUploadFailureDialog
           failedItems={uploadFailedItems}
           onClose={() => setUploadFailedItems(null)}
+        />
+      ) : null}
+
+      {pendingDirectoryIndexChoice ? (
+        <AddDirectoryIndexDialog
+          isSubmitting={isAddingDirectoryChoice}
+          onCancel={() => setPendingDirectoryIndexChoice(null)}
+          onChoose={(mode) => {
+            void handleConfirmAddDirectoryMode(mode);
+          }}
+          path={pendingDirectoryIndexChoice.path}
+          probe={pendingDirectoryIndexChoice.probe}
         />
       ) : null}
     </main>

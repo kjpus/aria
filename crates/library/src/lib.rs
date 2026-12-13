@@ -4,7 +4,11 @@
 
 mod error;
 pub mod manifest;
+pub mod portable_index;
 mod service;
 
 pub use error::LibraryError;
+pub use portable_index::{
+    export_portable_index, probe_portable_index, PortableIndexExportResult,
+};
 pub use service::{album_art_cache_root, LibraryService};

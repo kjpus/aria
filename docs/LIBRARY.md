@@ -15,13 +15,33 @@ Raw tags are preserved alongside mapped fields so users can adjust field priorit
 
 When scanning local roots, Aria runs the following pipeline:
 
-1. Recursively discover supported audio files across configured roots, skipping hidden/dot directories and Windows system folders (`$RECYCLE.BIN`, `System Volume Information`), and deduplicating overlapping roots.
+1. Recursively discover supported audio files across configured `LocalScan` roots, skipping hidden/dot directories, `_aria_index`, and Windows system folders (`$RECYCLE.BIN`, `System Volume Information`), and deduplicating overlapping roots.
 2. Read audio properties and tags from each file via `lofty`, then merge format-specific raw tags (Vorbis comments for FLAC/OGG/OPUS/Speex and freeform `ilst` atoms for MP4/M4A).
 3. Apply per-format user-configurable field mappings (`DEFAULT` + format-specific profile).
 4. Apply composer-aware catalog fallback rules for `catalog` when dedicated catalog tags are empty.
 5. Resolve album art (embedded FLAC or MP4/M4A artwork first, then sidecar images).
-6. Merge any existing remote (`remote://`) tracks so local scans do not discard synced remote libraries.
-7. Persist the updated `LibrarySnapshot` to SQLite.
+6. For `LocalScan` roots with `export_index` enabled (default on), write a portable directory index to `<root>/_aria_index/index.json.gz` and SHA-256 deduplicated artwork to `<root>/_aria_index/art/`.
+7. For `PortableIndex` roots (e.g., cloud-mounted folders such as Google Drive Desktop in streaming mode), read `<root>/_aria_index/index.json.gz` (or plain `index.json` fallback) directly without scanning audio files, mirror referenced artwork into Aria's local `album-art/portable/` cache, and apply local field mappings and catalog rules.
+8. Merge any existing remote (`remote://`) tracks so local scans do not discard synced remote libraries.
+9. Persist the updated `LibrarySnapshot` to SQLite.
+
+## Portable Per-Directory Indexes (`_aria_index/`)
+
+Each `LibraryRoot` has a `mode` (`LocalScan` or `PortableIndex`), a configurable `export_index` flag (enabled by default for `LocalScan` roots), and an `index_updated_at` timestamp:
+
+```text
+<library-root>/
+└── _aria_index/
+    ├── index.json.gz        # Gzip-compressed PortableLibraryIndex (atomic temp+rename write)
+    └── art/
+        ├── <sha256_16>.jpg  # SHA-256 deduplicated embedded/sidecar cover art
+        └── <sha256_16>.png
+```
+
+- **Relative paths:** Track paths are stored as POSIX `/` paths relative to the directory root and rebased onto the importing machine's OS mount path (`G:\My Drive\...`, `~/Library/CloudStorage/...`, SMB share, etc.).
+- **Local remapping:** The portable index stores `raw_tags` and audio properties so each machine applies its own per-format field mappings and catalog rules in memory.
+- **Auto-export & read-only protection:** When `export_index` is enabled on a `LocalScan` root, full scans, per-root rescans, tag edits, field exports, and album rescans automatically refresh `_aria_index/index.json.gz` (failing gracefully with a diagnostic warning if the directory is read-only). `PortableIndex` roots are treated as read-only for in-place tag edits and file rescans, and never crawl remote audio files during **Rescan all** or **Refresh index**.
+- **Adding indexed directories:** When adding a directory in `Settings -> Library`, Aria probes for `_aria_index/index.json.gz` (or `index.json`) and offers to import it directly in `PortableIndex` mode without scanning audio files. Removing a directory immediately prunes tracks belonging exclusively to that root while preserving other roots and `remote://` tracks.
 
 `LibrarySnapshot` stores:
 
