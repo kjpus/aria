@@ -37,6 +37,7 @@ jobs:
         include:
           - platform: ubuntu-22.04
           - platform: windows-latest
+          - platform: macos-latest
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout repository
