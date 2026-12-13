@@ -1,0 +1,215 @@
+name: Build Desktop Apps
+
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Desktop platform to build'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - windows
+          - macos
+          - linux
+      macos_target:
+        description: 'macOS target architecture (used when building macOS or all)'
+        required: true
+        default: 'universal-apple-darwin'
+        type: choice
+        options:
+          - universal-apple-darwin
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    if: inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: 'npm'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Windows installers
+        env:
+          ARIA_BUILD_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: npm run tauri -- build
+
+      - name: Stage Windows artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stageDir = 'desktop-artifacts'
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+
+          $installers = @()
+          $installers += Get-ChildItem -Path 'target/release/bundle/msi/*.msi' -ErrorAction SilentlyContinue
+          $installers += Get-ChildItem -Path 'target/release/bundle/nsis/*.exe' -ErrorAction SilentlyContinue
+
+          if ($installers.Count -eq 0) {
+            Write-Error 'No Windows installers (.msi or .exe) found under target/release/bundle.'
+            exit 1
+          }
+
+          foreach ($file in $installers) {
+            Copy-Item -Path $file.FullName -Destination $stageDir
+          }
+
+          Get-ChildItem -Path $stageDir
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aria-windows-x64
+          path: desktop-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  build-macos:
+    name: Build macOS (${{ inputs.macos_target }})
+    if: inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: 'npm'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ inputs.macos_target == 'universal-apple-darwin' && 'aarch64-apple-darwin,x86_64-apple-darwin' || inputs.macos_target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build macOS app bundle
+        env:
+          ARIA_BUILD_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: npm run tauri -- build --target ${{ inputs.macos_target }}
+
+      - name: Stage macOS artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="target/${{ inputs.macos_target }}/release/bundle"
+          STAGE_DIR="desktop-artifacts"
+          mkdir -p "$STAGE_DIR"
+
+          shopt -s nullglob
+          dmg_files=("$BUNDLE_DIR"/dmg/*.dmg)
+          if [ ${#dmg_files[@]} -gt 0 ]; then
+            cp "${dmg_files[@]}" "$STAGE_DIR/"
+          fi
+
+          app_bundles=("$BUNDLE_DIR"/macos/*.app)
+          if [ ${#app_bundles[@]} -eq 0 ]; then
+            echo "Error: no .app bundle found in $BUNDLE_DIR/macos" >&2
+            exit 1
+          fi
+
+          for app_path in "${app_bundles[@]}"; do
+            app_name="$(basename "$app_path")"
+            tar -czf "$STAGE_DIR/${app_name%.app}-${{ inputs.macos_target }}.app.tar.gz" -C "$BUNDLE_DIR/macos" "$app_name"
+          done
+
+          ls -lh "$STAGE_DIR"
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aria-macos-${{ inputs.macos_target }}
+          path: desktop-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  build-linux:
+    name: Build Linux (x64)
+    if: inputs.platform == 'all' || inputs.platform == 'linux'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: 'npm'
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libasound2-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Linux packages
+        env:
+          ARIA_BUILD_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+        run: npm run tauri -- build
+
+      - name: Stage Linux artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="target/release/bundle"
+          STAGE_DIR="desktop-artifacts"
+          mkdir -p "$STAGE_DIR"
+
+          shopt -s nullglob
+          linux_files=(
+            "$BUNDLE_DIR"/deb/*.deb
+            "$BUNDLE_DIR"/appimage/*.AppImage
+            "$BUNDLE_DIR"/rpm/*.rpm
+          )
+
+          if [ ${#linux_files[@]} -eq 0 ]; then
+            echo "Error: no Linux packages (.deb, .AppImage, or .rpm) found in $BUNDLE_DIR" >&2
+            exit 1
+          fi
+
+          cp "${linux_files[@]}" "$STAGE_DIR/"
+          ls -lh "$STAGE_DIR"
+
+      - name: Upload Linux build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: aria-linux-x64
+          path: desktop-artifacts/*
+          if-no-files-found: error
+          retention-days: 14
