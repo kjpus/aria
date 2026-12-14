@@ -33,16 +33,17 @@ Each `LibraryRoot` has a `mode` (`LocalScan` or `PortableIndex`), a configurable
 <library-root>/
 └── _aria_index/
     ├── index.json.gz        # Gzip-compressed PortableLibraryIndex (atomic temp+rename write)
+    ├── playlists.json.gz    # Gzip-compressed PortablePlaylistsIndex (relative-path playlists)
     └── art/
         ├── <sha256_16>.jpg  # SHA-256 deduplicated embedded/sidecar cover art
         └── <sha256_16>.png
 ```
 
-- **Relative paths:** Track paths are stored as POSIX `/` paths relative to the directory root and rebased onto the importing machine's OS mount path (`G:\My Drive\...`, `~/Library/CloudStorage/...`, SMB share, etc.).
+- **Relative paths:** Track paths (in both `index.json.gz` and `playlists.json.gz`) are stored as POSIX `/` paths relative to the directory root and rebased onto the importing machine's OS mount path (`G:\My Drive\...`, `~/Library/CloudStorage/...`, SMB share, etc.) so playlists and library items survive drive-letter and OS mount-point changes.
 - **Local remapping:** The portable index stores `raw_tags` and audio properties so each machine applies its own per-format field mappings and catalog rules in memory.
-- **Auto-export & read-only protection:** When `export_index` is enabled on a `LocalScan` root, full scans, per-root rescans, tag edits, field exports, and album rescans automatically refresh `_aria_index/index.json.gz` (failing gracefully with a diagnostic warning if the directory is read-only). `PortableIndex` roots are treated as read-only for in-place tag edits and file rescans, and never crawl remote audio files during **Rescan all** or **Refresh index**.
+- **Auto-export & read-only protection:** When `export_index` is enabled on a `LocalScan` root, full scans, per-root rescans, tag edits, field exports, and album rescans automatically refresh `_aria_index/index.json.gz`, and scans, playlist edits, and manual **Export index** actions automatically write `_aria_index/playlists.json.gz` (failing gracefully with a diagnostic warning if the directory is read-only). `PortableIndex` roots are treated as read-only for in-place tag edits and file rescans, never crawl remote audio files during **Rescan all** or **Refresh index**, and automatically import `_aria_index/playlists.json.gz` (with plain `playlists.json` fallback) after refresh.
 - **Adding indexed directories:** When adding a directory in `Settings -> Library`, Aria probes for `_aria_index/index.json.gz` (or `index.json`) and offers to import it directly in `PortableIndex` mode without scanning audio files. Removing a directory immediately prunes tracks belonging exclusively to that root while preserving other roots and `remote://` tracks.
-- **Unified mobile / remote streaming:** Remote storage targets (`Google Drive`, `WebDAV`, `SMB`, `Filesystem`) also read `_aria_index/index.json.gz` and `_aria_index/art/` as a fallback when `aria-library-index.json` is not present, turning the same uploaded folder into cached `remote://` tracks for Android, Android Auto, and desktop (see [REMOTE_STORAGE.md](./REMOTE_STORAGE.md)).
+- **Unified mobile / remote streaming:** Remote storage targets (`Google Drive`, `WebDAV`, `SMB`, `Filesystem`) also read `_aria_index/index.json.gz`, `_aria_index/playlists.json.gz` (or plain `playlists.json`), and `_aria_index/art/` as a fallback when `aria-library-index.json` / `aria-playlists-index.json` are not present, turning the same uploaded folder into cached `remote://` tracks and playlists for Android, Android Auto, and desktop (see [REMOTE_STORAGE.md](./REMOTE_STORAGE.md)).
 
 `LibrarySnapshot` stores:
 

@@ -7,9 +7,11 @@ use std::{
 };
 
 use aria_domain::{
-    AppEvent, CatalogRule, LibraryEvent, LibraryFieldMapping, PortableIndexProbe,
-    PortableLibraryIndex, PortableTrackEntry, ScanProgress, ScannedTrack, PORTABLE_INDEX_ART_DIR,
+    AppEvent, CatalogRule, LibraryEvent, LibraryFieldMapping, Playlist, PortableIndexProbe,
+    PortableLibraryIndex, PortablePlaylistEntry, PortablePlaylistTrackEntry,
+    PortablePlaylistsIndex, PortableTrackEntry, ScanProgress, ScannedTrack, PORTABLE_INDEX_ART_DIR,
     PORTABLE_INDEX_DIR, PORTABLE_INDEX_FILE_GZ, PORTABLE_INDEX_FILE_JSON, PORTABLE_INDEX_VERSION,
+    PORTABLE_PLAYLISTS_FILE_GZ, PORTABLE_PLAYLISTS_FILE_JSON,
 };
 use chrono::Utc;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
@@ -44,6 +46,14 @@ pub fn portable_index_gz_path(root_path: &Path) -> PathBuf {
 
 pub fn portable_index_json_path(root_path: &Path) -> PathBuf {
     portable_index_dir(root_path).join(PORTABLE_INDEX_FILE_JSON)
+}
+
+pub fn portable_playlists_gz_path(root_path: &Path) -> PathBuf {
+    portable_index_dir(root_path).join(PORTABLE_PLAYLISTS_FILE_GZ)
+}
+
+pub fn portable_playlists_json_path(root_path: &Path) -> PathBuf {
+    portable_index_dir(root_path).join(PORTABLE_PLAYLISTS_FILE_JSON)
 }
 
 pub fn portable_index_art_dir(root_path: &Path) -> PathBuf {
@@ -318,6 +328,238 @@ pub(crate) fn import_portable_index_with_compiled_rules(
     })
 }
 
+/// Exports playlists whose tracks reside in `root_path` into
+/// `<root>/_aria_index/playlists.json.gz` using portable POSIX relative paths.
+pub fn export_portable_playlists(
+    root_path: &Path,
+    tracks: &[ScannedTrack],
+    playlists: &[Playlist],
+) -> Result<usize, LibraryError> {
+    let root_str = root_path.to_string_lossy().to_string();
+    let index_dir = portable_index_dir(root_path);
+    fs::create_dir_all(&index_dir).map_err(|err| LibraryError::PortableIndexWriteFailure {
+        path: root_str.clone(),
+        message: format!("failed to create {}: {err}", index_dir.display()),
+    })?;
+
+    let track_by_id: HashMap<&str, &ScannedTrack> =
+        tracks.iter().map(|t| (t.id.as_str(), t)).collect();
+    let now = Utc::now().to_rfc3339();
+
+    let mut entries: Vec<PortablePlaylistEntry> = Vec::new();
+    for playlist in playlists {
+        let mut pl_tracks: Vec<PortablePlaylistTrackEntry> = Vec::new();
+        for track_id in &playlist.track_ids {
+            let Some(track) = track_by_id.get(track_id.as_str()) else {
+                continue;
+            };
+            let Some(relative_path) = track_relative_to_root(&root_str, &track.path) else {
+                continue;
+            };
+
+            let title = track
+                .mapped_fields
+                .get("title")
+                .and_then(|v| v.first())
+                .cloned()
+                .unwrap_or_else(|| track.file_name.clone());
+            let composer = track
+                .mapped_fields
+                .get("composer")
+                .and_then(|v| v.first())
+                .cloned();
+            let album = track
+                .mapped_fields
+                .get("album")
+                .and_then(|v| v.first())
+                .cloned();
+
+            pl_tracks.push(PortablePlaylistTrackEntry {
+                relative_path,
+                title,
+                composer,
+                album,
+                duration_ms: track.audio.duration_ms,
+            });
+        }
+
+        if pl_tracks.is_empty() {
+            continue;
+        }
+
+        entries.push(PortablePlaylistEntry {
+            id: playlist.id.clone(),
+            name: playlist.name.clone(),
+            collage_seed: playlist.collage_seed,
+            created_at: playlist.created_at.clone(),
+            updated_at: now.clone(),
+            tracks: pl_tracks,
+        });
+    }
+
+    let exported_count = entries.len();
+    let payload = PortablePlaylistsIndex {
+        version: PORTABLE_INDEX_VERSION,
+        generated_at: now,
+        playlists: entries,
+    };
+
+    let target_gz = portable_playlists_gz_path(root_path);
+    write_gzip_atomic(&target_gz, PORTABLE_PLAYLISTS_FILE_GZ, |w| {
+        serde_json::to_writer(w, &payload)
+    })
+    .map_err(|err| LibraryError::PortableIndexWriteFailure {
+        path: root_str,
+        message: err,
+    })?;
+
+    let legacy_plain = portable_playlists_json_path(root_path);
+    if legacy_plain.is_file() {
+        let _ = fs::remove_file(&legacy_plain);
+    }
+
+    Ok(exported_count)
+}
+
+/// Parses a portable playlists index from raw bytes (gzip-compressed or plain UTF-8 JSON).
+pub fn parse_portable_playlists_bytes(
+    bytes: &[u8],
+    is_gzip: bool,
+    source_label: &str,
+) -> Result<PortablePlaylistsIndex, LibraryError> {
+    let index: PortablePlaylistsIndex = if is_gzip {
+        let decoder = GzDecoder::new(BufReader::new(Cursor::new(bytes)));
+        serde_json::from_reader(BufReader::new(decoder)).map_err(|err| {
+            LibraryError::PortableIndexInvalid {
+                path: source_label.to_string(),
+                message: format!("failed to parse gzipped playlists index: {err}"),
+            }
+        })?
+    } else {
+        serde_json::from_slice(bytes).map_err(|err| LibraryError::PortableIndexInvalid {
+            path: source_label.to_string(),
+            message: format!("failed to parse JSON playlists index: {err}"),
+        })?
+    };
+
+    if index.version == 0 || index.version > PORTABLE_INDEX_VERSION {
+        return Err(LibraryError::PortableIndexInvalid {
+            path: source_label.to_string(),
+            message: format!(
+                "unsupported portable playlists version {} (expected <= {})",
+                index.version, PORTABLE_INDEX_VERSION
+            ),
+        });
+    }
+
+    Ok(index)
+}
+
+/// Reads `<root>/_aria_index/playlists.json.gz` (or plain `playlists.json` fallback) if present.
+pub fn read_portable_playlists(
+    root_path: &Path,
+) -> Result<Option<PortablePlaylistsIndex>, LibraryError> {
+    let gz_path = portable_playlists_gz_path(root_path);
+    if gz_path.is_file() {
+        let bytes = fs::read(&gz_path).map_err(|err| LibraryError::PortableIndexInvalid {
+            path: root_path.to_string_lossy().into_owned(),
+            message: format!("failed to read {}: {err}", gz_path.display()),
+        })?;
+        return parse_portable_playlists_bytes(&bytes, true, &gz_path.to_string_lossy()).map(Some);
+    }
+
+    let json_path = portable_playlists_json_path(root_path);
+    if json_path.is_file() {
+        let bytes = fs::read(&json_path).map_err(|err| LibraryError::PortableIndexInvalid {
+            path: root_path.to_string_lossy().into_owned(),
+            message: format!("failed to read {}: {err}", json_path.display()),
+        })?;
+        return parse_portable_playlists_bytes(&bytes, false, &json_path.to_string_lossy())
+            .map(Some);
+    }
+
+    Ok(None)
+}
+
+/// Resolves portable playlist entries against tracks in `library_tracks` by rebasing each
+/// relative track path onto `root_path` (works across drive letters and operating systems).
+pub fn resolve_portable_playlists_for_root(
+    root_path: &Path,
+    index: &PortablePlaylistsIndex,
+    library_tracks: &[ScannedTrack],
+) -> Vec<Playlist> {
+    let canonical_key = |p: &Path| -> String {
+        let raw = p.to_string_lossy();
+        #[cfg(target_os = "windows")]
+        {
+            raw.replace('/', "\\").to_lowercase()
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            raw.into_owned()
+        }
+    };
+
+    let track_by_path: HashMap<String, &ScannedTrack> = library_tracks
+        .iter()
+        .filter(|t| !t.path.starts_with("remote://"))
+        .map(|t| (canonical_key(Path::new(&t.path)), t))
+        .collect();
+
+    let mut resolved_playlists = Vec::new();
+    for entry in &index.playlists {
+        let mut resolved_ids: Vec<String> = Vec::new();
+        for trk in &entry.tracks {
+            if let Ok(rebased) = rebase_relative_path(root_path, &trk.relative_path) {
+                if let Some(found) = track_by_path.get(&canonical_key(&rebased)) {
+                    if !resolved_ids.contains(&found.id) {
+                        resolved_ids.push(found.id.clone());
+                    }
+                    continue;
+                }
+            }
+
+            // Fallback: match by title + album in case file was relocated within the root
+            if let Some(found) = library_tracks.iter().find(|t| {
+                let title_ok = t
+                    .mapped_fields
+                    .get("title")
+                    .and_then(|v| v.first())
+                    .map(|s| s.as_str())
+                    .unwrap_or(&t.file_name)
+                    .eq_ignore_ascii_case(&trk.title);
+                let album_ok = match trk.album.as_deref() {
+                    Some(alb) => t
+                        .mapped_fields
+                        .get("album")
+                        .and_then(|v| v.first())
+                        .map(|s| s.as_str())
+                        .unwrap_or("")
+                        .eq_ignore_ascii_case(alb),
+                    None => true,
+                };
+                title_ok && album_ok
+            }) {
+                if !resolved_ids.contains(&found.id) {
+                    resolved_ids.push(found.id.clone());
+                }
+            }
+        }
+
+        if !resolved_ids.is_empty() {
+            resolved_playlists.push(Playlist {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                collage_seed: entry.collage_seed,
+                track_ids: resolved_ids,
+                created_at: entry.created_at.clone(),
+            });
+        }
+    }
+
+    resolved_playlists
+}
+
 /// Parses a portable index from raw bytes (either gzip-compressed or plain UTF-8 JSON)
 /// and validates its schema version.
 pub fn parse_portable_index_bytes(
@@ -452,6 +694,15 @@ fn read_portable_index_file(
 }
 
 fn write_gzip_json_atomic(target: &Path, payload: &PortableLibraryIndex) -> Result<(), String> {
+    write_gzip_atomic(target, PORTABLE_INDEX_FILE_GZ, |w| {
+        serde_json::to_writer(w, payload)
+    })
+}
+
+fn write_gzip_atomic<F>(target: &Path, file_label: &str, write_json: F) -> Result<(), String>
+where
+    F: FnOnce(&mut GzEncoder<BufWriter<File>>) -> Result<(), serde_json::Error>,
+{
     let parent = target
         .parent()
         .ok_or_else(|| "portable index target has no parent directory".to_string())?;
@@ -460,14 +711,13 @@ fn write_gzip_json_atomic(target: &Path, payload: &PortableLibraryIndex) -> Resu
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = parent.join(format!("{PORTABLE_INDEX_FILE_GZ}.tmp.{pid}.{nonce}"));
+    let tmp_path = parent.join(format!("{file_label}.tmp.{pid}.{nonce}"));
 
     let write_res = (|| -> Result<(), String> {
         let file = File::create(&tmp_path).map_err(|e| format!("create temp file: {e}"))?;
         let buf_writer = BufWriter::new(file);
         let mut encoder = GzEncoder::new(buf_writer, Compression::default());
-        serde_json::to_writer(&mut encoder, payload)
-            .map_err(|e| format!("serialize index JSON: {e}"))?;
+        write_json(&mut encoder).map_err(|e| format!("serialize index JSON: {e}"))?;
         let mut buf_writer = encoder
             .finish()
             .map_err(|e| format!("finalize gzip stream: {e}"))?;
@@ -753,14 +1003,17 @@ mod tests {
     };
 
     use aria_domain::{
-        default_catalog_rules, default_field_mappings, AudioPropertiesSnapshot,
-        PortableLibraryIndex, PortableTrackEntry, ScannedTrack, PORTABLE_INDEX_VERSION,
+        default_catalog_rules, default_field_mappings, AudioPropertiesSnapshot, Playlist,
+        PortableLibraryIndex, PortablePlaylistEntry, PortablePlaylistTrackEntry,
+        PortablePlaylistsIndex, PortableTrackEntry, ScannedTrack, PORTABLE_INDEX_VERSION,
     };
 
     use super::{
-        export_portable_index, import_portable_index, portable_index_art_dir,
-        portable_index_gz_path, portable_index_json_path, probe_portable_index,
-        rebase_relative_path, track_relative_to_root, validate_art_file_name,
+        export_portable_index, export_portable_playlists, import_portable_index,
+        portable_index_art_dir, portable_index_gz_path, portable_index_json_path,
+        portable_playlists_gz_path, portable_playlists_json_path, probe_portable_index,
+        read_portable_playlists, rebase_relative_path, resolve_portable_playlists_for_root,
+        track_relative_to_root, validate_art_file_name,
     };
 
     fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -987,5 +1240,185 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn export_read_and_resolve_portable_playlists_across_mount_points() {
+        let src_root = unique_temp_dir("aria_portable_pl_src");
+        let other_root = unique_temp_dir("aria_portable_pl_other");
+        let dst_root = unique_temp_dir("aria_portable_pl_dst");
+        let import_cache = unique_temp_dir("aria_portable_pl_cache");
+
+        let album_dir = src_root.join("Bach").join("Goldberg");
+        fs::create_dir_all(&album_dir).unwrap();
+        let t1_path = album_dir.join("01 Aria.flac");
+        let t2_path = album_dir.join("02 Var 1.flac");
+        let other_path = other_root.join("Chopin").join("01 Ballade.flac");
+        fs::create_dir_all(other_path.parent().unwrap()).unwrap();
+        fs::write(&t1_path, b"dummy1").unwrap();
+        fs::write(&t2_path, b"dummy2").unwrap();
+        fs::write(&other_path, b"dummy3").unwrap();
+
+        let mut t1 = make_scanned_track(&t1_path, "Aria, BWV 988", "Johann Sebastian Bach", None);
+        t1.mapped_fields.insert("title".into(), vec!["Aria, BWV 988".into()]);
+        t1.mapped_fields.insert("album".into(), vec!["Goldberg Variations".into()]);
+        t1.mapped_fields.insert("composer".into(), vec!["Johann Sebastian Bach".into()]);
+
+        let mut t2 = make_scanned_track(&t2_path, "Variation 1", "Johann Sebastian Bach", None);
+        t2.mapped_fields.insert("title".into(), vec!["Variation 1".into()]);
+        t2.mapped_fields.insert("album".into(), vec!["Goldberg Variations".into()]);
+        t2.mapped_fields.insert("composer".into(), vec!["Johann Sebastian Bach".into()]);
+
+        let other_track = make_scanned_track(&other_path, "Ballade No. 1", "Frederic Chopin", None);
+        let all_tracks = vec![t1.clone(), t2.clone(), other_track.clone()];
+
+        let playlists = vec![
+            Playlist {
+                id: "pl_favs".into(),
+                name: "Favorites".into(),
+                collage_seed: 7,
+                track_ids: vec![t1.id.clone(), other_track.id.clone(), t2.id.clone()],
+                created_at: Some("2026-12-14T10:00:00Z".into()),
+            },
+            Playlist {
+                id: "pl_other_only".into(),
+                name: "Other Root Only".into(),
+                collage_seed: 9,
+                track_ids: vec![other_track.id.clone()],
+                created_at: None,
+            },
+        ];
+
+        // Plant a legacy plain playlists.json to verify gzip export removes it
+        fs::create_dir_all(super::portable_index_dir(&src_root)).unwrap();
+        let legacy_plain = portable_playlists_json_path(&src_root);
+        fs::write(&legacy_plain, b"{}").unwrap();
+
+        export_portable_index(&src_root, &[t1.clone(), t2.clone()]).expect("export index");
+        let exported_count =
+            export_portable_playlists(&src_root, &all_tracks, &playlists).expect("export playlists");
+        assert_eq!(exported_count, 1, "only playlists with tracks in src_root should be exported");
+        assert!(portable_playlists_gz_path(&src_root).is_file());
+        assert!(!legacy_plain.exists(), "legacy plain playlists.json should be removed");
+
+        // Verify stored paths are POSIX relative paths
+        let parsed = read_portable_playlists(&src_root)
+            .expect("read playlists")
+            .expect("playlists index exists");
+        assert_eq!(parsed.playlists.len(), 1);
+        assert_eq!(parsed.playlists[0].id, "pl_favs");
+        assert_eq!(parsed.playlists[0].tracks.len(), 2);
+        assert_eq!(parsed.playlists[0].tracks[0].relative_path, "Bach/Goldberg/01 Aria.flac");
+        assert_eq!(parsed.playlists[0].tracks[1].relative_path, "Bach/Goldberg/02 Var 1.flac");
+
+        // Copy ONLY _aria_index/ to a different mount point (dst_root) and import + resolve
+        let dst_index_dir = super::portable_index_dir(&dst_root);
+        fs::create_dir_all(&dst_index_dir).unwrap();
+        fs::copy(
+            portable_index_gz_path(&src_root),
+            portable_index_gz_path(&dst_root),
+        )
+        .unwrap();
+        fs::copy(
+            portable_playlists_gz_path(&src_root),
+            portable_playlists_gz_path(&dst_root),
+        )
+        .unwrap();
+
+        let imported = import_portable_index(
+            &dst_root,
+            &default_field_mappings(),
+            &default_catalog_rules(),
+            &import_cache,
+            None,
+        )
+        .expect("import tracks at new mount point");
+
+        let dst_playlists_index = read_portable_playlists(&dst_root)
+            .expect("read playlists at new mount point")
+            .expect("playlists exist at new mount point");
+        let resolved =
+            resolve_portable_playlists_for_root(&dst_root, &dst_playlists_index, &imported.tracks);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, "pl_favs");
+        assert_eq!(resolved[0].name, "Favorites");
+        assert_eq!(resolved[0].collage_seed, 7);
+        assert_eq!(
+            resolved[0].track_ids,
+            vec![
+                dst_root
+                    .join("Bach")
+                    .join("Goldberg")
+                    .join("01 Aria.flac")
+                    .to_string_lossy()
+                    .into_owned(),
+                dst_root
+                    .join("Bach")
+                    .join("Goldberg")
+                    .join("02 Var 1.flac")
+                    .to_string_lossy()
+                    .into_owned(),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&src_root);
+        let _ = fs::remove_dir_all(&other_root);
+        let _ = fs::remove_dir_all(&dst_root);
+        let _ = fs::remove_dir_all(&import_cache);
+    }
+
+    #[test]
+    fn portable_playlists_supports_plain_json_fallback_and_ignores_unsafe_paths() {
+        let root = unique_temp_dir("aria_portable_pl_plain");
+        fs::create_dir_all(super::portable_index_dir(&root)).unwrap();
+
+        let valid_path = root.join("Mozart").join("01.flac");
+        let mut valid_track =
+            make_scanned_track(&valid_path, "Allegro", "Wolfgang Amadeus Mozart", None);
+        valid_track.mapped_fields.insert("title".into(), vec!["Allegro".into()]);
+        valid_track.mapped_fields.insert("album".into(), vec!["Symphony 41".into()]);
+
+        let payload = PortablePlaylistsIndex {
+            version: PORTABLE_INDEX_VERSION,
+            generated_at: "2026-12-14T12:00:00Z".into(),
+            playlists: vec![PortablePlaylistEntry {
+                id: "pl_plain".into(),
+                name: "Mozart Plain".into(),
+                collage_seed: 1,
+                created_at: None,
+                updated_at: "2026-12-14T12:00:00Z".into(),
+                tracks: vec![
+                    PortablePlaylistTrackEntry {
+                        relative_path: "../outside.flac".into(),
+                        title: "Unmatched Secret".into(),
+                        composer: None,
+                        album: Some("Other Album".into()),
+                        duration_ms: 1000,
+                    },
+                    PortablePlaylistTrackEntry {
+                        relative_path: "Mozart/01.flac".into(),
+                        title: "Allegro".into(),
+                        composer: Some("Wolfgang Amadeus Mozart".into()),
+                        album: Some("Symphony 41".into()),
+                        duration_ms: 215_000,
+                    },
+                ],
+            }],
+        };
+
+        fs::write(
+            portable_playlists_json_path(&root),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .unwrap();
+
+        let read_back = read_portable_playlists(&root)
+            .expect("read plain playlists.json")
+            .expect("plain playlists.json exists");
+        let resolved = resolve_portable_playlists_for_root(&root, &read_back, &[valid_track.clone()]);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].track_ids, vec![valid_track.id]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

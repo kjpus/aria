@@ -167,6 +167,7 @@ impl AppCore {
         core.spawn_playback_publisher();
         core.spawn_output_device_monitor();
         core.spawn_remote_sync_worker();
+        core.spawn_portable_playlist_sync_worker();
         Ok(core)
     }
 
@@ -357,6 +358,7 @@ impl AppCore {
         self.emit(AppEvent::Playlists(PlaylistEvent::SnapshotChanged(
             snapshot.clone(),
         )));
+        self.spawn_export_portable_playlists(None);
         Ok(snapshot)
     }
 
@@ -369,6 +371,7 @@ impl AppCore {
         self.emit(AppEvent::Playlists(PlaylistEvent::SnapshotChanged(
             snapshot.clone(),
         )));
+        self.spawn_export_portable_playlists(None);
         Ok(snapshot)
     }
 
@@ -381,6 +384,7 @@ impl AppCore {
         self.emit(AppEvent::Playlists(PlaylistEvent::SnapshotChanged(
             snapshot.clone(),
         )));
+        self.spawn_export_portable_playlists(None);
         Ok(snapshot)
     }
 
@@ -392,6 +396,7 @@ impl AppCore {
         self.emit(AppEvent::Playlists(PlaylistEvent::SnapshotChanged(
             snapshot.clone(),
         )));
+        self.spawn_export_portable_playlists(None);
         Ok(snapshot)
     }
 
@@ -403,6 +408,7 @@ impl AppCore {
         self.emit(AppEvent::Playlists(PlaylistEvent::SnapshotChanged(
             snapshot.clone(),
         )));
+        self.spawn_export_portable_playlists(None);
         Ok(snapshot)
     }
 
@@ -548,6 +554,7 @@ impl AppCore {
         self.emit(AppEvent::Playlists(PlaylistEvent::SnapshotChanged(
             snapshot.clone(),
         )));
+        self.spawn_export_portable_playlists(None);
         Ok(snapshot)
     }
 
@@ -560,6 +567,7 @@ impl AppCore {
         self.emit(AppEvent::Playlists(PlaylistEvent::SnapshotChanged(
             snapshot.clone(),
         )));
+        self.spawn_export_portable_playlists(None);
         Ok(snapshot)
     }
 
@@ -571,6 +579,7 @@ impl AppCore {
         self.emit(AppEvent::Playlists(PlaylistEvent::SnapshotChanged(
             snapshot.clone(),
         )));
+        self.spawn_export_portable_playlists(None);
         Ok(snapshot)
     }
 
@@ -607,11 +616,185 @@ impl AppCore {
         &self,
         path: String,
     ) -> Result<LibrarySnapshot, AppCoreError> {
-        let snapshot = self.library.export_root_index(path).await?;
+        let snapshot = self.library.export_root_index(path.clone()).await?;
+        let playlists = self.playlists.snapshot().await.playlists;
+        let root_path_buf = std::path::PathBuf::from(&path);
+        let tracks = snapshot.tracks.clone();
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
+            aria_library::export_portable_playlists(&root_path_buf, &tracks, &playlists)
+        })
+        .await
+        {
+            aria_domain::log_diagnostic(
+                aria_domain::DiagnosticSubsystem::Storage,
+                aria_domain::DiagnosticLogLevel::Warn,
+                format!("Could not export portable playlists for '{path}': {err}"),
+                None,
+            );
+        }
         self.emit(AppEvent::Library(LibraryEvent::SnapshotChanged(
             snapshot.clone(),
         )));
         Ok(snapshot)
+    }
+
+    fn spawn_export_portable_playlists(&self, only_root: Option<String>) {
+        let library = self.library.clone();
+        let playlists = self.playlists.clone();
+        tokio::spawn(async move {
+            let lib_snapshot = library.snapshot().await;
+            let pl_snapshot = playlists.snapshot().await;
+            let target_roots: Vec<String> = lib_snapshot
+                .roots
+                .iter()
+                .filter(|r| {
+                    r.mode == LibraryRootMode::LocalScan
+                        && r.export_index
+                        && only_root
+                            .as_deref()
+                            .is_none_or(|only| r.path.eq_ignore_ascii_case(only))
+                })
+                .map(|r| r.path.clone())
+                .collect();
+            if target_roots.is_empty() {
+                return;
+            }
+            let tracks = lib_snapshot.tracks;
+            let pl_list = pl_snapshot.playlists;
+            let _ = tokio::task::spawn_blocking(move || {
+                for root_path in target_roots {
+                    if let Err(err) = aria_library::export_portable_playlists(
+                        std::path::Path::new(&root_path),
+                        &tracks,
+                        &pl_list,
+                    ) {
+                        aria_domain::log_diagnostic(
+                            aria_domain::DiagnosticSubsystem::Storage,
+                            aria_domain::DiagnosticLogLevel::Warn,
+                            format!(
+                                "Skipped portable playlists export for '{root_path}': {err}"
+                            ),
+                            None,
+                        );
+                    }
+                }
+            })
+            .await;
+        });
+    }
+
+    fn spawn_portable_playlist_sync_worker(&self) {
+        let mut events = self.events.subscribe();
+        let playlists = self.playlists.clone();
+        let event_tx = self.events.clone();
+        let initial_scan_at = self.library.snapshot_now().last_scan_at;
+
+        tokio::spawn(async move {
+            let mut last_handled_scan_at = initial_scan_at;
+            loop {
+                match events.recv().await {
+                    Ok(AppEvent::Library(LibraryEvent::SnapshotChanged(snapshot))) => {
+                        if snapshot.is_scanning
+                            || snapshot.last_scan_at.is_none()
+                            || snapshot.last_scan_at == last_handled_scan_at
+                        {
+                            continue;
+                        }
+                        last_handled_scan_at = snapshot.last_scan_at.clone();
+
+                        // 1. Export _aria_index/playlists.json.gz for LocalScan roots with export_index=true
+                        let local_export_roots: Vec<String> = snapshot
+                            .roots
+                            .iter()
+                            .filter(|r| r.mode == LibraryRootMode::LocalScan && r.export_index)
+                            .map(|r| r.path.clone())
+                            .collect();
+                        if !local_export_roots.is_empty() {
+                            let pl_list = playlists.snapshot().await.playlists;
+                            let tracks = snapshot.tracks.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                for root_path in local_export_roots {
+                                    if let Err(err) = aria_library::export_portable_playlists(
+                                        std::path::Path::new(&root_path),
+                                        &tracks,
+                                        &pl_list,
+                                    ) {
+                                        aria_domain::log_diagnostic(
+                                            aria_domain::DiagnosticSubsystem::Storage,
+                                            aria_domain::DiagnosticLogLevel::Warn,
+                                            format!(
+                                                "Skipped portable playlists export for '{root_path}': {err}"
+                                            ),
+                                            None,
+                                        );
+                                    }
+                                }
+                            })
+                            .await;
+                        }
+
+                        // 2. Import _aria_index/playlists.json.gz for desktop PortableIndex roots
+                        let indexed_roots: Vec<String> = snapshot
+                            .roots
+                            .iter()
+                            .filter(|r| r.mode == LibraryRootMode::PortableIndex)
+                            .map(|r| r.path.clone())
+                            .collect();
+                        if !indexed_roots.is_empty() {
+                            let tracks = snapshot.tracks.clone();
+                            let imported_playlists = tokio::task::spawn_blocking(move || {
+                                let mut imported = Vec::new();
+                                for root_path in indexed_roots {
+                                    let root = std::path::Path::new(&root_path);
+                                    if let Ok(Some(pl_index)) =
+                                        aria_library::read_portable_playlists(root)
+                                    {
+                                        imported.extend(
+                                            aria_library::resolve_portable_playlists_for_root(
+                                                root,
+                                                &pl_index,
+                                                &tracks,
+                                            ),
+                                        );
+                                    }
+                                }
+                                imported
+                            })
+                            .await
+                            .unwrap_or_default();
+
+                            if !imported_playlists.is_empty() {
+                                let current = playlists.snapshot().await;
+                                let mut changed = false;
+                                for pl in imported_playlists {
+                                    let needs_update = current
+                                        .playlists
+                                        .iter()
+                                        .find(|existing| existing.id == pl.id)
+                                        .is_none_or(|existing| {
+                                            existing.track_ids != pl.track_ids
+                                                || existing.name != pl.name
+                                        });
+                                    if needs_update {
+                                        let _ = playlists.import_synced_playlist(pl).await;
+                                        changed = true;
+                                    }
+                                }
+                                if changed {
+                                    let updated = playlists.snapshot().await;
+                                    let _ = event_tx.send(AppEvent::Playlists(
+                                        PlaylistEvent::SnapshotChanged(updated),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     pub async fn read_track_raw_tags(
@@ -3116,7 +3299,12 @@ impl AppCore {
                                 resolved_track_ids.push(track.id.clone());
                                 continue;
                             }
-                            // 2. Match by remote path suffix
+                            // 2. Exact match by remote://target_id/relative_path (or suffix fallback)
+                            let exact_remote_path = format!("remote://{}/{}", target.id, rpt.relative_path);
+                            if let Some(track) = library_snapshot.tracks.iter().find(|t| t.path == exact_remote_path) {
+                                resolved_track_ids.push(track.id.clone());
+                                continue;
+                            }
                             let remote_suffix = format!("{}/{}", target.id, rpt.relative_path);
                             if let Some(track) = library_snapshot.tracks.iter().find(|t| t.path.ends_with(&remote_suffix)) {
                                 resolved_track_ids.push(track.id.clone());

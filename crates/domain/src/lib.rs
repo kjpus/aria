@@ -35,9 +35,10 @@ pub use library::{
     canonical_field_mapping_format, default_catalog_rules, default_field_mappings,
     AudioPropertiesSnapshot, CatalogRule, FieldExportRequest, LibraryFieldMapping, LibraryRoot,
     LibraryRootMode, LibraryRootUpdate, LibrarySnapshot, PortableIndexProbe, PortableLibraryIndex,
-    PortableTrackEntry, ScanProgress, ScannedTrack, TagInventoryEntry, TrackTagEditRequest,
-    TrackTagEditUpdate, PORTABLE_INDEX_ART_DIR, PORTABLE_INDEX_DIR, PORTABLE_INDEX_FILE_GZ,
-    PORTABLE_INDEX_FILE_JSON, PORTABLE_INDEX_VERSION,
+    PortablePlaylistEntry, PortablePlaylistTrackEntry, PortablePlaylistsIndex, PortableTrackEntry,
+    ScanProgress, ScannedTrack, TagInventoryEntry, TrackTagEditRequest, TrackTagEditUpdate,
+    PORTABLE_INDEX_ART_DIR, PORTABLE_INDEX_DIR, PORTABLE_INDEX_FILE_GZ, PORTABLE_INDEX_FILE_JSON,
+    PORTABLE_INDEX_VERSION, PORTABLE_PLAYLISTS_FILE_GZ, PORTABLE_PLAYLISTS_FILE_JSON,
 };
 pub use playback::{
     OutputDeviceSnapshot, PlayTrackRequest, PlaybackSessionSnapshot, PlaybackSnapshot,

@@ -8,8 +8,9 @@ use aria_domain::{
     default_catalog_rules, default_field_mappings, AlbumManifest, ManifestTrack,
     MasterAlbumSummary, MasterLibraryIndex, Playlist, RemotePlaylistManifest,
     RemotePlaylistSummary, RemotePlaylistTrack, RemoteSyncProgressEvent, RemoteSyncedItem,
-    RemoteTarget, ScannedTrack, UploadFailedItem, UploadProgressEvent, PORTABLE_INDEX_ART_DIR,
-    PORTABLE_INDEX_DIR, PORTABLE_INDEX_FILE_GZ, PORTABLE_INDEX_FILE_JSON,
+    RemoteTarget, ScannedTrack, UploadFailedItem, UploadProgressEvent, CURRENT_MANIFEST_VERSION,
+    PORTABLE_INDEX_ART_DIR, PORTABLE_INDEX_DIR, PORTABLE_INDEX_FILE_GZ, PORTABLE_INDEX_FILE_JSON,
+    PORTABLE_PLAYLISTS_FILE_GZ, PORTABLE_PLAYLISTS_FILE_JSON,
 };
 use aria_library::{
     is_valid_portable_art_file_name,
@@ -22,7 +23,8 @@ use aria_library::{
         effective_album_directory, sanitize_path_segment, serialize_manifest,
         serialize_master_index, serialize_master_playlist_index, serialize_playlist_manifest,
     },
-    map_portable_track_fields, parse_portable_index_bytes, validate_portable_relative_path,
+    map_portable_track_fields, parse_portable_index_bytes, parse_portable_playlists_bytes,
+    validate_portable_relative_path,
 };
 use chrono::Utc;
 use sha2::{Digest, Sha256};
@@ -2031,7 +2033,8 @@ async fn try_sync_remote_portable_index(
 }
 
 /// Discovers and synchronizes remote playlists from a target.
-/// Reads aria-playlists-index.json and each playlist manifest.
+/// Reads `aria-playlists-index.json` and each playlist manifest, falling back to
+/// `_aria_index/playlists.json.gz` (or `_aria_index/playlists.json`) when absent.
 pub async fn sync_remote_playlists(
     backend: Arc<dyn RemoteStorageBackend>,
     target: &RemoteTarget,
@@ -2039,7 +2042,7 @@ pub async fn sync_remote_playlists(
     let index_bytes = match backend.read_bytes("aria-playlists-index.json").await {
         Ok(bytes) => bytes,
         Err(RemoteStorageError::NotFound(_)) => {
-            return Ok(Vec::new());
+            return try_sync_remote_portable_playlists(backend, target).await;
         }
         Err(err) => return Err(err),
     };
@@ -2072,6 +2075,70 @@ pub async fn sync_remote_playlists(
                 );
             }
         }
+    }
+
+    Ok(manifests)
+}
+
+async fn try_sync_remote_portable_playlists(
+    backend: Arc<dyn RemoteStorageBackend>,
+    target: &RemoteTarget,
+) -> Result<Vec<RemotePlaylistManifest>, RemoteStorageError> {
+    let gz_path = format!("{PORTABLE_INDEX_DIR}/{PORTABLE_PLAYLISTS_FILE_GZ}");
+    let json_path = format!("{PORTABLE_INDEX_DIR}/{PORTABLE_PLAYLISTS_FILE_JSON}");
+
+    let (bytes, is_gzip, source_label) = match backend.read_bytes(&gz_path).await {
+        Ok(bytes) => (bytes, true, gz_path),
+        Err(RemoteStorageError::NotFound(_)) => match backend.read_bytes(&json_path).await {
+            Ok(bytes) => (bytes, false, json_path),
+            Err(RemoteStorageError::NotFound(_)) => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        },
+        Err(err) => return Err(err),
+    };
+
+    let portable = parse_portable_playlists_bytes(&bytes, is_gzip, &source_label)
+        .map_err(|e| RemoteStorageError::Serialization(e.to_string()))?;
+
+    let mut manifests = Vec::with_capacity(portable.playlists.len());
+    for entry in portable.playlists {
+        let mut tracks = Vec::with_capacity(entry.tracks.len());
+        for trk in entry.tracks {
+            let rel_path = match validate_portable_relative_path(&trk.relative_path) {
+                Ok(valid) => valid,
+                Err(err) => {
+                    tracing::warn!(
+                        "Skipping invalid portable playlist track path '{}' in playlist '{}': {err}",
+                        trk.relative_path,
+                        entry.name
+                    );
+                    continue;
+                }
+            };
+            let track_id = portable_remote_hash_id("pidx_", &target.id, &rel_path);
+            tracks.push(RemotePlaylistTrack {
+                track_id,
+                relative_path: rel_path,
+                title: trk.title,
+                composer: trk.composer,
+                album: trk.album,
+                duration_ms: trk.duration_ms,
+            });
+        }
+
+        if tracks.is_empty() {
+            continue;
+        }
+
+        manifests.push(RemotePlaylistManifest {
+            manifest_version: CURRENT_MANIFEST_VERSION,
+            playlist_id: entry.id,
+            name: entry.name,
+            collage_seed: entry.collage_seed,
+            created_at: entry.created_at,
+            updated_at: entry.updated_at,
+            tracks,
+        });
     }
 
     Ok(manifests)

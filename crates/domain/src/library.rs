@@ -6,6 +6,8 @@ pub const PORTABLE_INDEX_VERSION: u32 = 1;
 pub const PORTABLE_INDEX_DIR: &str = "_aria_index";
 pub const PORTABLE_INDEX_FILE_GZ: &str = "index.json.gz";
 pub const PORTABLE_INDEX_FILE_JSON: &str = "index.json";
+pub const PORTABLE_PLAYLISTS_FILE_GZ: &str = "playlists.json.gz";
+pub const PORTABLE_PLAYLISTS_FILE_JSON: &str = "playlists.json";
 pub const PORTABLE_INDEX_ART_DIR: &str = "art";
 
 fn default_export_index() -> bool {
@@ -92,6 +94,42 @@ pub struct PortableIndexProbe {
     pub generated_at: Option<String>,
     pub track_count: u64,
     pub index_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortablePlaylistsIndex {
+    pub version: u32,
+    pub generated_at: String,
+    #[serde(default)]
+    pub playlists: Vec<PortablePlaylistEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortablePlaylistEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub collage_seed: u32,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    pub updated_at: String,
+    #[serde(default)]
+    pub tracks: Vec<PortablePlaylistTrackEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PortablePlaylistTrackEntry {
+    pub relative_path: String,
+    pub title: String,
+    #[serde(default)]
+    pub composer: Option<String>,
+    #[serde(default)]
+    pub album: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

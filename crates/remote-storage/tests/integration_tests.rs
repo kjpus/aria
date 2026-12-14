@@ -1662,3 +1662,185 @@ async fn test_upload_album_uses_artwork_checksum_and_fingerprint_precheck() {
 
     let _ = tokio::fs::remove_dir_all(&temp_root).await;
 }
+
+#[tokio::test]
+async fn test_sync_remote_playlists_falls_back_to_portable_playlists_index() {
+    use aria_domain::{
+        AudioPropertiesSnapshot, Playlist, PortablePlaylistEntry, PortablePlaylistTrackEntry,
+        PortablePlaylistsIndex, RemoteBackendType, RemoteTarget, ScannedTrack,
+        PORTABLE_INDEX_VERSION,
+    };
+    use aria_library::{
+        export_portable_index, export_portable_playlists,
+        portable_index::{portable_playlists_gz_path, portable_playlists_json_path},
+    };
+    use aria_remote_storage::{sync_remote_library, sync_remote_playlists};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::Arc;
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "aria_remote_portable_pl_test_{}",
+        std::process::id()
+    ));
+    let _ = tokio::fs::remove_dir_all(&temp_root).await;
+    let remote_dir = temp_root.join("remote_root");
+    let art_cache_dir = temp_root.join("art_cache");
+    let album_dir = remote_dir.join("Bach").join("Goldberg");
+    tokio::fs::create_dir_all(&album_dir).await.unwrap();
+    tokio::fs::create_dir_all(&art_cache_dir).await.unwrap();
+
+    let t1_path = album_dir.join("01 Aria.flac");
+    let t2_path = album_dir.join("02 Var 1.flac");
+    tokio::fs::write(&t1_path, b"ARIA FLAC").await.unwrap();
+    tokio::fs::write(&t2_path, b"VAR1 FLAC").await.unwrap();
+
+    let make_track = |p: &std::path::Path, title: &str| ScannedTrack {
+        id: p.to_string_lossy().into_owned(),
+        path: p.to_string_lossy().into_owned(),
+        file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
+        album_art_path: None,
+        audio: AudioPropertiesSnapshot {
+            format: "FLAC".into(),
+            duration_ms: 210_000,
+            sample_rate: Some(96_000),
+            bit_depth: Some(24),
+            channels: Some(2),
+        },
+        raw_tags: BTreeMap::from([
+            ("ALBUM".into(), vec!["Goldberg Variations".into()]),
+            ("TITLE".into(), vec![title.into()]),
+            ("COMPOSER".into(), vec!["Johann Sebastian Bach".into()]),
+        ]),
+        mapped_fields: BTreeMap::from([
+            ("album".into(), vec!["Goldberg Variations".into()]),
+            ("title".into(), vec![title.into()]),
+            ("composer".into(), vec!["Johann Sebastian Bach".into()]),
+        ]),
+    };
+
+    let t1 = make_track(&t1_path, "Aria, BWV 988");
+    let t2 = make_track(&t2_path, "Variation 1");
+    let local_tracks = vec![t1.clone(), t2.clone()];
+
+    let local_playlists = vec![Playlist {
+        id: "favorites".into(),
+        name: "Favorites".into(),
+        collage_seed: 42,
+        track_ids: vec![t1.id.clone(), t2.id.clone()],
+        created_at: Some("2026-12-14T11:00:00Z".into()),
+    }];
+
+    // Export ONLY _aria_index/index.json.gz and _aria_index/playlists.json.gz
+    export_portable_index(&remote_dir, &local_tracks).expect("export portable index");
+    export_portable_playlists(&remote_dir, &local_tracks, &local_playlists)
+        .expect("export portable playlists");
+    assert!(!remote_dir.join("aria-library-index.json").exists());
+    assert!(!remote_dir.join("aria-playlists-index.json").exists());
+    assert!(portable_playlists_gz_path(&remote_dir).is_file());
+
+    let backend = Arc::new(FilesystemBackend::new(&remote_dir));
+    let target = RemoteTarget {
+        id: "gdrive_ro".into(),
+        name: "Work ReadOnly Drive".into(),
+        backend_type: RemoteBackendType::Filesystem,
+        storage_limit_bytes: None,
+        is_enabled: true,
+        config_json: "{}".into(),
+    };
+
+    let lib_sync = sync_remote_library(
+        backend.clone(),
+        &target,
+        &art_cache_dir,
+        &HashSet::new(),
+        &HashSet::new(),
+        None,
+        &HashMap::new(),
+        None,
+    )
+    .await
+    .expect("portable library sync");
+    assert_eq!(lib_sync.synced_tracks.len(), 2);
+
+    let synced_playlists = sync_remote_playlists(backend.clone(), &target)
+        .await
+        .expect("portable playlists sync");
+    assert_eq!(synced_playlists.len(), 1);
+    let fav = &synced_playlists[0];
+    assert_eq!(fav.playlist_id, "favorites");
+    assert_eq!(fav.name, "Favorites");
+    assert_eq!(fav.collage_seed, 42);
+    assert_eq!(fav.tracks.len(), 2);
+
+    // Every synced playlist track's deterministic pidx_ track_id and relative_path must match
+    // the corresponding synced remote track 1:1.
+    let lib_by_id: HashMap<&str, &ScannedTrack> = lib_sync
+        .synced_tracks
+        .iter()
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    for rpt in &fav.tracks {
+        let matched = lib_by_id
+            .get(rpt.track_id.as_str())
+            .expect("playlist track_id must match synced portable track ID");
+        assert_eq!(
+            matched.path,
+            format!("remote://{}/{}", target.id, rpt.relative_path)
+        );
+    }
+
+    // Remove playlists.json.gz and test plain playlists.json fallback + unsafe path rejection
+    tokio::fs::remove_file(portable_playlists_gz_path(&remote_dir))
+        .await
+        .unwrap();
+    let plain_payload = PortablePlaylistsIndex {
+        version: PORTABLE_INDEX_VERSION,
+        generated_at: "2026-12-14T12:00:00Z".into(),
+        playlists: vec![PortablePlaylistEntry {
+            id: "plain_pl".into(),
+            name: "Plain Fallback".into(),
+            collage_seed: 3,
+            created_at: None,
+            updated_at: "2026-12-14T12:00:00Z".into(),
+            tracks: vec![
+                PortablePlaylistTrackEntry {
+                    relative_path: "../traversal.flac".into(),
+                    title: "Bad".into(),
+                    composer: None,
+                    album: None,
+                    duration_ms: 1000,
+                },
+                PortablePlaylistTrackEntry {
+                    relative_path: "Bach/Goldberg/01 Aria.flac".into(),
+                    title: "Aria, BWV 988".into(),
+                    composer: Some("Johann Sebastian Bach".into()),
+                    album: Some("Goldberg Variations".into()),
+                    duration_ms: 210_000,
+                },
+            ],
+        }],
+    };
+    tokio::fs::write(
+        portable_playlists_json_path(&remote_dir),
+        serde_json::to_vec(&plain_payload).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let plain_synced = sync_remote_playlists(backend.clone(), &target)
+        .await
+        .expect("plain playlists.json fallback sync");
+    assert_eq!(plain_synced.len(), 1);
+    assert_eq!(plain_synced[0].playlist_id, "plain_pl");
+    assert_eq!(plain_synced[0].tracks.len(), 1);
+    assert_eq!(
+        plain_synced[0].tracks[0].relative_path,
+        "Bach/Goldberg/01 Aria.flac"
+    );
+    assert!(
+        lib_by_id.contains_key(plain_synced[0].tracks[0].track_id.as_str()),
+        "plain fallback track_id must match synced library track_id"
+    );
+
+    let _ = tokio::fs::remove_dir_all(&temp_root).await;
+}
