@@ -668,7 +668,11 @@ function getTargetConfigSummary(target: RemoteTarget): string {
     }
     if (target.backendType === 'google_drive') {
       const f = cfg.rootFolderName || 'Aria';
-      return `Drive Folder: /${f}`;
+      const scopeSuffix = cfg.scope === 'driveReadonly' ? ' (Read-only)' : '';
+      if (cfg.rootFolderId) {
+        return `Drive Folder ID: ${cfg.rootFolderId}${scopeSuffix}`;
+      }
+      return `Drive Folder: /${f}${scopeSuffix}`;
     }
     if (target.backendType === 'web_dav') {
       return cfg.url ? `URL: ${cfg.url}` : '';
@@ -743,6 +747,8 @@ function AddRemoteDialog({ onClose, onAdded }: AddRemoteDialogProps) {
   const [gdriveClientId, setGdriveClientId] = useState('');
   const [gdriveClientSecret, setGdriveClientSecret] = useState('');
   const [gdriveFolderName, setGdriveFolderName] = useState('Aria');
+  const [gdriveFolderId, setGdriveFolderId] = useState('');
+  const [gdriveReadOnlyExisting, setGdriveReadOnlyExisting] = useState(false);
   const [gdriveAuthUrl, setGdriveAuthUrl] = useState<string | null>(null);
   const [showAdvancedGdrive, setShowAdvancedGdrive] = useState(false);
   const [copiedAuthUrl, setCopiedAuthUrl] = useState(false);
@@ -795,7 +801,7 @@ function AddRemoteDialog({ onClose, onAdded }: AddRemoteDialogProps) {
     return () => {
       window.removeEventListener('focus', handleWindowFocus);
     };
-  }, [gdriveAuthUrl, name, gdriveFolderName, storageLimitGb]);
+  }, [gdriveAuthUrl, name, gdriveFolderName, gdriveFolderId, gdriveReadOnlyExisting, storageLimitGb]);
 
   async function handleStartGdriveAuth() {
     if (!name.trim()) {
@@ -810,6 +816,8 @@ function AddRemoteDialog({ onClose, onAdded }: AddRemoteDialogProps) {
     }
     const limitBytes = parsedLimit.bytes ?? undefined;
     const folder = gdriveFolderName.trim() || 'Aria';
+    const folderId = gdriveFolderId.trim() || undefined;
+    const scope = gdriveReadOnlyExisting ? 'driveReadonly' : 'driveFile';
     setError(null);
     setAuthStatusMessage(null);
     setSubmitting(true);
@@ -820,6 +828,8 @@ function AddRemoteDialog({ onClose, onAdded }: AddRemoteDialogProps) {
         name.trim(),
         folder,
         limitBytes,
+        folderId,
+        scope,
       );
       setGdriveAuthUrl(authUrl);
       try {
@@ -853,7 +863,9 @@ function AddRemoteDialog({ onClose, onAdded }: AddRemoteDialogProps) {
     try {
       const limitBytes = parsedLimit.bytes ?? undefined;
       const folder = gdriveFolderName.trim() || 'Aria';
-      const target = await completeGdriveAuthFlow(name.trim(), folder, limitBytes);
+      const folderId = gdriveFolderId.trim() || undefined;
+      const scope = gdriveReadOnlyExisting ? 'driveReadonly' : 'driveFile';
+      const target = await completeGdriveAuthFlow(name.trim(), folder, limitBytes, folderId, scope);
       const updated = await saveRemoteTarget(target);
       onAdded(updated);
     } catch (err) {
@@ -1131,7 +1143,7 @@ function AddRemoteDialog({ onClose, onAdded }: AddRemoteDialogProps) {
           <>
             <div className="field-stack">
               <label className="field-label" htmlFor="gdrive-folder-name">
-                Drive Folder Name
+                Drive Folder or Shortcut Name
               </label>
               <input
                 id="gdrive-folder-name"
@@ -1141,13 +1153,52 @@ function AddRemoteDialog({ onClose, onAdded }: AddRemoteDialogProps) {
                 onChange={(e) => setGdriveFolderName(e.target.value)}
               />
               <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: '0.2rem' }}>
-                The folder in your Google Drive where your music library will be organized (default: "Aria").
+                Folder or shortcut name in Google Drive (default: "Aria"). Shortcuts pointing to synced folders are followed automatically.
               </div>
             </div>
 
+            <div className="field-stack">
+              <label className="field-label" htmlFor="gdrive-folder-id">
+                Drive Folder ID or URL (Optional)
+              </label>
+              <input
+                id="gdrive-folder-id"
+                type="text"
+                placeholder="Optional — paste a Google Drive folder URL or ID"
+                value={gdriveFolderId}
+                onChange={(e) => setGdriveFolderId(e.target.value)}
+              />
+              <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: '0.2rem' }}>
+                Overrides folder name lookup — useful for pointing directly at a folder under Computers → My Computer.
+              </div>
+            </div>
+
+            <label
+              className="root-item__toggle"
+              style={{ margin: '0.5rem 0 0.25rem 0', fontSize: '0.86rem', color: 'var(--text)' }}
+            >
+              <input
+                checked={gdriveReadOnlyExisting}
+                onChange={(e) => setGdriveReadOnlyExisting(e.target.checked)}
+                type="checkbox"
+              />
+              <span>Read existing Drive folders (Read-only, <code>drive.readonly</code>)</span>
+            </label>
+
             <div className="dialog-section__note" style={{ margin: '0.4rem 0 0.8rem 0' }}>
-              Connects directly to your Google Drive using OAuth 2.0 PKCE. Aria only requests
-              permission for files it creates inside your personal <code>/{gdriveFolderName.trim() || 'Aria'}</code> folder.
+              {gdriveReadOnlyExisting ? (
+                <>
+                  Requests read-only access (<code>drive.readonly</code>) so Aria can stream existing folders
+                  and shortcuts uploaded via Google Drive Desktop (using <code>_aria_index/</code>) without
+                  creating duplicate folders. Uploads and deletions are disabled for this target.
+                </>
+              ) : (
+                <>
+                  Connects directly to your Google Drive using OAuth 2.0 PKCE. Aria only requests
+                  permission (<code>drive.file</code>) for files it creates inside your personal{' '}
+                  <code>/{gdriveFolderName.trim() || 'Aria'}</code> folder.
+                </>
+              )}
             </div>
 
             <div style={{ margin: '0.4rem 0 0.8rem 0' }}>
@@ -1338,6 +1389,8 @@ function EditRemoteDialog({ target, onClose, onSaved }: EditRemoteDialogProps) {
 
   // Google Drive config
   const [gdriveFolderName, setGdriveFolderName] = useState(initialCfg.rootFolderName || 'Aria');
+  const [gdriveFolderId, setGdriveFolderId] = useState(initialCfg.rootFolderId || '');
+  const isReadOnlyGdrive = initialCfg.scope === 'driveReadonly';
 
   async function handleSave() {
     if (!name.trim()) {
@@ -1356,6 +1409,12 @@ function EditRemoteDialog({ target, onClose, onSaved }: EditRemoteDialogProps) {
     } else if (target.backendType === 'google_drive') {
       const folder = gdriveFolderName.trim() || 'Aria';
       updatedCfg.rootFolderName = folder;
+      const trimmedFolderId = gdriveFolderId.trim();
+      if (trimmedFolderId) {
+        updatedCfg.rootFolderId = trimmedFolderId;
+      } else {
+        delete updatedCfg.rootFolderId;
+      }
     } else if (target.backendType === 'web_dav') {
       if (!webdavUrl.trim()) {
         setError('Please enter the WebDAV server URL.');
@@ -1478,7 +1537,7 @@ function EditRemoteDialog({ target, onClose, onSaved }: EditRemoteDialogProps) {
           <>
             <div className="field-stack">
               <label className="field-label" htmlFor="edit-gdrive-folder-name">
-                Drive Folder Name
+                Drive Folder or Shortcut Name
               </label>
               <input
                 id="edit-gdrive-folder-name"
@@ -1488,12 +1547,31 @@ function EditRemoteDialog({ target, onClose, onSaved }: EditRemoteDialogProps) {
                 onChange={(e) => setGdriveFolderName(e.target.value)}
               />
               <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: '0.2rem' }}>
-                The folder in your Google Drive where your music library will be organized (default: "Aria").
+                Folder or shortcut name in Google Drive (default: "Aria").
+              </div>
+            </div>
+
+            <div className="field-stack">
+              <label className="field-label" htmlFor="edit-gdrive-folder-id">
+                Drive Folder ID or URL (Optional)
+              </label>
+              <input
+                id="edit-gdrive-folder-id"
+                type="text"
+                placeholder="Optional — paste a Google Drive folder URL or ID"
+                value={gdriveFolderId}
+                onChange={(e) => setGdriveFolderId(e.target.value)}
+              />
+              <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: '0.2rem' }}>
+                When set, overrides folder name lookup.
               </div>
             </div>
 
             <div className="dialog-section__note" style={{ margin: '0.4rem 0 0.8rem 0' }}>
-              ✓ Google Drive OAuth connection is active. Changing the folder name or target settings will not require signing in again.
+              ✓ Google Drive OAuth connection is active (scope:{' '}
+              <code>{isReadOnlyGdrive ? 'drive.readonly' : 'drive.file'}</code>). Changing the folder
+              name or Folder ID will not require signing in again; to switch OAuth scopes, remove and
+              re-add the target.
             </div>
           </>
         ) : null}

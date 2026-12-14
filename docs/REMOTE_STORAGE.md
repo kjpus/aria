@@ -49,6 +49,10 @@ Remote targets support two index formats (checked in order during `sync_remote_l
 - Aria uses OAuth 2.0 Authorization Code flow with **PKCE** (`S256`) and a cryptographically random `state` parameter (via `getrandom`, failing closed if OS entropy fails).
 - Built-in desktop OAuth configuration can inject `ARIA_BUILD_CLIENT_SECRET` at build time (e.g., via GitHub Actions release secrets) or users can supply their own Google Cloud OAuth Desktop client ID/secret in `Settings -> Remote Storage`.
 - OAuth loopback callbacks run on `127.0.0.1` with HTML-escaped error responses and CSRF `state` verification.
+- **Scopes & Shortcut / Folder ID support:**
+  - **Default (`drive.file`):** Read/write access limited to files and folders created by Aria.
+  - **Read-only existing folders (`drive.readonly`):** Optional toggle when adding a Google Drive target so Aria can read existing Drive folders, shortcuts (including `My Drive` shortcuts pointing to `Computers -> My Computer -> ...` synced via Google Drive Desktop), and `_aria_index/` portable libraries without creating duplicate folders. Read-only targets automatically pull-sync (`remote://`) and reject write/delete operations.
+  - **Shortcut dereferencing & Folder ID/URL:** `GoogleDriveBackend` follows `application/vnd.google-apps.shortcut` entries whose target is a folder (`shortcutDetails.targetId`), disambiguates duplicate names by preferring folders containing `aria-library-index.json` or `_aria_index`, and accepts an optional pasted Google Drive Folder ID or URL (`rootFolderId`) to target any Drive folder directly.
 
 ## Sliding-Window Cache & Prefetching
 

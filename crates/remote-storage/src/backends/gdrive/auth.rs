@@ -13,12 +13,48 @@ use crate::error::RemoteStorageError;
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_DRIVE_FILE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
+const GOOGLE_DRIVE_READONLY_SCOPE: &str = "https://www.googleapis.com/auth/drive.readonly";
+
+/// OAuth scope for Google Drive access.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum GoogleDriveScope {
+    /// `https://www.googleapis.com/auth/drive.file`: read/write only files and folders created by Aria.
+    #[default]
+    DriveFile,
+    /// `https://www.googleapis.com/auth/drive.readonly`: read-only access to all existing Drive folders,
+    /// shortcuts, and `Computers -> ...` synced folders (for streaming `_aria_index/` libraries).
+    DriveReadonly,
+}
+
+impl GoogleDriveScope {
+    pub fn as_oauth_scope(self) -> &'static str {
+        match self {
+            Self::DriveFile => GOOGLE_DRIVE_FILE_SCOPE,
+            Self::DriveReadonly => GOOGLE_DRIVE_READONLY_SCOPE,
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "drivereadonly"
+            | "drive_readonly"
+            | "drive-readonly"
+            | "readonly"
+            | "read_only"
+            | "https://www.googleapis.com/auth/drive.readonly" => Self::DriveReadonly,
+            _ => Self::DriveFile,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GoogleAuthConfig {
     pub client_id: String,
     pub client_secret: Option<String>,
+    #[serde(default)]
+    pub scope: GoogleDriveScope,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,7 +227,7 @@ impl PendingAuthFlow {
             .append_pair("client_id", &config.client_id)
             .append_pair("redirect_uri", &redirect_uri)
             .append_pair("response_type", "code")
-            .append_pair("scope", GOOGLE_DRIVE_FILE_SCOPE)
+            .append_pair("scope", config.scope.as_oauth_scope())
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
             .append_pair("state", &state)
@@ -761,6 +797,7 @@ mod tests {
         let config = GoogleAuthConfig {
             client_id: "test-client-id".to_string(),
             client_secret: None,
+            scope: GoogleDriveScope::DriveFile,
         };
         let flow = PendingAuthFlow::start(config).await.expect("start flow");
         let redirect_uri = flow.redirect_uri.clone();
@@ -808,5 +845,41 @@ mod tests {
         assert!(err_result.is_err());
         let err_msg = err_result.unwrap_err();
         assert!(err_msg.contains("access_denied"));
+    }
+
+    #[tokio::test]
+    async fn test_pending_auth_flow_uses_requested_drive_readonly_scope() {
+        assert_eq!(
+            GoogleDriveScope::from_str_loose("driveReadonly"),
+            GoogleDriveScope::DriveReadonly
+        );
+        assert_eq!(
+            GoogleDriveScope::from_str_loose("drive_readonly"),
+            GoogleDriveScope::DriveReadonly
+        );
+        assert_eq!(
+            GoogleDriveScope::from_str_loose("driveFile"),
+            GoogleDriveScope::DriveFile
+        );
+
+        let config = GoogleAuthConfig {
+            client_id: "test-client-id".to_string(),
+            client_secret: None,
+            scope: GoogleDriveScope::DriveReadonly,
+        };
+        let flow = PendingAuthFlow::start(config).await.expect("start readonly flow");
+        let parsed = Url::parse(&flow.authorization_url).expect("parse chooser url");
+        let continue_url = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "continue")
+            .map(|(_, v)| v.into_owned())
+            .expect("continue query param");
+        let inner = Url::parse(&continue_url).expect("parse inner oauth url");
+        let scope = inner
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .map(|(_, v)| v.into_owned())
+            .expect("scope query param");
+        assert_eq!(scope, GOOGLE_DRIVE_READONLY_SCOPE);
     }
 }

@@ -15,7 +15,10 @@ pub mod types;
 pub use cache::{RemoteCacheManager, RemoteCacheStatus};
 pub use prefetcher::{PlaybackPrefetcher, PrefetchCandidate, PrefetchCommand, PathUpdater};
 
-pub use factory::{create_backend_for_target, FilesystemConfig, GoogleDriveStoredConfig};
+pub use factory::{
+    create_backend_for_target, is_readonly_google_drive_target, FilesystemConfig,
+    GoogleDriveStoredConfig,
+};
 pub use pipeline::{
     compute_local_album_precheck, read_remote_master_index, sync_remote_library,
     sync_remote_playlists, upload_album, upload_playlist, upsert_master_index_summaries,
@@ -23,9 +26,10 @@ pub use pipeline::{
 };
 
 pub use backends::{
-    generate_pkce_challenge, generate_pkce_verifier, refresh_access_token, FilesystemBackend,
-    GoogleAuthConfig, GoogleDriveBackend, GoogleTokens, PendingAuthFlow, SmbBackend, SmbConfig,
-    WebDavBackend, WebDavConfig, DEFAULT_GOOGLE_CLIENT_ID,
+    generate_pkce_challenge, generate_pkce_verifier, parse_google_drive_folder_id,
+    refresh_access_token, FilesystemBackend, GoogleAuthConfig, GoogleDriveBackend,
+    GoogleDriveScope, GoogleTokens, PendingAuthFlow, SmbBackend, SmbConfig, WebDavBackend,
+    WebDavConfig, DEFAULT_GOOGLE_CLIENT_ID,
 };
 pub use error::RemoteStorageError;
 pub use quota::{ensure_within_quota, evaluate_quota, QuotaCheckResult};

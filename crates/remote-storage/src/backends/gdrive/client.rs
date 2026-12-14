@@ -9,17 +9,64 @@ use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, Mutex, RwLock};
 
-use crate::backends::gdrive::auth::{refresh_access_token, GoogleAuthConfig, GoogleTokens};
+use crate::backends::gdrive::auth::{
+    refresh_access_token, GoogleAuthConfig, GoogleDriveScope, GoogleTokens,
+};
 use crate::error::RemoteStorageError;
 use crate::traits::RemoteStorageBackend;
 use crate::types::{RemoteFileRef, StorageStatus, StorageUsage, TransferProgress};
 
 const DRIVE_API_BASE: &str = "https://www.googleapis.com/drive/v3";
 const DRIVE_UPLOAD_BASE: &str = "https://www.googleapis.com/upload/drive/v3/files";
+const DRIVE_FOLDER_MIME: &str = "application/vnd.google-apps.folder";
+const DRIVE_SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
 
-/// Process-wide folder ID cache across backend instances. Keyed by `{client_id}:{root_folder_name}:{path}`.
+/// Process-wide folder ID cache across backend instances.
+/// Keyed by `{client_id}:{scope}:{root_key}:{path}`.
 static SHARED_FOLDER_CACHE: LazyLock<RwLock<HashMap<String, String>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Extracts a Google Drive folder ID from a raw folder ID or a pasted Drive folder URL
+/// (e.g., `https://drive.google.com/drive/folders/<ID>` or `https://drive.google.com/open?id=<ID>`).
+pub fn parse_google_drive_folder_id(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let candidate = if trimmed.contains("://") || trimmed.contains("drive.google.com") {
+        let with_scheme = if trimmed.contains("://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+        let parsed = url::Url::parse(&with_scheme).ok()?;
+
+        // Case 1: /drive/folders/<ID> or /drive/u/0/folders/<ID>
+        let segments: Vec<&str> = parsed.path_segments()?.collect();
+        if let Some(pos) = segments.iter().position(|s| *s == "folders") {
+            segments.get(pos + 1).copied()?.to_string()
+        } else if let Some((_, id_val)) = parsed.query_pairs().find(|(k, _)| k == "id") {
+            // Case 2: /open?id=<ID>
+            id_val.into_owned()
+        } else {
+            return None;
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let clean = candidate.trim().trim_matches('/');
+    if clean.len() >= 8
+        && clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(clean.to_string())
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct GoogleDriveBackend {
@@ -27,6 +74,7 @@ pub struct GoogleDriveBackend {
     tokens: Arc<Mutex<GoogleTokens>>,
     client: Client,
     root_folder_name: String,
+    root_folder_id: Option<String>,
     folder_id_cache: Arc<RwLock<HashMap<String, String>>>,
 }
 
@@ -38,6 +86,14 @@ struct DriveFileList {
     next_page_token: Option<String>,
 }
 
+#[derive(Deserialize, Serialize, Clone)]
+struct DriveShortcutDetails {
+    #[serde(default, rename = "targetId")]
+    target_id: Option<String>,
+    #[serde(default, rename = "targetMimeType")]
+    target_mime_type: Option<String>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct DriveFileEntry {
     id: String,
@@ -47,6 +103,28 @@ struct DriveFileEntry {
     mime_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     parents: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "shortcutDetails")]
+    shortcut_details: Option<DriveShortcutDetails>,
+}
+
+fn resolve_entry_folder_id(entry: &DriveFileEntry) -> Option<String> {
+    match entry.mime_type.as_deref() {
+        Some(DRIVE_SHORTCUT_MIME) => entry.shortcut_details.as_ref().and_then(|details| {
+            if details.target_mime_type.as_deref() == Some(DRIVE_FOLDER_MIME) {
+                details
+                    .target_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            }
+        }),
+        Some(DRIVE_FOLDER_MIME) | None => Some(entry.id.clone()),
+        Some(_) => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -194,6 +272,15 @@ impl GoogleDriveBackend {
         tokens: GoogleTokens,
         root_folder_name: impl Into<String>,
     ) -> Self {
+        Self::with_folder_id(config, tokens, root_folder_name, None)
+    }
+
+    pub fn with_folder_id(
+        config: GoogleAuthConfig,
+        tokens: GoogleTokens,
+        root_folder_name: impl Into<String>,
+        root_folder_id: Option<String>,
+    ) -> Self {
         Self {
             config,
             tokens: Arc::new(Mutex::new(tokens)),
@@ -203,8 +290,25 @@ impl GoogleDriveBackend {
                 .build()
                 .unwrap_or_default(),
             root_folder_name: root_folder_name.into(),
+            root_folder_id: root_folder_id
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty()),
             folder_id_cache: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    fn is_readonly(&self) -> bool {
+        self.config.scope == GoogleDriveScope::DriveReadonly
+    }
+
+    fn ensure_writable(&self) -> Result<(), RemoteStorageError> {
+        if self.is_readonly() {
+            return Err(RemoteStorageError::ProviderError(
+                "This Google Drive target uses read-only access (drive.readonly); uploads and deletions are disabled."
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Obtains a valid Bearer token, refreshing automatically if close to expiration.
@@ -238,8 +342,20 @@ impl GoogleDriveBackend {
         }
     }
 
+    fn cache_prefix(&self) -> String {
+        let scope_tag = match self.config.scope {
+            GoogleDriveScope::DriveFile => "file",
+            GoogleDriveScope::DriveReadonly => "ro",
+        };
+        let root_tag = self
+            .root_folder_id
+            .as_deref()
+            .unwrap_or(&self.root_folder_name);
+        format!("{}:{scope_tag}:{root_tag}:", self.config.client_id)
+    }
+
     fn cache_key(&self, path: &str) -> String {
-        format!("{}:{}:{}", self.config.client_id, self.root_folder_name, path)
+        format!("{}{path}", self.cache_prefix())
     }
 
     async fn get_cached_folder(&self, path: &str) -> Option<String> {
@@ -345,7 +461,45 @@ impl GoogleDriveBackend {
 
     /// Resolves or creates the configured root folder on Google Drive (default "Aria").
     /// Supports nested paths like "Music/Aria" or simple folder names like "Aria".
+    async fn resolve_explicit_folder_id(&self, raw_id: &str) -> Result<String, RemoteStorageError> {
+        let cache_key = format!("__ROOT_ID__{raw_id}");
+        if let Some(id) = self.get_cached_folder(&cache_key).await {
+            return Ok(id);
+        }
+
+        let url = format!(
+            "{DRIVE_API_BASE}/files/{}?supportsAllDrives=true&fields=id,name,mimeType,shortcutDetails(targetId,targetMimeType)",
+            urlencoding(raw_id)
+        );
+        let res = self
+            .send_with_retry(&format!("Resolve Drive folder ID '{raw_id}'"), |tok| {
+                let u = url.clone();
+                let c = self.client.clone();
+                async move { c.get(&u).bearer_auth(&tok).send().await }
+            })
+            .await?;
+
+        let entry: DriveFileEntry = res
+            .json()
+            .await
+            .map_err(|e| RemoteStorageError::Serialization(e.to_string()))?;
+
+        let resolved = resolve_entry_folder_id(&entry).ok_or_else(|| {
+            RemoteStorageError::ProviderError(format!(
+                "Google Drive ID '{raw_id}' ('{}') is not a folder or folder shortcut",
+                entry.name
+            ))
+        })?;
+
+        self.set_cached_folder(&cache_key, &resolved).await;
+        Ok(resolved)
+    }
+
     async fn get_or_create_root_folder(&self) -> Result<String, RemoteStorageError> {
+        if let Some(ref explicit_id) = self.root_folder_id {
+            return self.resolve_explicit_folder_id(explicit_id).await;
+        }
+
         let cache_key = format!("__ROOT__{}", self.root_folder_name);
         if let Some(id) = self.get_cached_folder(&cache_key).await {
             return Ok(id);
@@ -381,20 +535,24 @@ impl GoogleDriveBackend {
                 None => {
                     let query = if let Some(ref pid) = parent_id {
                         format!(
-                            "name = '{}' and '{}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+                            "name = '{}' and '{}' in parents and (mimeType = '{}' or mimeType = '{}') and trashed = false",
                             escape_drive_query_string(segment),
-                            escape_drive_query_string(pid)
+                            escape_drive_query_string(pid),
+                            DRIVE_FOLDER_MIME,
+                            DRIVE_SHORTCUT_MIME
                         )
                     } else {
-                        // Top level folder: under drive.file scope, do not query 'root' in parents
+                        // Top level folder or shortcut: under drive.file scope, do not query 'root' in parents
                         format!(
-                            "name = '{}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
-                            escape_drive_query_string(segment)
+                            "name = '{}' and (mimeType = '{}' or mimeType = '{}') and trashed = false",
+                            escape_drive_query_string(segment),
+                            DRIVE_FOLDER_MIME,
+                            DRIVE_SHORTCUT_MIME
                         )
                     };
 
                     let url = format!(
-                        "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&q={}&fields=files(id,name,parents)",
+                        "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&q={}&fields=files(id,name,mimeType,parents,shortcutDetails(targetId,targetMimeType))",
                         urlencoding(&query)
                     );
 
@@ -407,14 +565,28 @@ impl GoogleDriveBackend {
                         .await?;
 
                     let list: DriveFileList = res.json().await.unwrap_or_default();
+                    let mut candidate_ids: Vec<String> = Vec::new();
+                    for entry in &list.files {
+                        if let Some(resolved_id) = resolve_entry_folder_id(entry) {
+                            if !candidate_ids.contains(&resolved_id) {
+                                candidate_ids.push(resolved_id);
+                            }
+                        }
+                    }
 
-                    let found_id = if list.files.is_empty() {
+                    let found_id = if candidate_ids.is_empty() {
+                        if self.is_readonly() {
+                            return Err(RemoteStorageError::NotFound(format!(
+                                "Google Drive folder or shortcut '{segment}' not found (read-only mode does not create folders; verify the folder name, shortcut, or paste the Folder ID/URL)"
+                            )));
+                        }
+
                         let create_url = format!("{DRIVE_API_BASE}/files?supportsAllDrives=true");
                         let mut body_map = serde_json::Map::new();
                         body_map.insert("name".to_string(), serde_json::Value::String(segment.to_string()));
                         body_map.insert(
                             "mimeType".to_string(),
-                            serde_json::Value::String("application/vnd.google-apps.folder".to_string()),
+                            serde_json::Value::String(DRIVE_FOLDER_MIME.to_string()),
                         );
                         if let Some(ref pid) = parent_id {
                             body_map.insert("parents".to_string(), serde_json::json!([pid]));
@@ -435,61 +607,29 @@ impl GoogleDriveBackend {
                             .await
                             .map_err(|e| RemoteStorageError::Serialization(e.to_string()))?;
                         entry.id
-                    } else if list.files.len() == 1 {
-                        list.files[0].id.clone()
+                    } else if candidate_ids.len() == 1 {
+                        candidate_ids[0].clone()
                     } else {
                         tracing::info!(
-                            folder_count = list.files.len(),
+                            folder_count = candidate_ids.len(),
                             segment = %segment,
-                            "Multiple folders share name on Drive; disambiguating"
+                            "Multiple folders/shortcuts share name on Drive; disambiguating"
                         );
 
-                        // Check if aria-library-index.json exists anywhere in Drive to identify the true root folder
-                        let master_q = "name = 'aria-library-index.json' and trashed = false";
-                        let master_url = format!(
-                            "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&q={}&fields=files(id,name,parents)",
-                            urlencoding(master_q)
-                        );
-                        let mut resolved_via_index = None;
-                        if let Ok(res) = self
-                            .send_with_retry("Locate master index", |tok| {
-                                let u = master_url.clone();
-                                let c = self.client.clone();
-                                async move { c.get(&u).bearer_auth(&tok).send().await }
-                            })
-                            .await
-                        {
-                            if let Ok(m_list) = res.json::<DriveFileList>().await {
-                                if let Some(m_file) = m_list.files.into_iter().next() {
-                                    if let Some(p_id) = m_file.parents.and_then(|p| p.into_iter().next()) {
-                                        if list.files.iter().any(|f| f.id == p_id) {
-                                            tracing::info!(root_id = %p_id, "Root folder identified via aria-library-index.json parent");
-                                            resolved_via_index = Some(p_id);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some(p_id) = resolved_via_index {
-                            self.set_cached_folder(&segment_cache_key, &p_id).await;
-                            return Ok(p_id);
-                        }
-
-                        // Multiple folders share this name (e.g. re-created root or duplicate folders on Drive).
-                        // Disambiguate by checking which candidate actually contains 'aria-library-index.json' or contents.
+                        // Prefer any candidate folder containing 'aria-library-index.json' or '_aria_index'
                         let mut selected_id = None;
-                        for cand in &list.files {
+                        for cand_id in &candidate_ids {
                             let chk_q = format!(
-                                "name = 'aria-library-index.json' and '{}' in parents and trashed = false",
-                                escape_drive_query_string(&cand.id)
+                                "(name = 'aria-library-index.json' or name = '{}') and '{}' in parents and trashed = false",
+                                escape_drive_query_string(aria_domain::PORTABLE_INDEX_DIR),
+                                escape_drive_query_string(cand_id)
                             );
                             let chk_url = format!(
-                                "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&q={}&fields=files(id)",
+                                "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&q={}&fields=files(id)&pageSize=1",
                                 urlencoding(&chk_q)
                             );
                             if let Ok(c_res) = self
-                                .send_with_retry("Check candidate index", |tok| {
+                                .send_with_retry("Check candidate Aria index", |tok| {
                                     let u = chk_url.clone();
                                     let c = self.client.clone();
                                     async move { c.get(&u).bearer_auth(&tok).send().await }
@@ -498,17 +638,19 @@ impl GoogleDriveBackend {
                             {
                                 if let Ok(c_list) = c_res.json::<DriveFileList>().await {
                                     if !c_list.files.is_empty() {
-                                        selected_id = Some(cand.id.clone());
+                                        selected_id = Some(cand_id.clone());
                                         break;
                                     }
                                 }
                             }
                         }
+
+                        // Fallback: prefer the first non-empty candidate folder
                         if selected_id.is_none() {
-                            for cand in &list.files {
+                            for cand_id in &candidate_ids {
                                 let chk_q = format!(
                                     "'{}' in parents and trashed = false",
-                                    escape_drive_query_string(&cand.id)
+                                    escape_drive_query_string(cand_id)
                                 );
                                 let chk_url = format!(
                                     "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&q={}&fields=files(id)&pageSize=1",
@@ -524,14 +666,14 @@ impl GoogleDriveBackend {
                                 {
                                     if let Ok(c_list) = c_res.json::<DriveFileList>().await {
                                         if !c_list.files.is_empty() {
-                                            selected_id = Some(cand.id.clone());
+                                            selected_id = Some(cand_id.clone());
                                             break;
                                         }
                                     }
                                 }
                             }
                         }
-                        let res_id = selected_id.unwrap_or_else(|| list.files[0].id.clone());
+                        let res_id = selected_id.unwrap_or_else(|| candidate_ids[0].clone());
                         tracing::info!(segment = %segment, chosen_id = %res_id, "Disambiguated folder");
                         res_id
                     };
@@ -552,20 +694,22 @@ impl GoogleDriveBackend {
         Ok(final_root_id)
     }
 
-    /// Searches for an existing child folder ID within `parent_id` without creating one.
+    /// Searches for an existing child folder (or folder shortcut) ID within `parent_id` without creating one.
     async fn find_child_folder(
         &self,
         parent_id: &str,
         folder_name: &str,
     ) -> Result<Option<String>, RemoteStorageError> {
         let query = format!(
-            "name = '{}' and '{}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+            "name = '{}' and '{}' in parents and (mimeType = '{}' or mimeType = '{}') and trashed = false",
             escape_drive_query_string(folder_name),
-            escape_drive_query_string(parent_id)
+            escape_drive_query_string(parent_id),
+            DRIVE_FOLDER_MIME,
+            DRIVE_SHORTCUT_MIME
         );
 
         let url = format!(
-            "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&q={}&fields=files(id,name)",
+            "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&q={}&fields=files(id,name,mimeType,shortcutDetails(targetId,targetMimeType))",
             urlencoding(&query)
         );
 
@@ -582,16 +726,25 @@ impl GoogleDriveBackend {
             .await
             .map_err(|e| RemoteStorageError::Serialization(e.to_string()))?;
 
-        if list.files.len() == 1 {
-            return Ok(Some(list.files[0].id.clone()));
+        let mut candidate_ids: Vec<String> = Vec::new();
+        for entry in &list.files {
+            if let Some(resolved_id) = resolve_entry_folder_id(entry) {
+                if !candidate_ids.contains(&resolved_id) {
+                    candidate_ids.push(resolved_id);
+                }
+            }
         }
 
-        if list.files.len() > 1 {
+        if candidate_ids.len() == 1 {
+            return Ok(Some(candidate_ids[0].clone()));
+        }
+
+        if candidate_ids.len() > 1 {
             // Disambiguate multiple child folders: prefer one that contains files
-            for cand in &list.files {
+            for cand_id in &candidate_ids {
                 let chk_q = format!(
                     "'{}' in parents and trashed = false",
-                    escape_drive_query_string(&cand.id)
+                    escape_drive_query_string(cand_id)
                 );
                 let chk_url = format!(
                     "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&q={}&fields=files(id)&pageSize=1",
@@ -607,21 +760,23 @@ impl GoogleDriveBackend {
                 {
                     if let Ok(c_list) = c_res.json::<DriveFileList>().await {
                         if !c_list.files.is_empty() {
-                            return Ok(Some(cand.id.clone()));
+                            return Ok(Some(cand_id.clone()));
                         }
                     }
                 }
             }
-            return Ok(Some(list.files[0].id.clone()));
+            return Ok(Some(candidate_ids[0].clone()));
         }
 
         // Fallback: Check parent folder listing for exact name match
         let parent_query = format!(
-            "'{}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
-            escape_drive_query_string(parent_id)
+            "'{}' in parents and (mimeType = '{}' or mimeType = '{}') and trashed = false",
+            escape_drive_query_string(parent_id),
+            DRIVE_FOLDER_MIME,
+            DRIVE_SHORTCUT_MIME
         );
         let parent_url = format!(
-            "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&pageSize=1000&q={}&fields=files(id,name)",
+            "{DRIVE_API_BASE}/files?supportsAllDrives=true&includeItemsFromAllDrives=true&pageSize=1000&q={}&fields=files(id,name,mimeType,shortcutDetails(targetId,targetMimeType))",
             urlencoding(&parent_query)
         );
         if let Ok(parent_res) = self
@@ -634,7 +789,9 @@ impl GoogleDriveBackend {
         {
             if let Ok(parent_list) = parent_res.json::<DriveFileList>().await {
                 if let Some(entry) = parent_list.files.into_iter().find(|f| f.name == folder_name) {
-                    return Ok(Some(entry.id));
+                    if let Some(resolved_id) = resolve_entry_folder_id(&entry) {
+                        return Ok(Some(resolved_id));
+                    }
                 }
             }
         }
@@ -994,9 +1151,25 @@ impl RemoteStorageBackend for GoogleDriveBackend {
             }
         });
 
+        if self.is_readonly() || self.root_folder_id.is_some() {
+            if let Err(err) = self.get_or_create_root_folder().await {
+                return Ok(StorageStatus {
+                    is_connected: false,
+                    message: Some(format!("Connected to Google Drive, but root folder could not be resolved: {err}")),
+                    storage_usage: usage,
+                });
+            }
+        }
+
+        let msg = if self.is_readonly() {
+            "Connected to Google Drive (Read-only)"
+        } else {
+            "Connected to Google Drive"
+        };
+
         Ok(StorageStatus {
             is_connected: true,
-            message: Some("Connected to Google Drive".into()),
+            message: Some(msg.into()),
             storage_usage: usage,
         })
     }
@@ -1009,6 +1182,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
     }
 
     async fn ensure_directory(&self, path: &str) -> Result<String, RemoteStorageError> {
+        self.ensure_writable()?;
         let normalized = path.trim_matches(['/', '\\']);
         if normalized.is_empty() {
             return self.get_or_create_root_folder().await;
@@ -1053,6 +1227,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
         remote_path: &str,
         progress: Option<mpsc::Sender<TransferProgress>>,
     ) -> Result<RemoteFileRef, RemoteStorageError> {
+        self.ensure_writable()?;
         let (dir_part, file_name) = Self::split_path(remote_path);
         let parent_id = match dir_part {
             Some(dir) => self.ensure_directory(dir).await?,
@@ -1259,6 +1434,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
     }
 
     async fn write_bytes(&self, remote_path: &str, data: &[u8]) -> Result<(), RemoteStorageError> {
+        self.ensure_writable()?;
         let (dir_part, file_name) = Self::split_path(remote_path);
         let parent_id = match dir_part {
             Some(dir) => self.ensure_directory(dir).await?,
@@ -1419,6 +1595,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
     }
 
     async fn delete_file(&self, remote_path: &str) -> Result<(), RemoteStorageError> {
+        self.ensure_writable()?;
         let (dir_part, file_name) = Self::split_path(remote_path);
         let parent_id = match dir_part {
             Some(dir) => self.ensure_directory(dir).await?,
@@ -1449,6 +1626,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
     }
 
     async fn delete_directory(&self, remote_path: &str) -> Result<(), RemoteStorageError> {
+        self.ensure_writable()?;
         let normalized = remote_path.trim_matches(['/', '\\']);
         if normalized.is_empty() {
             return Ok(());
@@ -1475,6 +1653,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
     }
 
     async fn clear_all_data(&self) -> Result<(), RemoteStorageError> {
+        self.ensure_writable()?;
         let root_id = self.get_or_create_root_folder().await?;
         let q = format!(
             "'{}' in parents and trashed = false",
@@ -1531,7 +1710,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
             cache.clear();
         }
         {
-            let prefix = format!("{}:{}:", self.config.client_id, self.root_folder_name);
+            let prefix = self.cache_prefix();
             let mut shared = SHARED_FOLDER_CACHE.write().await;
             shared.retain(|k, _| !k.starts_with(&prefix));
         }
@@ -1603,5 +1782,96 @@ mod tests {
             info.to_string(),
             "Google Drive API error (403 Forbidden): <html>403 Forbidden</html>"
         );
+    }
+
+    #[test]
+    fn test_parse_google_drive_folder_id_handles_urls_and_raw_ids() {
+        assert_eq!(
+            parse_google_drive_folder_id("https://drive.google.com/drive/folders/1AbCdefGhIjKlMnOpQrStUvWxYz"),
+            Some("1AbCdefGhIjKlMnOpQrStUvWxYz".to_string())
+        );
+        assert_eq!(
+            parse_google_drive_folder_id(
+                "https://drive.google.com/drive/u/0/folders/1AbCdefGhIjKlMnOpQrStUvWxYz?usp=sharing"
+            ),
+            Some("1AbCdefGhIjKlMnOpQrStUvWxYz".to_string())
+        );
+        assert_eq!(
+            parse_google_drive_folder_id("https://drive.google.com/open?id=1AbCdefGhIjKlMnOpQrStUvWxYz"),
+            Some("1AbCdefGhIjKlMnOpQrStUvWxYz".to_string())
+        );
+        assert_eq!(
+            parse_google_drive_folder_id("  1AbCdefGhIjKlMnOpQrStUvWxYz  "),
+            Some("1AbCdefGhIjKlMnOpQrStUvWxYz".to_string())
+        );
+        assert_eq!(parse_google_drive_folder_id(""), None);
+        assert_eq!(parse_google_drive_folder_id("Aria"), None);
+        assert_eq!(parse_google_drive_folder_id("../secret/path"), None);
+    }
+
+    #[test]
+    fn test_resolve_entry_folder_id_dereferences_folder_shortcuts() {
+        let real_folder = DriveFileEntry {
+            id: "folder_123".into(),
+            name: "Aria".into(),
+            mime_type: Some(DRIVE_FOLDER_MIME.into()),
+            parents: None,
+            shortcut_details: None,
+        };
+        assert_eq!(
+            resolve_entry_folder_id(&real_folder),
+            Some("folder_123".to_string())
+        );
+
+        let folder_shortcut = DriveFileEntry {
+            id: "shortcut_999".into(),
+            name: "Aria".into(),
+            mime_type: Some(DRIVE_SHORTCUT_MIME.into()),
+            parents: None,
+            shortcut_details: Some(DriveShortcutDetails {
+                target_id: Some("computer_g_drive_folder_456".into()),
+                target_mime_type: Some(DRIVE_FOLDER_MIME.into()),
+            }),
+        };
+        assert_eq!(
+            resolve_entry_folder_id(&folder_shortcut),
+            Some("computer_g_drive_folder_456".to_string())
+        );
+
+        let file_shortcut = DriveFileEntry {
+            id: "shortcut_file".into(),
+            name: "Aria".into(),
+            mime_type: Some(DRIVE_SHORTCUT_MIME.into()),
+            parents: None,
+            shortcut_details: Some(DriveShortcutDetails {
+                target_id: Some("file_789".into()),
+                target_mime_type: Some("audio/flac".into()),
+            }),
+        };
+        assert_eq!(resolve_entry_folder_id(&file_shortcut), None);
+    }
+
+    #[tokio::test]
+    async fn test_readonly_backend_rejects_write_operations() {
+        let backend = GoogleDriveBackend::with_folder_id(
+            GoogleAuthConfig {
+                client_id: "test-client".into(),
+                client_secret: None,
+                scope: GoogleDriveScope::DriveReadonly,
+            },
+            GoogleTokens {
+                access_token: "fake-token".into(),
+                refresh_token: None,
+                expires_at: i64::MAX,
+            },
+            "Aria",
+            Some("1AbCdefGhIjKlMnOpQrStUvWxYz".into()),
+        );
+
+        assert!(backend.ensure_directory("Bach").await.is_err());
+        assert!(backend.write_bytes("test.json", b"{}").await.is_err());
+        assert!(backend.delete_file("test.json").await.is_err());
+        assert!(backend.delete_directory("Bach").await.is_err());
+        assert!(backend.clear_all_data().await.is_err());
     }
 }

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use aria_domain::{RemoteBackendType, RemoteTarget};
 use serde::{Deserialize, Serialize};
 
-use crate::backends::gdrive::auth::{GoogleAuthConfig, GoogleTokens};
-use crate::backends::gdrive::GoogleDriveBackend;
+use crate::backends::gdrive::auth::{GoogleAuthConfig, GoogleDriveScope, GoogleTokens};
+use crate::backends::gdrive::{parse_google_drive_folder_id, GoogleDriveBackend};
 use crate::backends::smb::{SmbBackend, SmbConfig};
 use crate::backends::webdav::{WebDavBackend, WebDavConfig};
 use crate::backends::FilesystemBackend;
@@ -22,10 +22,24 @@ pub struct GoogleDriveStoredConfig {
     pub expires_at: Option<i64>,
     #[serde(default = "default_root_folder")]
     pub root_folder_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_folder_id: Option<String>,
+    #[serde(default)]
+    pub scope: GoogleDriveScope,
 }
 
 fn default_root_folder() -> String {
     "Aria".to_string()
+}
+
+/// Returns `true` if a `RemoteTarget` is a Google Drive target configured with `drive.readonly` scope.
+pub fn is_readonly_google_drive_target(target: &RemoteTarget) -> bool {
+    if target.backend_type != RemoteBackendType::GoogleDrive {
+        return false;
+    }
+    serde_json::from_str::<GoogleDriveStoredConfig>(&target.config_json)
+        .map(|cfg| cfg.scope == GoogleDriveScope::DriveReadonly)
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +74,7 @@ pub fn create_backend_for_target(
             let auth_config = GoogleAuthConfig {
                 client_id: config.client_id,
                 client_secret: config.client_secret,
+                scope: config.scope,
             };
 
             let tokens = GoogleTokens {
@@ -68,10 +83,24 @@ pub fn create_backend_for_target(
                 expires_at: config.expires_at.unwrap_or(0),
             };
 
-            Ok(Arc::new(GoogleDriveBackend::new(
+            // Normalize pasted Drive folder URLs from either root_folder_id or root_folder_name
+            let explicit_folder_id = config
+                .root_folder_id
+                .as_deref()
+                .and_then(parse_google_drive_folder_id)
+                .or_else(|| {
+                    if config.root_folder_name.contains("drive.google.com") {
+                        parse_google_drive_folder_id(&config.root_folder_name)
+                    } else {
+                        None
+                    }
+                });
+
+            Ok(Arc::new(GoogleDriveBackend::with_folder_id(
                 auth_config,
                 tokens,
                 config.root_folder_name,
+                explicit_folder_id,
             )))
         }
         RemoteBackendType::WebDav => {
@@ -131,5 +160,31 @@ mod tests {
         let json_camel = r#"{"rootPath":"D:\\Music"}"#;
         let cfg: FilesystemConfig = serde_json::from_str(json_camel).expect("deserialize rootPath");
         assert_eq!(cfg.resolved_path(), r"D:\Music");
+    }
+
+    #[test]
+    fn test_google_drive_stored_config_defaults_and_readonly_detection() {
+        let legacy_json = r#"{"clientId":"cid","rootFolderName":"Aria"}"#;
+        let cfg: GoogleDriveStoredConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy gdrive config");
+        assert_eq!(cfg.scope, GoogleDriveScope::DriveFile);
+        assert_eq!(cfg.root_folder_id, None);
+
+        let ro_target = RemoteTarget {
+            id: "gdrive-ro".into(),
+            name: "Drive RO".into(),
+            backend_type: RemoteBackendType::GoogleDrive,
+            storage_limit_bytes: None,
+            is_enabled: true,
+            config_json: r#"{"clientId":"cid","rootFolderName":"Aria","rootFolderId":"1AbCdefGhIjKlMnOpQrStUvWxYz","scope":"driveReadonly"}"#
+                .into(),
+        };
+        assert!(is_readonly_google_drive_target(&ro_target));
+
+        let rw_target = RemoteTarget {
+            config_json: legacy_json.into(),
+            ..ro_target
+        };
+        assert!(!is_readonly_google_drive_target(&rw_target));
     }
 }

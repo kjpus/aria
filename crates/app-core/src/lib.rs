@@ -30,10 +30,11 @@ use aria_playback::{PlaybackError, PlaybackService};
 pub use aria_playback::register_android_context;
 use aria_playlists::{PlaylistError, PlaylistService};
 use aria_remote_storage::{
-    compute_local_album_precheck, create_backend_for_target, read_remote_master_index,
-    sync_remote_library, sync_remote_playlists, upload_album, upload_playlist,
-    upsert_master_index_summaries, GoogleAuthConfig, GoogleDriveStoredConfig, PathUpdater,
-    PendingAuthFlow, PlaybackPrefetcher, PrefetchCandidate, RemoteCacheManager, RemoteCacheStatus,
+    compute_local_album_precheck, create_backend_for_target, is_readonly_google_drive_target,
+    parse_google_drive_folder_id, read_remote_master_index, sync_remote_library,
+    sync_remote_playlists, upload_album, upload_playlist, upsert_master_index_summaries,
+    GoogleAuthConfig, GoogleDriveScope, GoogleDriveStoredConfig, PathUpdater, PendingAuthFlow,
+    PlaybackPrefetcher, PrefetchCandidate, RemoteCacheManager, RemoteCacheStatus,
     RemoteStorageError, StorageStatus, UploadOptions,
 };
 use aria_storage::{AppDatabase, SettingsStore, StorageError};
@@ -1841,17 +1842,25 @@ impl AppCore {
         Ok(backend.test_connection().await?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_gdrive_auth_flow(
         &self,
         client_id: String,
         client_secret: Option<String>,
         target_name: Option<String>,
         root_folder_name: Option<String>,
+        root_folder_id: Option<String>,
+        scope: Option<String>,
         storage_limit_bytes: Option<u64>,
     ) -> Result<String, AppCoreError> {
+        let resolved_scope = scope
+            .as_deref()
+            .map(GoogleDriveScope::from_str_loose)
+            .unwrap_or_default();
         let auth_config = GoogleAuthConfig {
             client_id: client_id.clone(),
             client_secret: client_secret.clone(),
+            scope: resolved_scope,
         };
         let flow = PendingAuthFlow::start(auth_config).await?;
         let auth_url = flow.authorization_url.clone();
@@ -1860,8 +1869,12 @@ impl AppCore {
         let database = self.database.clone();
         let flow_client_id = flow.config().client_id.clone();
         let flow_client_secret = flow.config().client_secret.clone();
+        let flow_scope = flow.config().scope;
         let target_name_saved = target_name.clone();
         let root_folder_saved = root_folder_name.clone();
+        let root_folder_id_saved = root_folder_id
+            .as_deref()
+            .and_then(parse_google_drive_folder_id);
 
         tokio::spawn(async move {
             loop {
@@ -1887,6 +1900,8 @@ impl AppCore {
                                     refresh_token: tokens.refresh_token.clone(),
                                     expires_at: Some(tokens.expires_at),
                                     root_folder_name: folder,
+                                    root_folder_id: root_folder_id_saved.clone(),
+                                    scope: flow_scope,
                                 };
 
                                 let target = RemoteTarget {
@@ -1938,13 +1953,15 @@ impl AppCore {
         &self,
         target_name: String,
         root_folder_name: Option<String>,
+        root_folder_id: Option<String>,
+        scope: Option<String>,
         storage_limit_bytes: Option<u64>,
     ) -> Result<RemoteTarget, AppCoreError> {
         // 1. If target was already auto-saved when callback succeeded, return it immediately!
         {
             let last = GLOBAL_LAST_COMPLETED_GDRIVE_TARGET.lock().await;
             if let Some(ref target) = *last {
-                return Ok(target.clone());
+                return Ok(redact_remote_target_for_ui(target.clone()));
             }
         }
 
@@ -1976,11 +1993,18 @@ impl AppCore {
 
         let client_id = flow.config().client_id.clone();
         let client_secret = flow.config().client_secret.clone();
+        let effective_scope = scope
+            .as_deref()
+            .map(GoogleDriveScope::from_str_loose)
+            .unwrap_or(flow.config().scope);
         let tokens = flow.wait_for_tokens().await?;
         let root_folder = root_folder_name
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Aria".to_string());
+        let parsed_folder_id = root_folder_id
+            .as_deref()
+            .and_then(parse_google_drive_folder_id);
 
         let stored_cfg = GoogleDriveStoredConfig {
             client_id,
@@ -1989,6 +2013,8 @@ impl AppCore {
             refresh_token: tokens.refresh_token,
             expires_at: Some(tokens.expires_at),
             root_folder_name: root_folder,
+            root_folder_id: parsed_folder_id,
+            scope: effective_scope,
         };
 
         let target = RemoteTarget {
@@ -2553,7 +2579,8 @@ impl AppCore {
         }
 
         let remote_storage_only = self.settings.snapshot().await.remote_storage_only;
-        if !remote_storage_only {
+        let is_readonly_target = is_readonly_google_drive_target(&target);
+        if !remote_storage_only && !is_readonly_target {
             use futures_util::stream::{self, StreamExt};
             use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

@@ -44,12 +44,15 @@ pub async fn test_remote_target(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn start_gdrive_auth_flow(
     state: State<'_, AppState>,
     client_id: String,
     client_secret: Option<String>,
     target_name: Option<String>,
     root_folder_name: Option<String>,
+    root_folder_id: Option<String>,
+    scope: Option<String>,
     storage_limit_bytes: Option<u64>,
 ) -> Result<String, CommandError> {
     let auth_url = state
@@ -59,6 +62,8 @@ pub async fn start_gdrive_auth_flow(
             client_secret,
             target_name,
             root_folder_name,
+            root_folder_id,
+            scope,
             storage_limit_bytes,
         )
         .await?;
@@ -70,9 +75,20 @@ pub async fn complete_gdrive_auth_flow(
     state: State<'_, AppState>,
     target_name: String,
     root_folder_name: Option<String>,
+    root_folder_id: Option<String>,
+    scope: Option<String>,
     storage_limit_bytes: Option<u64>,
 ) -> Result<RemoteTarget, CommandError> {
-    Ok(state.core.complete_gdrive_auth_flow(target_name, root_folder_name, storage_limit_bytes).await?)
+    Ok(state
+        .core
+        .complete_gdrive_auth_flow(
+            target_name,
+            root_folder_name,
+            root_folder_id,
+            scope,
+            storage_limit_bytes,
+        )
+        .await?)
 }
 
 #[tauri::command]

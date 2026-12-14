@@ -1543,12 +1543,16 @@ export async function testRemoteTarget(targetId: string): Promise<StorageStatus>
   return invoke<StorageStatus>('test_remote_target', { targetId });
 }
 
+export type GoogleDriveScope = 'driveFile' | 'driveReadonly';
+
 export async function startGdriveAuthFlow(
   clientId: string,
   clientSecret?: string,
   targetName?: string,
   rootFolderName?: string,
   storageLimitBytes?: number,
+  rootFolderId?: string,
+  scope?: GoogleDriveScope,
 ): Promise<string> {
   if (!isTauriRuntime) {
     return 'https://accounts.google.com/o/oauth2/v2/auth?mock=preview';
@@ -1558,6 +1562,8 @@ export async function startGdriveAuthFlow(
     clientSecret: clientSecret || null,
     targetName: targetName || null,
     rootFolderName: rootFolderName || null,
+    rootFolderId: rootFolderId?.trim() || null,
+    scope: scope || null,
     storageLimitBytes: storageLimitBytes ?? null,
   });
 }
@@ -1566,6 +1572,8 @@ export async function completeGdriveAuthFlow(
   targetName: string,
   rootFolderName?: string,
   storageLimitBytes?: number,
+  rootFolderId?: string,
+  scope?: GoogleDriveScope,
 ): Promise<RemoteTarget> {
   if (!isTauriRuntime) {
     const mockTarget: RemoteTarget = {
@@ -1577,6 +1585,8 @@ export async function completeGdriveAuthFlow(
       configJson: JSON.stringify({
         clientId: 'preview',
         rootFolderName: rootFolderName?.trim() || 'Aria',
+        ...(rootFolderId?.trim() ? { rootFolderId: rootFolderId.trim() } : {}),
+        scope: scope ?? 'driveFile',
       }),
     };
     previewBootstrap = {
@@ -1588,6 +1598,8 @@ export async function completeGdriveAuthFlow(
   return invoke<RemoteTarget>('complete_gdrive_auth_flow', {
     targetName,
     rootFolderName: rootFolderName?.trim() || 'Aria',
+    rootFolderId: rootFolderId?.trim() || null,
+    scope: scope || null,
     storageLimitBytes: storageLimitBytes ?? null,
   });
 }
