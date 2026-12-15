@@ -103,7 +103,7 @@ Typical Windows outputs:
 - Release executable: `target\release\aria.exe`
 - Installer bundles: `target\release\bundle\msi\` and `target\release\bundle\nsis\`
 
-Automated multi-platform desktop releases are built by [`.github/workflows/release.yml`](./.github/workflows/release.yml) when pushing a `v*` tag (for example `v0.6.0`). On-demand desktop builds for Windows (`.msi`, `.exe`), macOS (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.AppImage`, `.rpm`) can be triggered and downloaded as workflow artifacts via [`.github/workflows/build-desktop.yml`](./.github/workflows/build-desktop.yml) (`workflow_dispatch`). CI checks run on every push and pull request across Linux, Windows, and macOS via [`.github/workflows/ci.yml`](./.github/workflows/ci.yml).
+Automated multi-platform desktop releases are built by [`.github/workflows/release.yml`](./.github/workflows/release.yml) when pushing a `v*` tag (for example `v0.7.0`). On-demand desktop builds for Windows (`.msi`, `.exe`), macOS (`.dmg`, `.app.tar.gz`), and Linux (`.deb`, `.AppImage`, `.rpm`) can be triggered and downloaded as workflow artifacts via [`.github/workflows/build-desktop.yml`](./.github/workflows/build-desktop.yml) (`workflow_dispatch`). CI checks run on every push and pull request across Linux, Windows, and macOS via [`.github/workflows/ci.yml`](./.github/workflows/ci.yml).
 
 ## First-Use Flow
 
