@@ -268,9 +268,27 @@ impl PlaybackService {
     }
 
     pub async fn snapshot(&self) -> PlaybackSnapshot {
-        let mut state = self.state.write().await;
-        self.refresh_state(&mut state);
-        state.clone()
+        #[cfg(target_os = "android")]
+        let (snapshot, track_changed) = {
+            let mut state = self.state.write().await;
+            let prev_id = state.current_track.as_ref().map(|t| t.id.clone());
+            self.refresh_state(&mut state);
+            let new_id = state.current_track.as_ref().map(|t| t.id.clone());
+            (state.clone(), prev_id != new_id && new_id.is_some())
+        };
+        #[cfg(target_os = "android")]
+        if track_changed {
+            exclusive_android::refresh_playback_service();
+        }
+        #[cfg(target_os = "android")]
+        return snapshot;
+
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut state = self.state.write().await;
+            self.refresh_state(&mut state);
+            state.clone()
+        }
     }
 
     pub fn persisted_session(&self) -> PlaybackSessionSnapshot {
@@ -411,9 +429,14 @@ impl PlaybackService {
             }
         }
 
-        let mut state = self.state.write().await;
-        self.refresh_state(&mut state);
-        Ok(state.clone())
+        let snapshot = {
+            let mut state = self.state.write().await;
+            self.refresh_state(&mut state);
+            state.clone()
+        };
+        #[cfg(target_os = "android")]
+        exclusive_android::refresh_playback_service();
+        Ok(snapshot)
     }
 
     pub async fn play_track(
@@ -429,9 +452,14 @@ impl PlaybackService {
             start_request(&mut backend, request, Duration::ZERO, false)?;
         }
 
-        let mut state = self.state.write().await;
-        self.refresh_state(&mut state);
-        Ok(state.clone())
+        let snapshot = {
+            let mut state = self.state.write().await;
+            self.refresh_state(&mut state);
+            state.clone()
+        };
+        #[cfg(target_os = "android")]
+        exclusive_android::refresh_playback_service();
+        Ok(snapshot)
     }
 
     pub async fn add_to_queue(&self, requests: Vec<PlayTrackRequest>) -> PlaybackSnapshot {
@@ -477,9 +505,16 @@ impl PlaybackService {
             }
         }
 
-        let mut state = self.state.write().await;
-        self.refresh_state(&mut state);
-        Ok(state.clone())
+        let snapshot = {
+            let mut state = self.state.write().await;
+            self.refresh_state(&mut state);
+            state.clone()
+        };
+        #[cfg(target_os = "android")]
+        if start_playing {
+            exclusive_android::refresh_playback_service();
+        }
+        Ok(snapshot)
     }
 
     pub async fn previous_track(&self) -> Result<PlaybackSnapshot, PlaybackError> {
@@ -500,9 +535,14 @@ impl PlaybackService {
             }
         }
 
-        let mut state = self.state.write().await;
-        self.refresh_state(&mut state);
-        Ok(state.clone())
+        let snapshot = {
+            let mut state = self.state.write().await;
+            self.refresh_state(&mut state);
+            state.clone()
+        };
+        #[cfg(target_os = "android")]
+        exclusive_android::refresh_playback_service();
+        Ok(snapshot)
     }
 
     pub async fn next_track(&self) -> Result<PlaybackSnapshot, PlaybackError> {
@@ -515,9 +555,14 @@ impl PlaybackService {
             }
         }
 
-        let mut state = self.state.write().await;
-        self.refresh_state(&mut state);
-        Ok(state.clone())
+        let snapshot = {
+            let mut state = self.state.write().await;
+            self.refresh_state(&mut state);
+            state.clone()
+        };
+        #[cfg(target_os = "android")]
+        exclusive_android::refresh_playback_service();
+        Ok(snapshot)
     }
 
     pub async fn play_queue_index(&self, index: usize) -> Result<PlaybackSnapshot, PlaybackError> {
@@ -528,9 +573,14 @@ impl PlaybackService {
             }
         }
 
-        let mut state = self.state.write().await;
-        self.refresh_state(&mut state);
-        Ok(state.clone())
+        let snapshot = {
+            let mut state = self.state.write().await;
+            self.refresh_state(&mut state);
+            state.clone()
+        };
+        #[cfg(target_os = "android")]
+        exclusive_android::refresh_playback_service();
+        Ok(snapshot)
     }
 
     pub async fn shuffle_queue(&self) -> PlaybackSnapshot {
@@ -769,17 +819,9 @@ impl PlaybackService {
 
                         if has_matching_prewarmed {
                             let prewarmed = backend.prewarmed.take().unwrap();
-                            prewarmed.play();
-
                             #[cfg(target_os = "android")]
-                            if let Some(audio_spec) = prewarmed.audio_spec() {
-                                exclusive_android::update_playback_service(
-                                    Some(&next_request.queue_item.title),
-                                    Some(&next_request.queue_item.subtitle),
-                                    Some(&audio_spec),
-                                    true,
-                                );
-                            }
+                            let prewarmed_spec = prewarmed.audio_spec();
+                            prewarmed.play();
 
                             backend.last_request = Some(next_request.clone());
                             let old_active = backend.active.replace(prewarmed);
@@ -787,6 +829,16 @@ impl PlaybackService {
                                 std::thread::spawn(move || {
                                     drop(old);
                                 });
+                            }
+
+                            #[cfg(target_os = "android")]
+                            if let Some(audio_spec) = prewarmed_spec {
+                                exclusive_android::update_playback_service(
+                                    Some(&next_request.queue_item.title),
+                                    Some(&next_request.queue_item.subtitle),
+                                    Some(&audio_spec),
+                                    true,
+                                );
                             }
 
                             sync_snapshot_queue_state(state, &backend);
@@ -1289,17 +1341,10 @@ fn jump_to_queue_index(
 
     if let Some(prewarmed) = backend.prewarmed.take() {
         if prewarmed.request().queue_item.id == request.queue_item.id {
+            #[cfg(target_os = "android")]
+            let prewarmed_spec = prewarmed.audio_spec();
             if !start_paused {
                 prewarmed.play();
-            }
-            #[cfg(target_os = "android")]
-            if let Some(audio_spec) = prewarmed.audio_spec() {
-                exclusive_android::update_playback_service(
-                    Some(&request.queue_item.title),
-                    Some(&request.queue_item.subtitle),
-                    Some(&audio_spec),
-                    !start_paused,
-                );
             }
             backend.last_request = Some(request.clone());
             let old_active = backend.active.replace(prewarmed);
@@ -1307,6 +1352,15 @@ fn jump_to_queue_index(
                 std::thread::spawn(move || {
                     drop(old);
                 });
+            }
+            #[cfg(target_os = "android")]
+            if let Some(audio_spec) = prewarmed_spec {
+                exclusive_android::update_playback_service(
+                    Some(&request.queue_item.title),
+                    Some(&request.queue_item.subtitle),
+                    Some(&audio_spec),
+                    !start_paused,
+                );
             }
             return Ok(());
         } else {

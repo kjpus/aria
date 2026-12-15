@@ -116,7 +116,7 @@ export function PlaybackSettingsPanel({
             <span>Scroll long track titles in Android Auto</span>
           </label>
           <p className="dialog-section__note">
-            Slowly scrolls long track titles across Row 1 on Android Auto while keeping Composer on Row 2 and Conductor / Ensemble / Soloist on Row 3. Turn off to keep Row 1 static.
+            Slowly scrolls long titles across Row 1 on Android Auto (showing Movement/Part on Row 1, Work on Row 2, and Composer / Conductor / Soloist / Ensemble on Row 3). Turn off to keep Row 1 static.
           </p>
         </>
       ) : null}

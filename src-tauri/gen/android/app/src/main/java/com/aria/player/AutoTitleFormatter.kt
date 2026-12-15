@@ -1,25 +1,65 @@
 package com.aria.player
 
+import android.graphics.Paint
+import android.graphics.Typeface
+
 object AutoTitleFormatter {
-    const val ROW1_MAX_VISUAL_WIDTH = 30.0f
-    const val ROW2_MAX_CHARS = 42
+    const val ROW1_MAX_VISUAL_WIDTH = 26.5f
+    const val ROW2_MAX_VISUAL_WIDTH = 39.0f
     const val SCROLL_GAP = "   •   "
     const val INITIAL_HOLD_MS = 1500L
     const val STEP_MS = 380L
 
+    private class PaintMeasurer(bold: Boolean) {
+        private val paint: Paint?
+        private val unitWidth: Float
+
+        init {
+            var createdPaint: Paint? = null
+            var unit = 0f
+            try {
+                val p = Paint().apply {
+                    isAntiAlias = true
+                    textSize = 100f
+                    typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                }
+                val measured = p.measureText("n")
+                if (measured > 0f) {
+                    createdPaint = p
+                    unit = measured
+                }
+            } catch (_: Throwable) {
+                // JVM unit test environment where android.graphics.Paint is not mocked
+            }
+            paint = createdPaint
+            unitWidth = unit
+        }
+
+        fun measureEm(text: String): Float {
+            if (text.isEmpty()) return 0f
+            val p = paint
+            if (p != null && unitWidth > 0f) {
+                try {
+                    val px = p.measureText(text)
+                    if (px > 0f) {
+                        return px / unitWidth
+                    }
+                } catch (_: Throwable) {
+                    // Fall through to heuristic table
+                }
+            }
+            return fallbackVisualWidth(text)
+        }
+    }
+
+    private val boldMeasurer by lazy { PaintMeasurer(bold = true) }
+    private val regularMeasurer by lazy { PaintMeasurer(bold = false) }
+
     fun normalizeTitle(title: String): String =
         title.replace(Regex("\\s+"), " ").trim()
 
-    fun visualWidth(text: String): Float {
-        var total = 0f
-        var i = 0
-        while (i < text.length) {
-            val cp = text.codePointAt(i)
-            total += codePointWidth(cp)
-            i += Character.charCount(cp)
-        }
-        return total
-    }
+    fun visualWidth(text: String, bold: Boolean = true): Float =
+        if (bold) boldMeasurer.measureEm(text) else regularMeasurer.measureEm(text)
 
     fun shouldScrollTitle(
         title: String,
@@ -28,7 +68,7 @@ object AutoTitleFormatter {
     ): Boolean {
         if (!isCarMode || !scrollEnabled) return false
         val clean = normalizeTitle(title)
-        return visualWidth(clean) > ROW1_MAX_VISUAL_WIDTH
+        return visualWidth(clean, bold = true) > ROW1_MAX_VISUAL_WIDTH
     }
 
     fun loopLength(title: String): Int {
@@ -48,11 +88,11 @@ object AutoTitleFormatter {
         if (!isCarMode) {
             return clean
         }
-        if (visualWidth(clean) <= ROW1_MAX_VISUAL_WIDTH) {
+        if (visualWidth(clean, bold = true) <= ROW1_MAX_VISUAL_WIDTH) {
             return clean
         }
         if (!scrollEnabled) {
-            return truncateByVisualWidth(clean, ROW1_MAX_VISUAL_WIDTH)
+            return truncateByVisualWidth(clean, ROW1_MAX_VISUAL_WIDTH, bold = true)
         }
         val loop = clean + SCROLL_GAP
         val codePoints = loop.codePoints().toArray()
@@ -61,58 +101,60 @@ object AutoTitleFormatter {
         val normOffset = ((offset % len) + len) % len
 
         val sb = StringBuilder()
-        var width = 0f
         var count = 0
         while (count < len) {
             val cp = codePoints[(normOffset + count) % len]
-            val w = codePointWidth(cp)
-            if (count > 0 && width + w > ROW1_MAX_VISUAL_WIDTH) {
+            val prevLen = sb.length
+            sb.appendCodePoint(cp)
+            if (count > 0 && visualWidth(sb.toString(), bold = true) > ROW1_MAX_VISUAL_WIDTH) {
+                sb.setLength(prevLen)
                 break
             }
-            sb.appendCodePoint(cp)
-            width += w
             count++
         }
         return sb.toString()
     }
 
     fun formatSubtitle(
-        composer: String,
-        performers: String,
+        workTitle: String,
+        row3Credits: String,
         fallbackArtist: String,
         isCarMode: Boolean
     ): String {
-        val cleanComposer = composer.trim()
-        val cleanPerformers = performers.trim()
+        val cleanWork = normalizeTitle(workTitle)
+        val cleanRow3 = row3Credits.trim()
         val cleanFallback = fallbackArtist.trim()
 
         if (!isCarMode) {
             return cleanFallback
         }
 
-        if (cleanComposer.isNotEmpty() && cleanPerformers.isNotEmpty()) {
-            val row2 = truncateSingleLine(cleanComposer, ROW2_MAX_CHARS)
-            return "$row2\n$cleanPerformers"
+        if (cleanWork.isNotEmpty() && cleanRow3.isNotEmpty()) {
+            val row2 = truncateByVisualWidth(cleanWork, ROW2_MAX_VISUAL_WIDTH, bold = false)
+            return "$row2\n$cleanRow3"
         }
-        if (cleanComposer.isNotEmpty()) {
-            return cleanComposer
+        if (cleanWork.isNotEmpty()) {
+            return cleanWork
         }
-        if (cleanPerformers.isNotEmpty()) {
-            return cleanPerformers
-        }
-        if (cleanFallback.contains(" • ")) {
-            val parts = cleanFallback.split(" • ", limit = 2)
-            val comp = parts[0].trim()
-            val perf = parts.getOrNull(1)?.trim().orEmpty()
-            if (comp.isNotEmpty() && perf.isNotEmpty()) {
-                return "${truncateSingleLine(comp, ROW2_MAX_CHARS)}\n$perf"
-            }
+        if (cleanRow3.isNotEmpty()) {
+            return cleanRow3
         }
         return cleanFallback
     }
 
+    private fun fallbackVisualWidth(text: String): Float {
+        var total = 0f
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            total += codePointWidth(cp)
+            i += Character.charCount(cp)
+        }
+        return total
+    }
+
     private fun codePointWidth(cp: Int): Float = when {
-        cp == ' '.code -> 0.45f
+        cp == ' '.code -> 0.50f
         cp in intArrayOf(
             'i'.code, 'l'.code, 'I'.code, '|'.code, '!'.code, '.'.code,
             ','.code, ':'.code, ';'.code, '\''.code, '`'.code
@@ -121,26 +163,29 @@ object AutoTitleFormatter {
             't'.code, 'f'.code, 'r'.code, 'j'.code, '('.code, ')'.code,
             '['.code, ']'.code, '-'.code, '/'.code, '"'.code, '1'.code
         ) -> 0.65f
-        cp == 'm'.code || cp == 'w'.code -> 1.45f
-        cp == 'M'.code || cp == 'W'.code || cp == '—'.code -> 1.55f
-        cp in 'A'.code..'Z'.code -> 1.2f
-        cp >= 0x2E80 -> 1.5f
+        cp == 'm'.code || cp == 'w'.code -> 1.55f
+        cp == 'M'.code || cp == 'W'.code || cp == '—'.code -> 1.65f
+        cp in 'A'.code..'Z'.code -> 1.25f
+        cp >= 0x2E80 -> 1.55f
         else -> 1.0f
     }
 
-    private fun truncateByVisualWidth(text: String, maxWidth: Float): String {
-        val budget = (maxWidth - 1.0f).coerceAtLeast(1.0f)
+    private fun truncateByVisualWidth(text: String, maxWidth: Float, bold: Boolean): String {
+        if (visualWidth(text, bold) <= maxWidth) {
+            return text
+        }
+        val ellipsisWidth = visualWidth("…", bold).coerceAtLeast(0.8f)
+        val budget = (maxWidth - ellipsisWidth).coerceAtLeast(1.0f)
         val sb = StringBuilder()
-        var width = 0f
         var i = 0
         while (i < text.length) {
             val cp = text.codePointAt(i)
-            val w = codePointWidth(cp)
-            if (sb.isNotEmpty() && width + w > budget) {
+            val prevLen = sb.length
+            sb.appendCodePoint(cp)
+            if (prevLen > 0 && visualWidth(sb.toString(), bold) > budget) {
+                sb.setLength(prevLen)
                 break
             }
-            sb.appendCodePoint(cp)
-            width += w
             i += Character.charCount(cp)
         }
         val raw = sb.toString()
@@ -151,20 +196,5 @@ object AutoTitleFormatter {
             raw
         }.trimEnd { ch -> ch.isWhitespace() || ch == ',' || ch == ':' || ch == ';' || ch == '-' || ch == '—' }
         return if (base.isEmpty()) "${raw.trimEnd()}…" else "$base…"
-    }
-
-    private fun truncateSingleLine(text: String, maxChars: Int): String {
-        if (text.codePointCount(0, text.length) <= maxChars) {
-            return text
-        }
-        val endIndex = text.offsetByCodePoints(0, (maxChars - 1).coerceAtLeast(1))
-        val slice = text.substring(0, endIndex)
-        val spaceIdx = slice.lastIndexOf(' ')
-        val base = if (spaceIdx >= maxChars / 2) {
-            slice.substring(0, spaceIdx)
-        } else {
-            slice
-        }.trimEnd { ch -> ch.isWhitespace() || ch == ',' || ch == ':' || ch == ';' || ch == '-' || ch == '—' }
-        return if (base.isEmpty()) "${slice.trimEnd()}…" else "$base…"
     }
 }

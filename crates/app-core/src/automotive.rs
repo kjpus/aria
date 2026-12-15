@@ -1,5 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+use deunicode::deunicode;
 use rand::seq::SliceRandom;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use aria_domain::{PlaybackSnapshot, PlayTrackRequest, QueueItem, ScannedTrack};
@@ -27,6 +30,12 @@ pub struct AutoItem {
 pub struct AutoNowPlaying {
     pub title: String,
     pub artist: String,
+    #[serde(default)]
+    pub work_title: String,
+    #[serde(default)]
+    pub movement_title: String,
+    #[serde(default)]
+    pub row3_credits: String,
     #[serde(default)]
     pub composer: String,
     #[serde(default)]
@@ -88,32 +97,314 @@ pub fn first_value_field(track: &ScannedTrack, key: &str) -> String {
         .to_string()
 }
 
+const AUTO_ROW3_FULL_MAX_CHARS: usize = 42;
+
 fn normalize_credit_key(value: &str) -> String {
-    let lowered = value.trim().to_lowercase();
-    lowered
+    let lowered = deunicode(value).trim().to_lowercase();
+    let collapsed = lowered
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    collapsed
         .strip_prefix("the ")
         .map(str::trim_start)
-        .unwrap_or(&lowered)
+        .unwrap_or(&collapsed)
         .to_string()
+}
+
+fn is_group_or_ensemble_name(name: &str) -> bool {
+    let lower = deunicode(name).to_lowercase();
+    const GROUP_KEYWORDS: &[&str] = &[
+        "orchestra",
+        "philharmonic",
+        "philharmoniker",
+        "symphony",
+        "quartet",
+        "quintet",
+        "sextet",
+        "septet",
+        "octet",
+        "trio",
+        "duo",
+        "ensemble",
+        "choir",
+        "chorus",
+        "chorale",
+        "consort",
+        "kapelle",
+        "sinfonietta",
+        "camerata",
+        "academy",
+        "collegium",
+        "players",
+        "singers",
+        "band",
+        "solisti",
+        "virtuosi",
+        "musici",
+        "schola",
+        "voices",
+        "opera",
+    ];
+    GROUP_KEYWORDS.iter().any(|kw| lower.contains(kw))
+}
+
+fn shorten_single_person_to_surname(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_group_or_ensemble_name(trimmed) {
+        return trimmed.to_string();
+    }
+    // Strip trailing lifespan years like "(1732-1809)"
+    static YEAR_PAREN_RE: OnceLock<Regex> = OnceLock::new();
+    let year_re = YEAR_PAREN_RE.get_or_init(|| {
+        Regex::new(r"\s*[\(\[]\s*(?:b\.|c\.|ca\.)?\s*\d{4}[^\)\]]*[\)\]]\s*$")
+            .expect("valid year paren regex")
+    });
+    let cleaned = year_re.replace(trimmed, "").trim().to_string();
+
+    // Handle "Last, First" (unless the right side is a generational suffix like "Jr.")
+    if let Some((before_comma, after_comma)) = cleaned.split_once(',') {
+        let left = before_comma.trim();
+        let right = after_comma.trim();
+        let right_lower = right.to_lowercase();
+        let is_gen_suffix = matches!(
+            right_lower.trim_end_matches('.'),
+            "jr" | "sr" | "ii" | "iii" | "iv" | "v"
+        );
+        if is_gen_suffix {
+            let base = shorten_single_person_to_surname(left);
+            return format!("{base} {right}");
+        }
+        if !left.is_empty() && !right.is_empty() && !right.contains(',') {
+            return left.to_string();
+        }
+    }
+
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    if tokens.len() <= 1 {
+        return cleaned;
+    }
+
+    // Preserve trailing generational suffix (e.g. "Johann Strauss II" -> "Strauss II")
+    let last_lower = tokens[tokens.len() - 1]
+        .trim_end_matches('.')
+        .to_lowercase();
+    if tokens.len() >= 3
+        && matches!(last_lower.as_str(), "jr" | "sr" | "ii" | "iii" | "iv" | "v")
+    {
+        let surname = tokens[tokens.len() - 2].trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'');
+        if !surname.is_empty() {
+            return format!("{surname} {}", tokens[tokens.len() - 1]);
+        }
+    }
+
+    let surname = tokens[tokens.len() - 1]
+        .trim_matches(|c: char| !c.is_alphabetic() && c != '-' && c != '\'');
+    if surname.is_empty() {
+        cleaned
+    } else {
+        surname.to_string()
+    }
+}
+
+fn shorten_person_credit(raw: &str) -> String {
+    raw.split(" / ")
+        .map(shorten_single_person_to_surname)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// Builds Row 3 credits for Android Auto:
+/// `composer / conductor / soloist / first ensemble` (first ensemble always placed last if present).
+/// Missing fields are ignored, duplicate entries (diacritic- and leading-"The "-insensitive) are
+/// collapsed, and when the combined string is too long, person names (composer/conductor/soloist)
+/// are shortened to last names while keeping the ensemble name intact.
+pub fn build_auto_row3_credits(track: &ScannedTrack) -> String {
+    let composer = join_field(track, "composer");
+    let conductor = join_field(track, "conductor");
+    let soloist = first_value_field(track, "soloist");
+    let ensemble = first_value_field(track, "ensemble");
+
+    let ensemble_key = if ensemble.is_empty() {
+        None
+    } else {
+        Some(normalize_credit_key(&ensemble))
+    };
+
+    let mut person_parts: Vec<String> = Vec::new();
+    let mut seen_keys: Vec<String> = Vec::new();
+
+    for part in [composer, conductor, soloist] {
+        if part.is_empty() {
+            continue;
+        }
+        let key = normalize_credit_key(&part);
+        // If a soloist/credit matches the ensemble, keep it in the last (ensemble) slot instead.
+        if ensemble_key.as_deref() == Some(key.as_str()) {
+            continue;
+        }
+        if seen_keys.iter().any(|existing| existing == &key) {
+            continue;
+        }
+        seen_keys.push(key);
+        person_parts.push(part);
+    }
+
+    let mut full_parts = person_parts.clone();
+    if !ensemble.is_empty() {
+        full_parts.push(ensemble.clone());
+    }
+    let full = full_parts.join(" / ");
+    if full.chars().count() <= AUTO_ROW3_FULL_MAX_CHARS || person_parts.is_empty() {
+        return full;
+    }
+
+    let mut short_parts: Vec<String> = Vec::new();
+    let mut short_seen: Vec<String> = Vec::new();
+    for part in person_parts {
+        let shortened = shorten_person_credit(&part);
+        if shortened.is_empty() {
+            continue;
+        }
+        let key = normalize_credit_key(&shortened);
+        if ensemble_key.as_deref() == Some(key.as_str()) {
+            continue;
+        }
+        if short_seen.iter().any(|existing| existing == &key) {
+            continue;
+        }
+        short_seen.push(key);
+        short_parts.push(shortened);
+    }
+    if !ensemble.is_empty() {
+        short_parts.push(ensemble);
+    }
+    short_parts.join(" / ")
+}
+
+/// Splits a combined classical title into `(work, movement/part/chapter)`.
+/// If no movement/part/chapter boundary is found, returns `("", trimmed_title)`.
+pub fn split_work_and_movement(raw_title: &str, composer: Option<&str>) -> (String, String) {
+    static EXPLICIT_SPLIT_RE: OnceLock<Regex> = OnceLock::new();
+    let explicit_re = EXPLICIT_SPLIT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?::\s*|\s+[-–—]\s+)((?:(?:[IVX]{1,4}|[0-9]{1,2})\.\s+|(?:Movement|Mvt\.?|Part|Chapter|Ch\.?|Act|Scene|Book|No\.|Nr\.|Variation|Var\.|Section|Cantata|Chorus|Chorale|Aria|Recitativo|Recitative|Overture|Prelude|Prélude|Fugue|Fuga|Finale|Scherzo|Minuet|Menuetto|Rondo|Allegro|Allegretto|Adagio|Andante|Andantino|Largo|Larghetto|Lento|Moderato|Presto|Prestissimo|Vivace|Grave|Maestoso|Intermezzo|Prologue|Epilogue|Sarabande|Allemande|Courante|Gigue|Gavotte|Bourrée|Passacaglia|Chaconne|Cadenza)\b).*)$",
+        )
+        .expect("valid movement split regex")
+    });
+
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() {
+        return (String::new(), String::new());
+    }
+
+    let composer_full_key = composer
+        .map(normalize_credit_key)
+        .filter(|s| !s.is_empty());
+    let composer_surname_key = composer
+        .map(shorten_single_person_to_surname)
+        .map(|s| normalize_credit_key(&s))
+        .filter(|s| !s.is_empty());
+
+    let is_composer_prefix = |left: &str| -> bool {
+        let left_key = normalize_credit_key(left);
+        if left_key.is_empty() {
+            return false;
+        }
+        composer_full_key.as_deref() == Some(left_key.as_str())
+            || composer_surname_key.as_deref() == Some(left_key.as_str())
+    };
+
+    // 1. Look for explicit movement/part/chapter/act/tempo boundary (preferring the earliest valid match
+    //    so titles like "Don Giovanni, K. 527: Act 2: Aria..." split right before "Act 2").
+    if let Some(m) = explicit_re.find(trimmed) {
+        let work = trimmed[..m.start()].trim();
+        let movement = explicit_re
+            .captures(m.as_str())
+            .and_then(|c| c.get(1))
+            .map(|g| g.as_str().trim())
+            .unwrap_or_default();
+        if work.len() >= 3 && !movement.is_empty() && !is_composer_prefix(work) {
+            return (work.to_string(), movement.to_string());
+        }
+    }
+
+    // 2. Fall back to a general ": " split (ignoring catalog colons like "Hob. I:11" which have no space,
+    //    and ignoring composer prefixes like "Beethoven: Symphony No. 5").
+    if let Some((left, right)) = trimmed.split_once(": ") {
+        let work = left.trim();
+        let movement = right.trim();
+        if work.len() >= 4 && movement.len() >= 2 && !is_composer_prefix(work) {
+            return (work.to_string(), movement.to_string());
+        }
+    }
+
+    (String::new(), trimmed.to_string())
+}
+
+pub fn track_work_and_movement(track: &ScannedTrack) -> (String, String) {
+    let work_tag = first_field(track, "work").map(str::trim).unwrap_or_default();
+    let movement_tag = first_field(track, "movement").map(str::trim).unwrap_or_default();
+    let title_tag = first_field(track, "title").map(str::trim).unwrap_or_default();
+    let composer = join_field(track, "composer");
+    let composer_opt = (!composer.is_empty()).then_some(composer.as_str());
+
+    if !work_tag.is_empty() && !movement_tag.is_empty() && !work_tag.eq_ignore_ascii_case(movement_tag) {
+        return (work_tag.to_string(), movement_tag.to_string());
+    }
+
+    if !work_tag.is_empty() && !title_tag.is_empty() && !work_tag.eq_ignore_ascii_case(title_tag) {
+        if let Some(rest) = title_tag.strip_prefix(work_tag) {
+            let trimmed_rest = rest
+                .trim_start()
+                .trim_start_matches([':', '-', '–', '—'])
+                .trim();
+            if !trimmed_rest.is_empty() {
+                return (work_tag.to_string(), trimmed_rest.to_string());
+            }
+        }
+        return (work_tag.to_string(), title_tag.to_string());
+    }
+
+    let raw = if !title_tag.is_empty() {
+        title_tag
+    } else if !movement_tag.is_empty() {
+        movement_tag
+    } else {
+        track.file_name.as_str()
+    };
+    split_work_and_movement(raw, composer_opt)
 }
 
 pub fn track_performer_credits(track: &ScannedTrack) -> String {
     let conductor = join_field(track, "conductor");
-    let ensemble = first_value_field(track, "ensemble");
     let soloist = first_value_field(track, "soloist");
+    let ensemble = first_value_field(track, "ensemble");
+    let ensemble_key = if ensemble.is_empty() {
+        None
+    } else {
+        Some(normalize_credit_key(&ensemble))
+    };
 
     let mut credits: Vec<String> = Vec::new();
     let mut seen_keys: Vec<String> = Vec::new();
-    for credit in [conductor, ensemble, soloist] {
+    for credit in [conductor, soloist] {
         if credit.is_empty() {
             continue;
         }
         let key = normalize_credit_key(&credit);
+        if ensemble_key.as_deref() == Some(key.as_str()) {
+            continue;
+        }
         if seen_keys.iter().any(|existing| existing == &key) {
             continue;
         }
         seen_keys.push(key);
         credits.push(credit);
+    }
+    if !ensemble.is_empty() {
+        credits.push(ensemble);
     }
     credits.join(" / ")
 }
@@ -975,13 +1266,29 @@ impl AppCore {
         let library = self.library.snapshot().await;
         let track_info = library.tracks.iter().find(|t| t.id == current.id);
 
-        let (composer, performers, artist) = match track_info {
-            Some(track) => (
-                join_field(track, "composer"),
-                track_performer_credits(track),
-                track_display_subtitle(track),
-            ),
-            None => (String::new(), String::new(), current.subtitle),
+        let (work_title, movement_title, row3_credits, composer, performers, artist) = match track_info {
+            Some(track) => {
+                let (work, movement) = track_work_and_movement(track);
+                (
+                    work,
+                    movement,
+                    build_auto_row3_credits(track),
+                    join_field(track, "composer"),
+                    track_performer_credits(track),
+                    track_display_subtitle(track),
+                )
+            }
+            None => {
+                let (work, movement) = split_work_and_movement(&current.title, None);
+                (
+                    work,
+                    movement,
+                    current.subtitle.clone(),
+                    String::new(),
+                    String::new(),
+                    current.subtitle,
+                )
+            }
         };
         let album = track_info
             .and_then(|t| first_field(t, "album"))
@@ -1008,6 +1315,9 @@ impl AppCore {
         Some(AutoNowPlaying {
             title: current.title,
             artist,
+            work_title,
+            movement_title,
+            row3_credits,
             composer,
             performers,
             album,
@@ -1105,6 +1415,9 @@ mod tests {
         let info = AutoNowPlaying {
             title: "I. Allegro".into(),
             artist: "Beethoven • Karajan".into(),
+            work_title: "Symphony No. 5".into(),
+            movement_title: "I. Allegro".into(),
+            row3_credits: "Beethoven / Karajan".into(),
             composer: "Beethoven".into(),
             performers: "Karajan".into(),
             album: "Symphony No. 5".into(),
@@ -1265,7 +1578,7 @@ mod tests {
         );
         assert_eq!(
             track_display_subtitle(&full),
-            "Ludwig van Beethoven • Herbert von Karajan / Berliner Philharmoniker / Anne-Sophie Mutter"
+            "Ludwig van Beethoven • Herbert von Karajan / Anne-Sophie Mutter / Berliner Philharmoniker"
         );
 
         // Delimiter-separated multi-values in a single string also yield only the first value
@@ -1290,7 +1603,7 @@ mod tests {
         );
         assert_eq!(
             track_display_subtitle(&delimited),
-            "Johannes Brahms • Concertgebouw Orchestra / David Oistrakh"
+            "Johannes Brahms • David Oistrakh / Concertgebouw Orchestra"
         );
 
         // Missing composer, conductor, ensemble -> soloist only
@@ -1345,12 +1658,131 @@ mod tests {
             "Gustav Mahler • Claudio Abbado / The Brodsky Quartet"
         );
 
-        // Album grouping also takes only the first ensemble and soloist
+        // Album grouping also takes only the first ensemble and soloist (with ensemble last)
         let groups = group_library_albums(&[full]);
         assert_eq!(groups.len(), 1);
         assert_eq!(
             groups[0].credit,
-            "Herbert von Karajan / Berliner Philharmoniker / Anne-Sophie Mutter"
+            "Herbert von Karajan / Anne-Sophie Mutter / Berliner Philharmoniker"
+        );
+    }
+
+    #[test]
+    fn test_split_work_and_movement_and_row3_credits() {
+        // 1. Standard work + movement with Roman numeral
+        assert_eq!(
+            split_work_and_movement(
+                "Sonata No. 1 for Solo Violin in G Minor, BWV 1001: II. Fuga. Allegro",
+                Some("Johann Sebastian Bach")
+            ),
+            (
+                "Sonata No. 1 for Solo Violin in G Minor, BWV 1001".into(),
+                "II. Fuga. Allegro".into()
+            )
+        );
+
+        // 2. Catalog containing a colon (Hob. I:11) must split at the movement, not the catalog colon
+        assert_eq!(
+            split_work_and_movement(
+                "Symphony No. 11 in E-Flat Major, Hob. I:11: IV. Finale. Presto",
+                Some("Joseph Haydn")
+            ),
+            (
+                "Symphony No. 11 in E-Flat Major, Hob. I:11".into(),
+                "IV. Finale. Presto".into()
+            )
+        );
+
+        // 3. Opera act/scene
+        assert_eq!(
+            split_work_and_movement(
+                "Don Giovanni, K. 527: Act 2: \"Do not tell me, my beautiful\"",
+                Some("Wolfgang Amadeus Mozart")
+            ),
+            (
+                "Don Giovanni, K. 527".into(),
+                "Act 2: \"Do not tell me, my beautiful\"".into()
+            )
+        );
+
+        // 4. Standalone work with no movement stays intact on Row 1 (empty work)
+        assert_eq!(
+            split_work_and_movement(
+                "The Woman without a Shadow, Op. 65",
+                Some("Richard Strauss")
+            ),
+            ("".into(), "The Woman without a Shadow, Op. 65".into())
+        );
+
+        // 5. Row 3 credits: ensemble placed last, long person names shortened to surnames,
+        //    diacritic duplicates collapsed
+        let mut strauss = make_test_track(
+            "s1",
+            "/music/strauss/01.flac",
+            "Die Frau ohne Schatten",
+            "The Woman without a Shadow, Op. 65",
+            "Richard Strauss",
+            "Sir Georg Solti",
+            1,
+            1,
+            300000,
+        );
+        strauss.mapped_fields.insert(
+            "ensemble".into(),
+            vec!["Vienna Philharmonic".into(), "Vienna State Opera Chorus".into()],
+        );
+        strauss
+            .mapped_fields
+            .insert("soloist".into(), vec!["Reinhild Runkel".into(), "Plácido Domingo".into()]);
+        assert_eq!(
+            build_auto_row3_credits(&strauss),
+            "Strauss / Solti / Runkel / Vienna Philharmonic"
+        );
+
+        // 6. Diacritic duplicate between conductor and soloist ("Antal Dorati" vs "Antal Doráti")
+        let mut haydn = make_test_track(
+            "h1",
+            "/music/haydn/01.flac",
+            "Haydn: Complete Symphonies",
+            "Symphony No. 11 in E-Flat Major, Hob. I:11: IV. Finale. Presto",
+            "Joseph Haydn",
+            "Antal Dorati",
+            1,
+            1,
+            240000,
+        );
+        haydn
+            .mapped_fields
+            .insert("soloist".into(), vec!["Antal Doráti".into()]);
+        haydn
+            .mapped_fields
+            .insert("ensemble".into(), vec!["Philharmonia Hungarica".into()]);
+        assert_eq!(
+            build_auto_row3_credits(&haydn),
+            "Haydn / Dorati / Philharmonia Hungarica"
+        );
+
+        // 7. Short credits keep full names (and keep ensemble last without duplicating soloist)
+        let mut britten = make_test_track(
+            "b1",
+            "/music/britten/01.flac",
+            "String Quartets",
+            "String Quartet No. 1 in D Major, Op. 25: II. Allegretto con slancio",
+            "Benjamin Britten",
+            "",
+            1,
+            1,
+            180000,
+        );
+        britten
+            .mapped_fields
+            .insert("ensemble".into(), vec!["The Brodsky Quartet".into()]);
+        britten
+            .mapped_fields
+            .insert("soloist".into(), vec!["Brodsky Quartet".into()]);
+        assert_eq!(
+            build_auto_row3_credits(&britten),
+            "Benjamin Britten / The Brodsky Quartet"
         );
     }
 }
