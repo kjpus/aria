@@ -1074,6 +1074,15 @@ impl GoogleDriveBackend {
     }
 }
 
+fn is_target_root_scoped_index_path(remote_path: &str) -> bool {
+    let trimmed = remote_path.trim_start_matches(['/', '\\']);
+    trimmed == "aria-library-index.json"
+        || trimmed == "aria-playlists-index.json"
+        || trimmed == aria_domain::PORTABLE_INDEX_DIR
+        || trimmed.starts_with(&format!("{}/", aria_domain::PORTABLE_INDEX_DIR))
+        || trimmed.starts_with(&format!("{}\\", aria_domain::PORTABLE_INDEX_DIR))
+}
+
 fn escape_drive_query_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\'', "\\'")
 }
@@ -1533,9 +1542,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
 
     async fn read_bytes(&self, remote_path: &str) -> Result<Vec<u8>, RemoteStorageError> {
         let (dir_part, file_name) = Self::split_path(remote_path);
-        let is_portable_index_path = remote_path
-            .trim_start_matches(['/', '\\'])
-            .starts_with(aria_domain::PORTABLE_INDEX_DIR);
+        let is_scoped_index_path = is_target_root_scoped_index_path(remote_path);
         let parent_result = match dir_part {
             Some(dir) => self.find_existing_directory(dir).await,
             None => self.get_or_create_root_folder().await.map(Some),
@@ -1545,7 +1552,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
             Ok(Some(parent_id)) => {
                 match self.find_file_in_parent(&parent_id, file_name).await? {
                     Some(id) => id,
-                    None if is_portable_index_path => {
+                    None if is_scoped_index_path => {
                         return Err(RemoteStorageError::NotFound(remote_path.to_string()));
                     }
                     None => {
@@ -1557,7 +1564,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
                     }
                 }
             }
-            Ok(None) if is_portable_index_path => {
+            Ok(None) if is_scoped_index_path => {
                 return Err(RemoteStorageError::NotFound(remote_path.to_string()));
             }
             Ok(None) => {
@@ -1567,7 +1574,7 @@ impl RemoteStorageBackend for GoogleDriveBackend {
                     None => return Err(RemoteStorageError::NotFound(remote_path.to_string())),
                 }
             }
-            Err(e) if is_portable_index_path => return Err(e),
+            Err(e) if is_scoped_index_path => return Err(e),
             Err(e) => {
                 tracing::info!(remote_path, file_name, err = %e, "Could not resolve parent directory; searching Drive by name fallback");
                 match self.find_file_by_name(file_name, dir_part).await? {
@@ -1873,5 +1880,16 @@ mod tests {
         assert!(backend.delete_file("test.json").await.is_err());
         assert!(backend.delete_directory("Bach").await.is_err());
         assert!(backend.clear_all_data().await.is_err());
+    }
+
+    #[test]
+    fn test_scoped_index_paths_never_use_global_drive_search() {
+        assert!(is_target_root_scoped_index_path("aria-library-index.json"));
+        assert!(is_target_root_scoped_index_path("/aria-library-index.json"));
+        assert!(is_target_root_scoped_index_path("aria-playlists-index.json"));
+        assert!(is_target_root_scoped_index_path("_aria_index/index.json.gz"));
+        assert!(is_target_root_scoped_index_path("_aria_index/art/abc.jpg"));
+        assert!(!is_target_root_scoped_index_path("Bach/Goldberg/01.flac"));
+        assert!(!is_target_root_scoped_index_path("Bach/aria-manifest.json"));
     }
 }

@@ -58,6 +58,8 @@ export function RemoteSettingsPanel({
   const [syncBanner, setSyncBanner] = useState<string | null>(null);
   const [clearingTargetId, setClearingTargetId] = useState<string | null>(null);
   const [confirmClearTarget, setConfirmClearTarget] = useState<RemoteTarget | null>(null);
+  const [confirmDeleteTarget, setConfirmDeleteTarget] = useState<RemoteTarget | null>(null);
+  const [confirmClearCache, setConfirmClearCache] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -116,7 +118,9 @@ export function RemoteSettingsPanel({
     };
   }, []);
 
-  async function handleSync(targetId: string) {
+  async function handleSync(target: RemoteTarget) {
+    const targetId = target.id;
+    const isPullSync = remoteStorageOnly || isReadOnlyRemoteTarget(target);
     setSyncingTargetIds((prev) => new Set(prev).add(targetId));
     setActionError(null);
     setSyncBanner(null);
@@ -124,7 +128,7 @@ export function RemoteSettingsPanel({
       const result = await syncRemoteTarget(targetId);
       if (result.success) {
         setSyncBanner(
-          remoteStorageOnly
+          isPullSync
             ? `✓ ${result.targetName}: synced ${result.newAlbumsCount} new album(s) (${result.newTracksCount} track(s)) from remote`
             : `✓ ${result.targetName}: synced to remote, uploaded ${result.newAlbumsCount} album(s) (${result.newTracksCount} track(s))`
         );
@@ -162,10 +166,8 @@ export function RemoteSettingsPanel({
     }
   }
 
-  async function handleClearCache() {
-    if (!confirm('Are you sure you want to clear all cached audio files from disk?')) {
-      return;
-    }
+  async function handleConfirmClearCache() {
+    setConfirmClearCache(false);
     setIsClearing(true);
     setActionError(null);
     try {
@@ -192,13 +194,13 @@ export function RemoteSettingsPanel({
     }
   }
 
-  async function handleDelete(targetId: string) {
-    if (!confirm('Are you sure you want to remove this remote storage target?')) {
-      return;
-    }
+  async function handleConfirmDeleteTarget() {
+    if (!confirmDeleteTarget) return;
+    const target = confirmDeleteTarget;
+    setConfirmDeleteTarget(null);
     setActionError(null);
     try {
-      const updated = await deleteRemoteTarget(targetId);
+      const updated = await deleteRemoteTarget(target.id);
       onTargetsChange(updated);
     } catch (err) {
       setActionError(`Failed to delete target: ${String(err)}`);
@@ -366,11 +368,20 @@ export function RemoteSettingsPanel({
                       <button
                         className="ghost-button"
                         disabled={syncingTargetIds.has(target.id) || !target.isEnabled}
-                        onClick={() => void handleSync(target.id)}
+                        onClick={() => void handleSync(target)}
                         style={{ fontSize: '0.8rem', padding: '2px 8px' }}
+                        title={
+                          remoteStorageOnly || isReadOnlyRemoteTarget(target)
+                            ? 'Sync library metadata and tracks from this remote target'
+                            : 'Upload local library albums to this remote target'
+                        }
                         type="button"
                       >
-                        {syncingTargetIds.has(target.id) ? 'Syncing...' : 'Sync'}
+                        {syncingTargetIds.has(target.id)
+                          ? 'Syncing...'
+                          : remoteStorageOnly || isReadOnlyRemoteTarget(target)
+                          ? 'Sync from remote'
+                          : 'Sync'}
                       </button>
                       <button
                         className="ghost-button"
@@ -397,18 +408,20 @@ export function RemoteSettingsPanel({
                       >
                         {target.isEnabled ? 'Disable' : 'Enable'}
                       </button>
+                      {!isReadOnlyRemoteTarget(target) ? (
+                        <button
+                          className="ghost-button"
+                          disabled={clearingTargetId === target.id || syncingTargetIds.has(target.id)}
+                          onClick={() => setConfirmClearTarget(target)}
+                          style={{ fontSize: '0.8rem', padding: '2px 8px', color: '#ffb74d' }}
+                          type="button"
+                        >
+                          {clearingTargetId === target.id ? 'Clearing...' : 'Clear remote'}
+                        </button>
+                      ) : null}
                       <button
                         className="ghost-button"
-                        disabled={clearingTargetId === target.id || syncingTargetIds.has(target.id)}
-                        onClick={() => setConfirmClearTarget(target)}
-                        style={{ fontSize: '0.8rem', padding: '2px 8px', color: '#ffb74d' }}
-                        type="button"
-                      >
-                        {clearingTargetId === target.id ? 'Clearing...' : 'Clear remote'}
-                      </button>
-                      <button
-                        className="ghost-button"
-                        onClick={() => handleDelete(target.id)}
+                        onClick={() => setConfirmDeleteTarget(target)}
                         style={{ fontSize: '0.8rem', padding: '2px 8px', color: '#e57373' }}
                         type="button"
                       >
@@ -493,7 +506,7 @@ export function RemoteSettingsPanel({
             <span>Remote storage only</span>
           </label>
           <p className="dialog-section__note" style={{ marginTop: '0.35rem', marginLeft: '1.6rem' }}>
-            If unchecked, sync goes from local to remote only and remote tracks do not show up in the library. If checked, only remote tracks are shown in the library.
+            If unchecked, writable remotes sync from local to remote and only local tracks plus read-only Drive targets appear in the library. If checked, all remotes pull into the library and only remote tracks are shown.
           </p>
         </div>
       </SectionCard>
@@ -508,7 +521,7 @@ export function RemoteSettingsPanel({
           <button
             className="ghost-button"
             disabled={isClearing || !cacheStatus || cacheStatus.totalCachedTracks === 0}
-            onClick={handleClearCache}
+            onClick={() => setConfirmClearCache(true)}
             type="button"
           >
             {isClearing ? 'Clearing...' : 'Clear cache'}
@@ -640,8 +653,131 @@ export function RemoteSettingsPanel({
           </div>
         </div>
       ) : null}
+
+      {confirmDeleteTarget ? (
+        <div
+          className="dialog-backdrop"
+          onClick={() => setConfirmDeleteTarget(null)}
+          role="presentation"
+        >
+          <div
+            aria-labelledby="delete-remote-dialog-title"
+            aria-modal="true"
+            className="dialog-card"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+            style={{ maxWidth: '440px' }}
+          >
+            <div className="dialog-card__header">
+              <div>
+                <p className="section-card__eyebrow">Remote</p>
+                <h3 id="delete-remote-dialog-title">Remove Remote Target</h3>
+              </div>
+              <button
+                className="ghost-button"
+                onClick={() => setConfirmDeleteTarget(null)}
+                type="button"
+              >
+                Close
+              </button>
+            </div>
+            <p className="panel-copy">
+              Are you sure you want to remove <strong>{confirmDeleteTarget.name}</strong> ({formatBackendLabel(confirmDeleteTarget.backendType)}) from Aria?
+            </p>
+            <p className="dialog-section__note">
+              This removes the saved connection and its indexed remote tracks from Aria. Your files in cloud storage will not be deleted.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem', marginTop: '1.2rem' }}>
+              <button
+                className="ghost-button"
+                onClick={() => setConfirmDeleteTarget(null)}
+                type="button"
+              >
+                Cancel
+              </button>
+              <button
+                className="ghost-button"
+                onClick={() => void handleConfirmDeleteTarget()}
+                style={{
+                  background: 'rgba(239, 83, 80, 0.2)',
+                  color: '#ef5350',
+                  borderColor: '#ef5350',
+                }}
+                type="button"
+              >
+                Remove target
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {confirmClearCache ? (
+        <div
+          className="dialog-backdrop"
+          onClick={() => setConfirmClearCache(false)}
+          role="presentation"
+        >
+          <div
+            aria-labelledby="clear-cache-dialog-title"
+            aria-modal="true"
+            className="dialog-card"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+            style={{ maxWidth: '420px' }}
+          >
+            <div className="dialog-card__header">
+              <div>
+                <p className="section-card__eyebrow">Cache</p>
+                <h3 id="clear-cache-dialog-title">Clear Audio Cache</h3>
+              </div>
+              <button
+                className="ghost-button"
+                onClick={() => setConfirmClearCache(false)}
+                type="button"
+              >
+                Close
+              </button>
+            </div>
+            <p className="panel-copy">
+              Are you sure you want to clear all cached remote audio files from disk?
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem', marginTop: '1.2rem' }}>
+              <button
+                className="ghost-button"
+                onClick={() => setConfirmClearCache(false)}
+                type="button"
+              >
+                Cancel
+              </button>
+              <button
+                className="ghost-button"
+                onClick={() => void handleConfirmClearCache()}
+                style={{
+                  background: 'rgba(239, 83, 80, 0.2)',
+                  color: '#ef5350',
+                  borderColor: '#ef5350',
+                }}
+                type="button"
+              >
+                Clear cache
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
+}
+
+function isReadOnlyRemoteTarget(target: RemoteTarget): boolean {
+  if (target.backendType !== 'google_drive') return false;
+  try {
+    const cfg = JSON.parse(target.configJson || '{}');
+    return cfg.scope === 'driveReadonly';
+  } catch {
+    return false;
+  }
 }
 
 function formatBackendLabel(backend: RemoteBackendType): string {

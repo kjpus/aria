@@ -120,6 +120,7 @@ export function PlaylistPane({
     useState<PlaylistTrackContextMenuState | null>(null);
   const [renamePlaylistId, setRenamePlaylistId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
+  const [confirmDeletePlaylist, setConfirmDeletePlaylist] = useState<Playlist | null>(null);
   const [selectedTrackIds, setSelectedTrackIds] = useState<string[]>([]);
   const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(null);
   const pointerDragRef = useRef<{
@@ -399,9 +400,16 @@ export function PlaylistPane({
     }
 
     setContextMenu(null);
-    if (window.confirm(`Delete playlist "${playlist.name}"?`)) {
-      await onDeletePlaylist(playlist.id);
+    setConfirmDeletePlaylist(playlist);
+  }
+
+  async function handleConfirmDeletePlaylist() {
+    if (!confirmDeletePlaylist) {
+      return;
     }
+    const targetId = confirmDeletePlaylist.id;
+    setConfirmDeletePlaylist(null);
+    await onDeletePlaylist(targetId);
   }
 
   function handleTrackClick(
@@ -1303,6 +1311,61 @@ export function PlaylistPane({
           <span>{activeDrag.previewTitle}</span>
         </div>
       )}
+
+      {confirmDeletePlaylist ? (
+        <div
+          className="dialog-backdrop"
+          onClick={() => setConfirmDeletePlaylist(null)}
+          role="presentation"
+        >
+          <div
+            aria-labelledby="delete-playlist-dialog-title"
+            aria-modal="true"
+            className="dialog-card"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+            style={{ maxWidth: '420px' }}
+          >
+            <div className="dialog-card__header">
+              <div>
+                <p className="section-card__eyebrow">Playlists</p>
+                <h3 id="delete-playlist-dialog-title">Delete Playlist</h3>
+              </div>
+              <button
+                className="ghost-button"
+                onClick={() => setConfirmDeletePlaylist(null)}
+                type="button"
+              >
+                Close
+              </button>
+            </div>
+            <p className="panel-copy">
+              Delete playlist <strong>{confirmDeletePlaylist.name}</strong>?
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem', marginTop: '1.2rem' }}>
+              <button
+                className="ghost-button"
+                onClick={() => setConfirmDeletePlaylist(null)}
+                type="button"
+              >
+                Cancel
+              </button>
+              <button
+                className="ghost-button"
+                onClick={() => void handleConfirmDeletePlaylist()}
+                style={{
+                  background: 'rgba(239, 83, 80, 0.2)',
+                  color: '#ef5350',
+                  borderColor: '#ef5350',
+                }}
+                type="button"
+              >
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

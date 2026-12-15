@@ -202,6 +202,7 @@ export function App() {
   const [activePane, setActivePane] = useState<PaneKey>('library');
   const [previousPane, setPreviousPane] = useState<PaneKey>('library');
   const [selectedAlbumId, setSelectedAlbumId] = useState<string | null>(null);
+  const [confirmClearLibraryOpen, setConfirmClearLibraryOpen] = useState(false);
 
   const isAndroidPlatform = useMemo(() => {
     return (
@@ -506,13 +507,37 @@ export function App() {
 
   const remoteStorageOnly = bootstrap?.settings.remoteStorageOnly ?? false;
 
+  const readOnlyRemotePrefixes = useMemo(() => {
+    const targets = bootstrap?.remoteTargets ?? [];
+    const prefixes: string[] = [];
+    for (const target of targets) {
+      if (target.backendType !== 'google_drive') continue;
+      try {
+        const cfg = JSON.parse(target.configJson || '{}');
+        if (cfg.scope === 'driveReadonly') {
+          prefixes.push(`remote://${target.id}/`);
+        }
+      } catch {
+        // ignore malformed config
+      }
+    }
+    return prefixes;
+  }, [bootstrap?.remoteTargets]);
+
   const visibleTracks = useMemo(() => {
     const tracks = bootstrap?.library.tracks ?? [];
     if (remoteStorageOnly) {
       return tracks.filter((t) => t.path.startsWith('remote://'));
     }
-    return tracks.filter((t) => !t.path.startsWith('remote://'));
-  }, [bootstrap?.library.tracks, remoteStorageOnly]);
+    if (readOnlyRemotePrefixes.length === 0) {
+      return tracks.filter((t) => !t.path.startsWith('remote://'));
+    }
+    return tracks.filter(
+      (t) =>
+        !t.path.startsWith('remote://') ||
+        readOnlyRemotePrefixes.some((prefix) => t.path.startsWith(prefix)),
+    );
+  }, [bootstrap?.library.tracks, remoteStorageOnly, readOnlyRemotePrefixes]);
 
   const visibleLibrary = useMemo(
     () => (bootstrap ? { ...bootstrap.library, tracks: visibleTracks } : null),
@@ -927,19 +952,18 @@ export function App() {
     }
   }
 
-  async function handleClearLibrary() {
+  function handleClearLibrary() {
     if (!bootstrap) {
       return;
     }
+    setConfirmClearLibraryOpen(true);
+  }
 
-    const shouldClear = window.confirm(
-      'Clear the library?\n\nThis removes all indexed tracks and library directories from Aria.',
-    );
-
-    if (!shouldClear) {
+  async function handleConfirmClearLibrary() {
+    if (!bootstrap) {
       return;
     }
-
+    setConfirmClearLibraryOpen(false);
     try {
       const library = await clearLibrary();
       const playback = await replaceQueue([], false);
@@ -2489,6 +2513,61 @@ export function App() {
           path={pendingDirectoryIndexChoice.path}
           probe={pendingDirectoryIndexChoice.probe}
         />
+      ) : null}
+
+      {confirmClearLibraryOpen ? (
+        <div
+          className="dialog-backdrop"
+          onClick={() => setConfirmClearLibraryOpen(false)}
+          role="presentation"
+        >
+          <div
+            aria-labelledby="clear-library-dialog-title"
+            aria-modal="true"
+            className="dialog-card"
+            onClick={(event) => event.stopPropagation()}
+            role="dialog"
+            style={{ maxWidth: '440px' }}
+          >
+            <div className="dialog-card__header">
+              <div>
+                <p className="section-card__eyebrow">Library</p>
+                <h3 id="clear-library-dialog-title">Clear Library</h3>
+              </div>
+              <button
+                className="ghost-button"
+                onClick={() => setConfirmClearLibraryOpen(false)}
+                type="button"
+              >
+                Close
+              </button>
+            </div>
+            <p className="panel-copy">
+              Clear the library? This removes all indexed tracks and library directories from Aria.
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.6rem', marginTop: '1.2rem' }}>
+              <button
+                className="ghost-button"
+                onClick={() => setConfirmClearLibraryOpen(false)}
+                type="button"
+              >
+                Cancel
+              </button>
+              <button
+                className="ghost-button"
+                onClick={() => void handleConfirmClearLibrary()}
+                style={{
+                  background: 'rgba(239, 83, 80, 0.2)',
+                  color: '#ef5350',
+                  borderColor: '#ef5350',
+                }}
+                type="button"
+              >
+                Clear library
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
     </main>
   );

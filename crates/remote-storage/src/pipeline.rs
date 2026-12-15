@@ -1381,7 +1381,8 @@ pub async fn sync_remote_library(
     progress_tx: Option<broadcast::Sender<RemoteSyncProgressEvent>>,
 ) -> Result<SyncRemoteResult, RemoteStorageError> {
     // 1. Read master library index from remote target root, falling back to a portable
-    // per-directory index (_aria_index/index.json.gz or _aria_index/index.json) if absent.
+    // per-directory index (_aria_index/index.json.gz or _aria_index/index.json) if absent
+    // or empty.
     let index_bytes = match backend.read_bytes("aria-library-index.json").await {
         Ok(bytes) => bytes,
         Err(RemoteStorageError::NotFound(_)) => {
@@ -1396,12 +1397,30 @@ pub async fn sync_remote_library(
             )
             .await?
             {
+                aria_domain::log_diagnostic(
+                    aria_domain::DiagnosticSubsystem::Storage,
+                    aria_domain::DiagnosticLogLevel::Info,
+                    format!(
+                        "Synced target '{}' from portable index (_aria_index): {} album(s), {} track(s)",
+                        target.name, portable_result.new_albums_count, portable_result.new_tracks_count
+                    ),
+                    None,
+                );
                 return Ok(portable_result);
             }
 
             tracing::info!(
                 "No aria-library-index.json or _aria_index found on target '{}', target has no uploaded library yet.",
                 target.name
+            );
+            aria_domain::log_diagnostic(
+                aria_domain::DiagnosticSubsystem::Storage,
+                aria_domain::DiagnosticLogLevel::Warn,
+                format!(
+                    "No aria-library-index.json or _aria_index/index.json(.gz) found in target '{}' root folder.",
+                    target.name
+                ),
+                None,
             );
             return Ok(SyncRemoteResult {
                 target_id: target.id.clone(),
@@ -1420,6 +1439,31 @@ pub async fn sync_remote_library(
     let index_str = String::from_utf8_lossy(&index_bytes);
     let master_index = deserialize_master_index(&index_str)
         .map_err(|e| RemoteStorageError::Serialization(e.to_string()))?;
+
+    if master_index.albums.is_empty() {
+        if let Some(portable_result) = try_sync_remote_portable_index(
+            backend.clone(),
+            target,
+            artwork_cache_dir,
+            existing_remote_track_ids,
+            existing_remote_album_folders,
+            target_last_synced_at,
+            progress_tx.clone(),
+        )
+        .await?
+        {
+            aria_domain::log_diagnostic(
+                aria_domain::DiagnosticSubsystem::Storage,
+                aria_domain::DiagnosticLogLevel::Info,
+                format!(
+                    "Master index on target '{}' was empty; fell back to portable index (_aria_index): {} album(s), {} track(s)",
+                    target.name, portable_result.new_albums_count, portable_result.new_tracks_count
+                ),
+                None,
+            );
+            return Ok(portable_result);
+        }
+    }
 
     let total_albums = master_index.albums.len();
     let valid_remote_folders: HashSet<String> = master_index
