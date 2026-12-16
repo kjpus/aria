@@ -9,7 +9,9 @@ import {
   GridLargeIcon,
   GridMediumIcon,
   GridSmallIcon,
+  PlaylistIcon,
   PlaySimpleIcon,
+  QueueIcon,
   ShuffleIcon,
   SortIcon,
 } from '../../components/Icons';
@@ -21,17 +23,29 @@ import { HoverScrollText } from '../albums/HoverScrollText';
 import {
   albumIdForTrack,
   buildAlbumCards,
+  compareTracksWithinAlbum,
   RANDOM_QUEUE_TRACK_LIMIT,
+  type AlbumCardModel,
 } from './view-models';
 
 type LibraryPaneProps = {
   tracks: ScannedTrack[];
   selectedAlbumId: string | null;
+  filter: string;
+  onFilterChange: (value: string) => void;
+  sortBy: AlbumSortOption;
+  onSortByChange: (value: AlbumSortOption) => void;
   onOpenAlbum: (albumId: string) => void;
   onAddToPlaylist: (albumIds: string[]) => void | Promise<void>;
   onAddToQueue: (albumIds: string[]) => void | Promise<void>;
   onReplaceQueue: (albumIds: string[]) => void | Promise<void>;
   onPlayAlbum: (albumIds: string[]) => void | Promise<void>;
+  onPlayTracks?: (tracks: ScannedTrack[]) => void | Promise<void>;
+  onAddTracksToQueue?: (tracks: ScannedTrack[]) => void | Promise<void>;
+  onAddTracksToPlaylist?: (
+    tracks: ScannedTrack[],
+    suggestedName?: string,
+  ) => void | Promise<void>;
   onRandomPlayTracks?: (tracks: ScannedTrack[]) => void | Promise<void>;
   onGoToDirectory: (albumIds: string[]) => void | Promise<void>;
   onUploadAlbum?: (albumTitle: string, albumId?: string) => void;
@@ -51,16 +65,23 @@ type AlbumContextMenuState = {
   maxHeight: number;
 };
 
-type AlbumSortOption = 'composer' | 'title' | 'year_desc' | 'year_asc' | 'tracks';
+export type AlbumSortOption = 'composer' | 'title' | 'year_desc' | 'year_asc' | 'tracks';
 
 export function LibraryPane({
   tracks,
   selectedAlbumId,
+  filter,
+  onFilterChange,
+  sortBy,
+  onSortByChange,
   onOpenAlbum,
   onAddToPlaylist,
   onAddToQueue,
   onReplaceQueue,
   onPlayAlbum,
+  onPlayTracks,
+  onAddTracksToQueue,
+  onAddTracksToPlaylist,
   onRandomPlayTracks,
   onGoToDirectory,
   onUploadAlbum,
@@ -71,9 +92,7 @@ export function LibraryPane({
   onGridSizeChange,
 }: LibraryPaneProps) {
   const menuRef = useRef<HTMLDivElement>(null);
-  const [filter, setFilter] = useState('');
   const deferredFilter = useDeferredValue(filter);
-  const [sortBy, setSortBy] = useState<AlbumSortOption>('composer');
   const [contextMenu, setContextMenu] = useState<AlbumContextMenuState | null>(null);
   const [selectedAlbumIds, setSelectedAlbumIds] = useState<string[]>(
     selectedAlbumId ? [selectedAlbumId] : [],
@@ -81,9 +100,68 @@ export function LibraryPane({
   const [selectionAnchorId, setSelectionAnchorId] = useState<string | null>(
     selectedAlbumId,
   );
+  const [isPlayAllPending, setIsPlayAllPending] = useState(false);
   const [isRandomPlayPending, setIsRandomPlayPending] = useState(false);
+  const [isAddToQueuePending, setIsAddToQueuePending] = useState(false);
 
   const albums = useMemo(() => buildAlbumCards(tracks), [tracks]);
+
+  const albumLookup = useMemo(
+    () => new Map(albums.map((album) => [album.id, album])),
+    [albums],
+  );
+
+  const tracksByAlbumId = useMemo(() => {
+    const grouped = new Map<string, ScannedTrack[]>();
+    for (const track of tracks) {
+      const albumId = albumIdForTrack(track);
+      const list = grouped.get(albumId);
+      if (list) {
+        list.push(track);
+      } else {
+        grouped.set(albumId, [track]);
+      }
+    }
+    for (const albumTracks of grouped.values()) {
+      albumTracks.sort(compareTracksWithinAlbum);
+    }
+    return grouped;
+  }, [tracks]);
+
+  const trackSearchFieldsLookup = useMemo(() => {
+    const lookup = new Map<string, string[]>();
+
+    for (const track of tracks) {
+      const fields = new Set<string>();
+      const addField = (value: string) => {
+        const trimmed = value.trim();
+        if (trimmed) {
+          fields.add(trimmed.toLowerCase());
+        }
+      };
+
+      for (const [key, values] of Object.entries(track.mappedFields)) {
+        if (key === 'album_path') {
+          continue;
+        }
+        for (const value of values) {
+          addField(value);
+        }
+      }
+
+      const album = albumLookup.get(albumIdForTrack(track));
+      if (album) {
+        addField(album.title);
+        if ((track.mappedFields.year?.length ?? 0) === 0) {
+          addField(album.year);
+        }
+      }
+
+      lookup.set(track.id, Array.from(fields));
+    }
+
+    return lookup;
+  }, [albumLookup, tracks]);
 
   const albumSearchFieldsLookup = useMemo(() => {
     const fieldSets = new Map<string, Set<string>>();
@@ -132,56 +210,82 @@ export function LibraryPane({
     [deferredFilter],
   );
 
-  const filteredAlbums = useMemo(() => {
-    const list = compiledQuery.isEmpty
-      ? [...albums]
-      : albums.filter((album) =>
-          compiledQuery.matchesLowercasedFields(
-            albumSearchFieldsLookup.get(album.id) ?? [],
-          ),
-        );
-
-    switch (sortBy) {
-      case 'composer':
-        return list.sort((a, b) => {
-          const compA = (a.composer || 'ZZZ').toLowerCase();
-          const compB = (b.composer || 'ZZZ').toLowerCase();
-          if (compA !== compB) return compA.localeCompare(compB);
-          return a.title.localeCompare(b.title);
-        });
-      case 'title':
-        return list.sort((a, b) => a.title.localeCompare(b.title));
-      case 'year_desc':
-        return list.sort((a, b) => {
-          const yrA = parseInt(a.year, 10) || 0;
-          const yrB = parseInt(b.year, 10) || 0;
-          return yrB - yrA;
-        });
-      case 'year_asc':
-        return list.sort((a, b) => {
-          const yrA = parseInt(a.year, 10) || 9999;
-          const yrB = parseInt(b.year, 10) || 9999;
-          return yrA - yrB;
-        });
-      case 'tracks':
-        return list.sort((a, b) => b.trackCount - a.trackCount);
-      default:
-        return list;
+  const { filteredAlbums, filteredTracks } = useMemo(() => {
+    if (compiledQuery.isEmpty) {
+      return {
+        filteredAlbums: sortAlbumCards(albums, sortBy),
+        filteredTracks: tracks,
+      };
     }
-  }, [albums, albumSearchFieldsLookup, compiledQuery, sortBy]);
+
+    const matchedAlbums: AlbumCardModel[] = [];
+    const matchedTracksByAlbum = new Map<string, ScannedTrack[]>();
+
+    for (const album of albums) {
+      const albumTracks = tracksByAlbumId.get(album.id) ?? [];
+      const matchingAlbumTracks = albumTracks.filter((track) =>
+        compiledQuery.matchesLowercasedFields(
+          trackSearchFieldsLookup.get(track.id) ?? [],
+        ),
+      );
+
+      if (matchingAlbumTracks.length > 0) {
+        matchedAlbums.push(album);
+        matchedTracksByAlbum.set(album.id, matchingAlbumTracks);
+      } else if (
+        compiledQuery.matchesLowercasedFields(
+          albumSearchFieldsLookup.get(album.id) ?? [],
+        )
+      ) {
+        // Multi-term query matched across different tracks of the same album.
+        matchedAlbums.push(album);
+        matchedTracksByAlbum.set(album.id, albumTracks);
+      }
+    }
+
+    const sortedAlbums = sortAlbumCards(matchedAlbums, sortBy);
+    const orderedMatchedTracks: ScannedTrack[] = [];
+    for (const album of sortedAlbums) {
+      const albumMatches = matchedTracksByAlbum.get(album.id);
+      if (albumMatches) {
+        orderedMatchedTracks.push(...albumMatches);
+      }
+    }
+
+    return {
+      filteredAlbums: sortedAlbums,
+      filteredTracks: orderedMatchedTracks,
+    };
+  }, [
+    albums,
+    albumSearchFieldsLookup,
+    compiledQuery,
+    sortBy,
+    tracks,
+    tracksByAlbumId,
+    trackSearchFieldsLookup,
+  ]);
 
   const selectedAlbumSet = useMemo(
     () => new Set(selectedAlbumIds),
     [selectedAlbumIds],
   );
 
-  const filteredTracks = useMemo(() => {
-    if (compiledQuery.isEmpty) {
-      return tracks;
+  const showSearchActionBar = !compiledQuery.isEmpty && filteredTracks.length > 0;
+  const randomPlayCount = Math.min(filteredTracks.length, RANDOM_QUEUE_TRACK_LIMIT);
+
+  async function handlePlayAllMatching() {
+    if (!onPlayTracks || filteredTracks.length === 0 || isPlayAllPending) {
+      return;
     }
-    const matchingAlbumIds = new Set(filteredAlbums.map((album) => album.id));
-    return tracks.filter((track) => matchingAlbumIds.has(albumIdForTrack(track)));
-  }, [compiledQuery, filteredAlbums, tracks]);
+
+    setIsPlayAllPending(true);
+    try {
+      await onPlayTracks(filteredTracks);
+    } finally {
+      setIsPlayAllPending(false);
+    }
+  }
 
   async function handleRandomPlay() {
     if (!onRandomPlayTracks || filteredTracks.length === 0 || isRandomPlayPending) {
@@ -194,6 +298,27 @@ export function LibraryPane({
     } finally {
       setIsRandomPlayPending(false);
     }
+  }
+
+  async function handleAddAllMatchingToQueue() {
+    if (!onAddTracksToQueue || filteredTracks.length === 0 || isAddToQueuePending) {
+      return;
+    }
+
+    setIsAddToQueuePending(true);
+    try {
+      await onAddTracksToQueue(filteredTracks);
+    } finally {
+      setIsAddToQueuePending(false);
+    }
+  }
+
+  function handleAddAllMatchingToPlaylist() {
+    if (!onAddTracksToPlaylist || filteredTracks.length === 0) {
+      return;
+    }
+
+    void onAddTracksToPlaylist(filteredTracks, filter.trim());
   }
 
   useEffect(() => {
@@ -259,6 +384,17 @@ export function LibraryPane({
   }, [contextMenu]);
 
   useEffect(() => {
+    if (!selectedAlbumId) {
+      return;
+    }
+
+    setSelectedAlbumIds((current) =>
+      current.includes(selectedAlbumId) ? current : [selectedAlbumId],
+    );
+    setSelectionAnchorId((current) => current ?? selectedAlbumId);
+  }, [selectedAlbumId]);
+
+  useEffect(() => {
     const availableIds = new Set(filteredAlbums.map((album) => album.id));
 
     setSelectedAlbumIds((current) => {
@@ -270,17 +406,6 @@ export function LibraryPane({
       current && availableIds.has(current) ? current : null,
     );
   }, [filteredAlbums]);
-
-  useEffect(() => {
-    if (!selectedAlbumId) {
-      return;
-    }
-
-    setSelectedAlbumIds((current) =>
-      current.includes(selectedAlbumId) ? current : [selectedAlbumId],
-    );
-    setSelectionAnchorId((current) => current ?? selectedAlbumId);
-  }, [selectedAlbumId]);
 
   function handleAlbumClick(
     event: ReactMouseEvent<HTMLElement>,
@@ -350,13 +475,15 @@ export function LibraryPane({
   return (
     <div className="pane-stack">
       <SectionCard hideHeader>
-        <div className="library-toolbar">
+        <div
+          className={`library-toolbar${showSearchActionBar ? ' library-toolbar--with-search-bar' : ''}`}
+        >
           <div className="library-toolbar__search">
             <ClearableInput
               className="library-toolbar__input"
               id="album-filter"
-              onChange={(e) => setFilter(e.target.value)}
-              onClear={() => setFilter('')}
+              onChange={(e) => onFilterChange(e.target.value)}
+              onClear={() => onFilterChange('')}
               placeholder='Filter albums (e.g. beethoven karajan, "no. 9", NOT live, *?...)'
               title={SEARCH_SYNTAX_HINT}
               value={filter}
@@ -369,7 +496,7 @@ export function LibraryPane({
               <select
                 aria-label="Sort albums"
                 className="library-toolbar__select"
-                onChange={(e) => setSortBy(e.target.value as AlbumSortOption)}
+                onChange={(e) => onSortByChange(e.target.value as AlbumSortOption)}
                 value={sortBy}
               >
                 <option value="composer">Composer (A–Z)</option>
@@ -415,20 +542,16 @@ export function LibraryPane({
               </div>
             ) : null}
 
-            {onRandomPlayTracks ? (
+            {onRandomPlayTracks && !showSearchActionBar ? (
               <button
                 className="ghost-button library-toolbar__button"
                 disabled={filteredTracks.length === 0 || isRandomPlayPending}
                 onClick={() => void handleRandomPlay()}
-                title={
-                  filter.trim()
-                    ? `Replace queue with up to ${RANDOM_QUEUE_TRACK_LIMIT} random tracks from matching albums and start playback`
-                    : `Replace queue with up to ${RANDOM_QUEUE_TRACK_LIMIT} random tracks from library and start playback`
-                }
+                title={`Replace queue with up to ${RANDOM_QUEUE_TRACK_LIMIT} random tracks from library and start playback`}
                 type="button"
               >
                 <ShuffleIcon size={14} />
-                <span>{isRandomPlayPending ? 'Starting…' : 'Random 100'}</span>
+                <span>{isRandomPlayPending ? 'Starting…' : `Random ${RANDOM_QUEUE_TRACK_LIMIT}`}</span>
               </button>
             ) : null}
 
@@ -456,6 +579,75 @@ export function LibraryPane({
             <span className="pane-chip">{filteredAlbums.length} albums</span>
           </div>
         </div>
+
+        {showSearchActionBar ? (
+          <div
+            aria-label="Search results"
+            className="library-search-bar"
+            role="region"
+          >
+            <span className="library-search-bar__summary">
+              <strong>{filteredAlbums.length}</strong>{' '}
+              {filteredAlbums.length === 1 ? 'album' : 'albums'} ·{' '}
+              <strong>{filteredTracks.length}</strong> matching{' '}
+              {filteredTracks.length === 1 ? 'track' : 'tracks'}
+            </span>
+            <div className="library-search-bar__actions">
+              {onPlayTracks ? (
+                <button
+                  className="button--primary library-search-bar__button"
+                  disabled={isPlayAllPending}
+                  onClick={() => void handlePlayAllMatching()}
+                  title={`Replace queue with all ${filteredTracks.length} matching ${filteredTracks.length === 1 ? 'track' : 'tracks'} and start playback`}
+                  type="button"
+                >
+                  <PlaySimpleIcon size={13} />
+                  <span>{isPlayAllPending ? 'Starting…' : 'Play all'}</span>
+                </button>
+              ) : null}
+
+              {onRandomPlayTracks ? (
+                <button
+                  className="ghost-button library-search-bar__button"
+                  disabled={isRandomPlayPending}
+                  onClick={() => void handleRandomPlay()}
+                  title={`Replace queue with ${randomPlayCount} random matching ${randomPlayCount === 1 ? 'track' : 'tracks'} and start playback`}
+                  type="button"
+                >
+                  <ShuffleIcon size={13} />
+                  <span>
+                    {isRandomPlayPending ? 'Starting…' : `Random ${randomPlayCount}`}
+                  </span>
+                </button>
+              ) : null}
+
+              {onAddTracksToQueue ? (
+                <button
+                  className="ghost-button library-search-bar__button"
+                  disabled={isAddToQueuePending}
+                  onClick={() => void handleAddAllMatchingToQueue()}
+                  title={`Append all ${filteredTracks.length} matching ${filteredTracks.length === 1 ? 'track' : 'tracks'} to the queue`}
+                  type="button"
+                >
+                  <QueueIcon size={13} />
+                  <span>{isAddToQueuePending ? 'Adding…' : 'Add to queue'}</span>
+                </button>
+              ) : null}
+
+              {onAddTracksToPlaylist ? (
+                <button
+                  className="ghost-button library-search-bar__button"
+                  onClick={handleAddAllMatchingToPlaylist}
+                  title={`Add all ${filteredTracks.length} matching ${filteredTracks.length === 1 ? 'track' : 'tracks'} to a playlist`}
+                  type="button"
+                >
+                  <PlaylistIcon size={13} />
+                  <span>Add to playlist…</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
 
         <div className={`album-grid album-grid--${gridSize}`}>
           {filteredAlbums.length === 0 ? (
@@ -603,6 +795,41 @@ export function LibraryPane({
       </SectionCard>
     </div>
   );
+}
+
+function sortAlbumCards(
+  albums: readonly AlbumCardModel[],
+  sortBy: AlbumSortOption,
+): AlbumCardModel[] {
+  const list = [...albums];
+
+  switch (sortBy) {
+    case 'composer':
+      return list.sort((a, b) => {
+        const compA = (a.composer || 'ZZZ').toLowerCase();
+        const compB = (b.composer || 'ZZZ').toLowerCase();
+        if (compA !== compB) return compA.localeCompare(compB);
+        return a.title.localeCompare(b.title);
+      });
+    case 'title':
+      return list.sort((a, b) => a.title.localeCompare(b.title));
+    case 'year_desc':
+      return list.sort((a, b) => {
+        const yrA = parseInt(a.year, 10) || 0;
+        const yrB = parseInt(b.year, 10) || 0;
+        return yrB - yrA;
+      });
+    case 'year_asc':
+      return list.sort((a, b) => {
+        const yrA = parseInt(a.year, 10) || 9999;
+        const yrB = parseInt(b.year, 10) || 9999;
+        return yrA - yrB;
+      });
+    case 'tracks':
+      return list.sort((a, b) => b.trackCount - a.trackCount);
+    default:
+      return list;
+  }
 }
 
 function resolveContextMenuPlacement(

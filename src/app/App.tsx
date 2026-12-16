@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlbumPane } from '../features/albums/AlbumPane';
 import { AddDirectoryIndexDialog } from '../features/library/AddDirectoryIndexDialog';
-import { LibraryPane } from '../features/library/LibraryPane';
+import { LibraryPane, type AlbumSortOption } from '../features/library/LibraryPane';
 import { PlayerPane } from '../features/now-playing/PlayerPane';
 import {
   albumIdForTrack,
@@ -202,6 +202,8 @@ export function App() {
   const [activePane, setActivePane] = useState<PaneKey>('library');
   const [previousPane, setPreviousPane] = useState<PaneKey>('library');
   const [selectedAlbumId, setSelectedAlbumId] = useState<string | null>(null);
+  const [libraryFilter, setLibraryFilter] = useState('');
+  const [librarySortBy, setLibrarySortBy] = useState<AlbumSortOption>('composer');
   const [confirmClearLibraryOpen, setConfirmClearLibraryOpen] = useState(false);
 
   const isAndroidPlatform = useMemo(() => {
@@ -973,6 +975,7 @@ export function App() {
           : current,
       );
       setSelectedAlbumId(null);
+      setLibraryFilter('');
       setSelectedPlaylistId(null);
       setError(null);
     } catch (reason) {
@@ -1649,18 +1652,22 @@ export function App() {
     );
   }
 
-  function handleAddTracksToPlaylist(tracksToAdd: ScannedTrack[]) {
+  function handleAddTracksToPlaylist(
+    tracksToAdd: ScannedTrack[],
+    suggestedName?: string,
+  ) {
     if (tracksToAdd.length === 0) {
       return;
     }
 
     openPlaylistPicker(
       tracksToAdd.map((track) => track.id),
-      tracksToAdd.length === 1
-        ? tracksToAdd[0].mappedFields.album?.[0] ||
-            tracksToAdd[0].mappedFields.title?.[0] ||
-            tracksToAdd[0].fileName
-        : 'New playlist',
+      suggestedName?.trim() ||
+        (tracksToAdd.length === 1
+          ? tracksToAdd[0].mappedFields.album?.[0] ||
+              tracksToAdd[0].mappedFields.title?.[0] ||
+              tracksToAdd[0].fileName
+          : 'New playlist'),
     );
   }
 
@@ -2217,24 +2224,31 @@ export function App() {
           <section className="workspace__content">
             {activePane === 'library' ? (
               <LibraryPane
+                filter={libraryFilter}
                 gridSize={uiPrefs.gridSize}
                 isSyncingRemote={isSyncingRemote}
                 onAddToPlaylist={handleAddAlbumsToPlaylist}
                 onAddToQueue={handleAddAlbumsToQueue}
+                onAddTracksToPlaylist={handleAddTracksToPlaylist}
+                onAddTracksToQueue={handleAddTracksToQueue}
+                onFilterChange={setLibraryFilter}
                 onGoToDirectory={handleGoToAlbumDirectories}
                 onGridSizeChange={(gridSize) => handleUiPrefsChange({ ...uiPrefs, gridSize })}
                 onOpenAlbum={handleOpenAlbum}
                 onPlayAlbum={(albumIds) => handleReplaceQueueForAlbums(albumIds, true)}
+                onPlayTracks={handleReplaceQueueAndPlayTracks}
                 onRandomPlayTracks={handleRandomPlayTracks}
                 onRefreshRemote={handleRefreshFromRemote}
                 onReplaceQueue={(albumIds) =>
                   handleReplaceQueueForAlbums(albumIds, false)}
+                onSortByChange={setLibrarySortBy}
                 onUploadAlbum={(albumTitle, albumId) => {
                   setUploadAlbumTitle(albumTitle);
                   setUploadAlbumId(albumId ?? null);
                 }}
                 remoteStorageOnly={remoteStorageOnly}
                 selectedAlbumId={selectedAlbumId}
+                sortBy={librarySortBy}
                 tracks={visibleTracks}
               />
             ) : null}
