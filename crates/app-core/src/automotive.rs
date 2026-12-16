@@ -344,33 +344,52 @@ pub fn split_work_and_movement(raw_title: &str, composer: Option<&str>) -> (Stri
 }
 
 pub fn track_work_and_movement(track: &ScannedTrack) -> (String, String) {
-    let work_tag = first_field(track, "work").map(str::trim).unwrap_or_default();
-    let movement_tag = first_field(track, "movement").map(str::trim).unwrap_or_default();
-    let title_tag = first_field(track, "title").map(str::trim).unwrap_or_default();
+    let work_tag = join_field(track, "work");
+    let movement_tag = join_field(track, "movement");
+    let title_values: Vec<&str> = track
+        .mapped_fields
+        .get("title")
+        .map(|values| {
+            values
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let title_tag = title_values.join(" / ");
     let composer = join_field(track, "composer");
     let composer_opt = (!composer.is_empty()).then_some(composer.as_str());
 
-    if !work_tag.is_empty() && !movement_tag.is_empty() && !work_tag.eq_ignore_ascii_case(movement_tag) {
-        return (work_tag.to_string(), movement_tag.to_string());
+    if !work_tag.is_empty() && !movement_tag.is_empty() && !work_tag.eq_ignore_ascii_case(&movement_tag) {
+        return (work_tag, movement_tag);
     }
 
-    if !work_tag.is_empty() && !title_tag.is_empty() && !work_tag.eq_ignore_ascii_case(title_tag) {
-        if let Some(rest) = title_tag.strip_prefix(work_tag) {
+    if !work_tag.is_empty() && !title_tag.is_empty() && !work_tag.eq_ignore_ascii_case(&title_tag) {
+        if let Some(rest) = title_tag.strip_prefix(&work_tag) {
             let trimmed_rest = rest
                 .trim_start()
-                .trim_start_matches([':', '-', '–', '—'])
+                .trim_start_matches([':', '-', '–', '—', '/'])
                 .trim();
             if !trimmed_rest.is_empty() {
-                return (work_tag.to_string(), trimmed_rest.to_string());
+                return (work_tag, trimmed_rest.to_string());
             }
         }
-        return (work_tag.to_string(), title_tag.to_string());
+        return (work_tag, title_tag);
+    }
+
+    if work_tag.is_empty() && movement_tag.is_empty() && title_values.len() >= 2 {
+        let primary = title_values[0];
+        let secondary = title_values[1..].join(" / ");
+        if !primary.eq_ignore_ascii_case(&secondary) {
+            return (primary.to_string(), secondary);
+        }
     }
 
     let raw = if !title_tag.is_empty() {
-        title_tag
+        title_tag.as_str()
     } else if !movement_tag.is_empty() {
-        movement_tag
+        movement_tag.as_str()
     } else {
         track.file_name.as_str()
     };
@@ -410,24 +429,18 @@ pub fn track_performer_credits(track: &ScannedTrack) -> String {
 }
 
 pub fn track_display_title(track: &ScannedTrack) -> String {
-    let movement = first_field(track, "movement");
-    let work = first_field(track, "work");
-    let title = first_field(track, "title");
+    let movement = join_field(track, "movement");
+    let work = join_field(track, "work");
+    let title = join_field(track, "title");
 
-    if let (Some(m), Some(w)) = (movement, work) {
-        if !m.is_empty() && !w.is_empty() && m != w {
-            return format!("{w}: {m}");
-        }
+    if !movement.is_empty() && !work.is_empty() && movement != work {
+        return format!("{work}: {movement}");
     }
-    if let Some(m) = movement {
-        if !m.is_empty() {
-            return m.to_string();
-        }
+    if !movement.is_empty() {
+        return movement;
     }
-    if let Some(t) = title {
-        if !t.is_empty() {
-            return t.to_string();
-        }
+    if !title.is_empty() {
+        return title;
     }
     track.file_name.clone()
 }
@@ -1783,6 +1796,37 @@ mod tests {
         assert_eq!(
             build_auto_row3_credits(&britten),
             "Benjamin Britten / The Brodsky Quartet"
+        );
+    }
+
+    #[test]
+    fn test_multi_value_title_preserves_all_values() {
+        let mut track = make_test_track(
+            "m14",
+            "/music/mahler9/14. Tempo II.flac",
+            "Mahler: Symphony No. 9",
+            "Symphony No.9 in D",
+            "Gustav Mahler",
+            "Herbert von Karajan",
+            1,
+            14,
+            900000,
+        );
+        track.mapped_fields.insert(
+            "title".into(),
+            vec!["Symphony No.9 in D".into(), "2. Satz: Tempo II".into()],
+        );
+
+        assert_eq!(
+            track_display_title(&track),
+            "Symphony No.9 in D / 2. Satz: Tempo II"
+        );
+        assert_eq!(
+            track_work_and_movement(&track),
+            (
+                "Symphony No.9 in D".to_string(),
+                "2. Satz: Tempo II".to_string()
+            )
         );
     }
 }

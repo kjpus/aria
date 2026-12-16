@@ -19,6 +19,7 @@ import {
   albumTitleForTrack,
   firstField,
   joinField,
+  trackTitleForTrack,
 } from '../library/view-models';
 import {
   AlbumIcon,
@@ -79,9 +80,16 @@ function PlayerPaneImpl({
 
   const art = toLocalImageSrc(currentTrack?.albumArtPath ?? null);
 
-  const work = currentTrack ? firstField(currentTrack, 'work') : '';
-  const movement = currentTrack ? firstField(currentTrack, 'movement') : '';
-  const title = currentTrack ? firstField(currentTrack, 'title') || currentTrack.fileName : playback.currentTrack?.title ?? 'No Track Loaded';
+  const work = currentTrack ? joinField(currentTrack, 'work') : '';
+  const movement = currentTrack ? joinField(currentTrack, 'movement') : '';
+  const titleValues = currentTrack
+    ? (currentTrack.mappedFields['title'] ?? [])
+        .map((value) => value.trim())
+        .filter(Boolean)
+    : [];
+  const title = currentTrack
+    ? trackTitleForTrack(currentTrack)
+    : playback.currentTrack?.title ?? 'No Track Loaded';
   const composer = currentTrack ? joinField(currentTrack, 'composer') : '';
   const conductor = currentTrack ? joinField(currentTrack, 'conductor') : '';
   const rawEnsemble = currentTrack ? joinField(currentTrack, 'ensemble') : '';
@@ -186,7 +194,11 @@ function PlayerPaneImpl({
 
   const playbackSummary = [audioSummary, deviceSummary].filter(Boolean).join(' — ') || null;
 
-  const compositionQueryTitle = work || (currentTrack ? title : playback.currentTrack?.title ?? '');
+  const primaryTitle = titleValues[0] ?? '';
+  const secondaryTitle = titleValues.slice(1).join(' / ');
+  const compositionQueryTitle =
+    work || (currentTrack ? primaryTitle || title : playback.currentTrack?.title ?? '');
+  const compositionMovement = movement || secondaryTitle || title || null;
   const musicbrainzWorkId =
     currentTrack?.rawTags?.['MUSICBRAINZ_WORKID']?.[0] ??
     currentTrack?.rawTags?.['MUSICBRAINZ WORK ID']?.[0] ??
@@ -334,7 +346,7 @@ function PlayerPaneImpl({
         title: compositionQueryTitle,
         composer: composer || null,
         catalog: catalog || null,
-        movement: movement || title || null,
+        movement: compositionMovement,
         album: albumTitle || null,
         musicbrainzId: musicbrainzWorkId,
         forceRefresh,
@@ -349,7 +361,7 @@ function PlayerPaneImpl({
           title: compositionQueryTitle,
           composer: composer || null,
           catalog: catalog || null,
-          movement: movement || title || null,
+          movement: compositionMovement,
           album: albumTitle || null,
           forceRefresh: false,
           sourceMode: 'ai',
@@ -382,7 +394,7 @@ function PlayerPaneImpl({
             title: compositionQueryTitle,
             composer: composer || null,
             catalog: catalog || null,
-            movement: movement || title || null,
+            movement: compositionMovement,
             album: albumTitle || null,
             forceRefresh: false,
             sourceMode: 'ai',

@@ -23,11 +23,18 @@ export type TrackColumn = {
 };
 
 export function joinField(track: ScannedTrack, key: string): string {
-  return (track.mappedFields[key] ?? []).join(' / ');
+  return (track.mappedFields[key] ?? [])
+    .map((value) => value.trim())
+    .filter(Boolean)
+    .join(' / ');
 }
 
 export function firstField(track: ScannedTrack, key: string): string {
   return track.mappedFields[key]?.[0] ?? '';
+}
+
+export function trackTitleForTrack(track: ScannedTrack): string {
+  return joinField(track, 'title') || track.fileName;
 }
 
 const DISC_SUBDIR_PATTERN = /^(?:cd|disc|disk|vol|volume|part)[.\s_-]*0*[0-9]+/i;
@@ -221,7 +228,7 @@ export function sortQueueItems(
 }
 
 export function buildPlayTrackRequest(track: ScannedTrack): PlayTrackRequest {
-  const title = firstField(track, 'title') || track.fileName;
+  const title = trackTitleForTrack(track);
   const composer = joinField(track, 'composer');
   const primaryCredit =
     joinField(track, 'conductor') ||
@@ -334,8 +341,8 @@ function compareTrackTitleOrFileName(
   left: ScannedTrack,
   right: ScannedTrack,
 ): number {
-  const leftValue = firstField(left, 'title') || left.fileName;
-  const rightValue = firstField(right, 'title') || right.fileName;
+  const leftValue = trackTitleForTrack(left);
+  const rightValue = trackTitleForTrack(right);
 
   return leftValue.localeCompare(rightValue, undefined, {
     numeric: true,

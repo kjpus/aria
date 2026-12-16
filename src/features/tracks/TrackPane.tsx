@@ -242,7 +242,11 @@ function TrackPaneImpl({
         setExpandedAlbumIds((prev) =>
           prev.includes(albumId) ? prev : [...prev, albumId],
         );
-        const title = track.mappedFields.title?.[0] || track.fileName;
+        const title =
+          (track.mappedFields.title ?? [])
+            .map((value) => value.trim())
+            .filter(Boolean)
+            .join(' ') || track.fileName;
         setFilter(title);
       }
       onClearHighlightTrack?.();

@@ -5,7 +5,6 @@ import { HoverScrollText } from '../albums/HoverScrollText';
 import type { PlaybackSnapshot, ScannedTrack } from '../../types/aria';
 import {
   albumIdForTrack,
-  firstField,
   formatDuration,
   joinField,
   RANDOM_QUEUE_TRACK_LIMIT,
@@ -317,7 +316,7 @@ function buildQueueSummary(
     };
   }
 
-  const title = firstField(scannedTrack, 'title') || queuedTrack.title;
+  const title = joinField(scannedTrack, 'title') || queuedTrack.title;
   const composer = joinField(scannedTrack, 'composer');
   const primaryCredit =
     joinField(scannedTrack, 'conductor') ||

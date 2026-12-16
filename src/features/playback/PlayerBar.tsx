@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { HoverScrollText } from '../albums/HoverScrollText';
 import { toLocalImageSrc } from '../../lib/runtime';
 import type { PlaybackSnapshot, ScannedTrack } from '../../types/aria';
-import { buildPlayerSubtitle, formatDuration } from '../library/view-models';
+import { buildPlayerSubtitle, formatDuration, joinField } from '../library/view-models';
 import { ChevronDownIcon, PlayerToggleIcon } from '../../components/Icons';
 
 const SLEEP_TIMER_PRESETS_MINUTES = [15, 30, 45, 60, 90] as const;
@@ -588,7 +588,10 @@ function buildPlayerTitle(
   playback: PlaybackSnapshot,
   track: ScannedTrack | null,
 ): string {
-  const trackTitle = firstMappedValue(track, 'title') ?? playback.currentTrack?.title ?? 'Nothing queued';
+  const trackTitle =
+    (track ? joinField(track, 'title') : '') ||
+    playback.currentTrack?.title ||
+    'Nothing queued';
   const albumTitle = firstMappedValue(track, 'album');
 
   if (!albumTitle || sameDisplayValue(albumTitle, trackTitle)) {

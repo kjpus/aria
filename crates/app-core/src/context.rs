@@ -1208,7 +1208,7 @@ pub fn clean_composition_title_with_composer(raw: &str, composer_surname: Option
 
     let movement_re = MOVEMENT_SUFFIX_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?::\s*|\s+[-–—]\s+)(?:(?:[IVX]{1,4}|[0-9]{1,2})\.\s+.+|(?:Movement|Mvt\.?|Part)\s+.+)$",
+            r"(?i)(?::\s*|\s+[-–—/]\s+)(?:(?:[IVX]{1,4}|[0-9]{1,2})\.\s+.+|(?:Movement|Mvt\.?|Part)\s+.+)$",
         )
         .expect("valid movement regex")
     });
@@ -3255,6 +3255,10 @@ mod tests {
                 Some("Bruckner")
             ),
             "Symphony No. 1 in C Minor"
+        );
+        assert_eq!(
+            clean_composition_title("Symphony No.9 in D / 2. Satz: Tempo II"),
+            "Symphony No.9 in D"
         );
         assert_eq!(
             clean_composition_title_with_composer(

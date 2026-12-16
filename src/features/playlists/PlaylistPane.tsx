@@ -28,6 +28,7 @@ import {
   formatDuration,
   joinField,
   tracksForPlaylist,
+  trackTitleForTrack,
 } from '../library/view-models';
 import { HoverScrollText } from '../albums/HoverScrollText';
 
@@ -785,7 +786,7 @@ export function PlaylistPane({
       ? selectTrackIdsInOrder(playlistTracks, selectedTrackIds)
       : [track.id];
 
-    const title = firstField(track, 'title') || track.fileName;
+    const title = trackTitleForTrack(track);
     const previewTitle = idsToDrag.length > 1
       ? `${title} (+${idsToDrag.length - 1} more)`
       : title;
@@ -1660,7 +1661,7 @@ function getPlaylistColumnValue(
     case 'album':
       return albumTitleForTrack(track);
     case 'title':
-      return firstField(track, 'title') || track.fileName;
+      return trackTitleForTrack(track);
     case 'composer':
       return joinField(track, 'composer');
     case 'artists':
