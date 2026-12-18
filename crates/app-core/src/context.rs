@@ -29,7 +29,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(12);
 const MUSICBRAINZ_MIN_INTERVAL: Duration = Duration::from_millis(1050);
 const FOUND_CACHE_TTL_DAYS: i64 = 30;
 const NOT_FOUND_CACHE_TTL_HOURS: i64 = 24;
-const CONTEXT_CACHE_VERSION: u8 = 2;
+const CONTEXT_CACHE_VERSION: u8 = 3;
+const MIN_FOUND_WIKI_CACHE_VERSION: u8 = 2;
 const MAX_THUMBNAIL_BYTES: usize = 256 * 1024;
 pub const CONTEXT_CANCELLED_ERROR: &str = "Context lookup cancelled.";
 
@@ -367,44 +368,60 @@ impl ContextService {
 
         if wiki_article.is_none() && request.kind.is_composition() {
             let composer_surname = request.composer.as_deref().and_then(extract_surname);
+            let canonical_surname = composer_surname
+                .as_deref()
+                .map(canonicalize_composer_surname)
+                .filter(|s| !s.is_empty());
             let cleaned = clean_composition_title_with_composer(
                 &request.title,
                 composer_surname.as_deref(),
             );
+            let mut direct_titles: Vec<String> = Vec::new();
             if let Some(canonical_title) =
-                canonical_numbered_work_wiki_title(&cleaned, composer_surname.as_deref())
+                canonical_numbered_work_wiki_title(&cleaned, canonical_surname.as_deref())
             {
+                direct_titles.push(canonical_title);
+            } else {
+                let base_work = sanitize_wikipedia_query(&strip_trailing_catalog_numbers(&cleaned));
+                if base_work.len() >= 4 {
+                    direct_titles.push(base_work);
+                }
+            }
+
+            for direct_title in direct_titles {
                 let already_tried = tried_wiki_titles
                     .iter()
-                    .any(|t| t.eq_ignore_ascii_case(&canonical_title));
-                if !already_tried {
-                    tried_wiki_titles.push(canonical_title.clone());
-                    match self.fetch_wikipedia_article(&canonical_title).await {
-                        Ok(Some(article)) => {
-                            wiki_succeeded = true;
-                            if is_valid_composition_article(
-                                &request,
-                                &article.title,
-                                article.description.as_deref(),
-                                &article.extract,
-                            ) {
-                                wiki_article = Some(article);
-                            }
+                    .any(|t| t.eq_ignore_ascii_case(&direct_title));
+                if already_tried {
+                    continue;
+                }
+                tried_wiki_titles.push(direct_title.clone());
+                match self.fetch_wikipedia_article(&direct_title).await {
+                    Ok(Some(article)) => {
+                        wiki_succeeded = true;
+                        if is_valid_composition_article(
+                            &request,
+                            &article.title,
+                            article.description.as_deref(),
+                            &article.extract,
+                        ) {
+                            wiki_article = Some(article);
+                            break;
                         }
-                        Ok(None) => {
-                            wiki_succeeded = true;
-                        }
-                        Err(err) => {
-                            log_diagnostic(
-                                DiagnosticSubsystem::General,
-                                DiagnosticLogLevel::Warn,
-                                format!(
-                                    "Context Wikipedia canonical lookup failed for '{canonical_title}': {err}"
-                                ),
-                                None,
-                            );
-                            wiki_error = Some(err);
-                        }
+                    }
+                    Ok(None) => {
+                        wiki_succeeded = true;
+                    }
+                    Err(err) => {
+                        log_diagnostic(
+                            DiagnosticSubsystem::General,
+                            DiagnosticLogLevel::Warn,
+                            format!(
+                                "Context Wikipedia direct lookup failed for '{direct_title}': {err}"
+                            ),
+                            None,
+                        );
+                        wiki_error = Some(err);
                     }
                 }
             }
@@ -660,6 +677,55 @@ impl ContextService {
             .map_err(|e| format!("MusicBrainz JSON decode error: {e}"))
     }
 
+    async fn fetch_mb_work_with_parent(
+        &self,
+        initial_mbid: &str,
+    ) -> Result<MusicBrainzEntityInfo, String> {
+        let mut current_id = initial_mbid.to_string();
+        let mut visited = vec![current_id.clone()];
+        let mut best_info: Option<MusicBrainzEntityInfo> = None;
+
+        for hop in 0..3 {
+            let mut url = Url::parse(&format!("https://musicbrainz.org/ws/2/work/{current_id}"))
+                .map_err(|e| e.to_string())?;
+            url.query_pairs_mut()
+                .append_pair("inc", "url-rels+artist-rels+work-rels")
+                .append_pair("fmt", "json");
+
+            let detail: MbWorkDetail = match self.mb_get_json(url).await {
+                Ok(d) => d,
+                Err(err) => {
+                    if let Some(fallback) = best_info {
+                        return Ok(fallback);
+                    }
+                    return Err(err);
+                }
+            };
+            let parent_id = extract_parent_work_id(&detail.relations).map(str::to_string);
+            let info = extract_mb_work_info(detail);
+            let has_wiki_or_wikidata =
+                info.wikipedia_title.is_some() || info.wikidata_qid.is_some();
+
+            if hop == 0 || has_wiki_or_wikidata {
+                best_info = Some(info);
+            }
+            if has_wiki_or_wikidata {
+                break;
+            }
+
+            let Some(next_id) = parent_id else {
+                break;
+            };
+            if visited.iter().any(|seen| seen == &next_id) {
+                break;
+            }
+            visited.push(next_id.clone());
+            current_id = next_id;
+        }
+
+        best_info.ok_or_else(|| "MusicBrainz work lookup returned no details".to_string())
+    }
+
     async fn lookup_musicbrainz_work(
         &self,
         request: &ContextLookupRequest,
@@ -670,14 +736,8 @@ impl ContextService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let mut url = Url::parse(&format!("https://musicbrainz.org/ws/2/work/{id}"))
-                .map_err(|e| e.to_string())?;
-            url.query_pairs_mut()
-                .append_pair("inc", "url-rels+artist-rels")
-                .append_pair("fmt", "json");
-
-            match self.mb_get_json::<MbWorkDetail>(url).await {
-                Ok(detail) => return Ok(Some(extract_mb_work_info(detail))),
+            match self.fetch_mb_work_with_parent(id).await {
+                Ok(info) => return Ok(Some(info)),
                 Err(err) => {
                     log_diagnostic(
                         DiagnosticSubsystem::General,
@@ -691,16 +751,27 @@ impl ContextService {
             }
         }
 
-        let composer_surname = request
+        let raw_surname = request
             .composer
             .as_deref()
             .and_then(extract_surname)
             .unwrap_or_default();
+        let composer_for_query = request
+            .composer
+            .as_deref()
+            .and_then(|c| canonical_composer_for_query(c, false))
+            .unwrap_or_else(|| canonicalize_composer_surname(&raw_surname));
         let cleaned = clean_composition_title_with_composer(
             &request.title,
-            (!composer_surname.is_empty()).then_some(composer_surname.as_str()),
+            (!raw_surname.is_empty()).then_some(raw_surname.as_str()),
         );
-        if escape_lucene(&cleaned).is_empty() {
+        let base_work = strip_trailing_catalog_numbers(&cleaned);
+        let search_title = if !escape_lucene(&base_work).is_empty() {
+            base_work.as_str()
+        } else {
+            cleaned.as_str()
+        };
+        if escape_lucene(search_title).is_empty() {
             return Ok(None);
         }
         let cleaned_catalog = request
@@ -709,38 +780,68 @@ impl ContextService {
             .map(clean_catalog_for_lookup)
             .filter(|s| !s.is_empty());
         let catalog = cleaned_catalog.as_deref();
+        let album_candidates =
+            extract_album_work_candidates(request.album.as_deref(), request.composer.as_deref());
+        let require_catalog_in_strict = extract_numbered_work_head(&cleaned).is_some();
 
-        let strict_query = build_mb_work_query(&cleaned, catalog, &composer_surname);
-        let mut candidates = self.search_mb_works(&strict_query).await?;
+        let mut queries: Vec<String> = Vec::new();
+        let mut push_query = |q: String| {
+            if !q.is_empty() && !queries.iter().any(|existing| existing == &q) {
+                queries.push(q);
+            }
+        };
 
-        if candidates.is_empty() && (!composer_surname.is_empty() || catalog.is_some()) {
-            let fallback_query = build_mb_work_fallback_query(&cleaned, catalog, &composer_surname);
-            if !fallback_query.is_empty() && fallback_query != strict_query {
-                candidates = self.search_mb_works(&fallback_query).await?;
+        push_query(build_mb_work_query(
+            search_title,
+            if require_catalog_in_strict {
+                catalog
+            } else {
+                None
+            },
+            &composer_for_query,
+        ));
+        if !composer_for_query.is_empty() || catalog.is_some() {
+            push_query(build_mb_work_fallback_query(
+                search_title,
+                catalog,
+                &composer_for_query,
+            ));
+        }
+        for album_cand in &album_candidates {
+            if fold_key(album_cand) != fold_key(search_title) {
+                push_query(build_mb_work_query(album_cand, None, &composer_for_query));
             }
         }
 
-        let Some(mbid) = select_best_mb_work(&candidates, &cleaned, catalog, &composer_surname)
-            .map(|w| w.id.clone())
-        else {
+        let mut selected_mbid: Option<String> = None;
+        for query in queries {
+            let candidates = self.search_mb_works(&query).await?;
+            if let Some(hit) = select_best_mb_work(
+                &candidates,
+                &cleaned,
+                &base_work,
+                &album_candidates,
+                catalog,
+                request.composer.as_deref(),
+            ) {
+                selected_mbid = Some(hit.id.clone());
+                break;
+            }
+        }
+
+        let Some(mbid) = selected_mbid else {
             return Ok(None);
         };
 
-        let mut url = Url::parse(&format!("https://musicbrainz.org/ws/2/work/{mbid}"))
-            .map_err(|e| e.to_string())?;
-        url.query_pairs_mut()
-            .append_pair("inc", "url-rels+artist-rels")
-            .append_pair("fmt", "json");
-
-        let detail: MbWorkDetail = self.mb_get_json(url).await?;
-        Ok(Some(extract_mb_work_info(detail)))
+        let info = self.fetch_mb_work_with_parent(&mbid).await?;
+        Ok(Some(info))
     }
 
     async fn search_mb_works(&self, query: &str) -> Result<Vec<MbWorkSearchHit>, String> {
         let mut url = Url::parse("https://musicbrainz.org/ws/2/work").map_err(|e| e.to_string())?;
         url.query_pairs_mut()
             .append_pair("query", query)
-            .append_pair("limit", "5")
+            .append_pair("limit", "8")
             .append_pair("fmt", "json");
 
         let resp: MbWorkSearchResponse = self.mb_get_json(url).await?;
@@ -783,18 +884,37 @@ impl ContextService {
         if escaped.is_empty() {
             return Ok(None);
         }
-        let query = format!("artist:\"{escaped}\"");
-        let mut url =
-            Url::parse("https://musicbrainz.org/ws/2/artist").map_err(|e| e.to_string())?;
-        url.query_pairs_mut()
-            .append_pair("query", &query)
-            .append_pair("limit", "10")
-            .append_pair("fmt", "json");
+        let mut artist_queries = vec![format!("artist:\"{escaped}\"")];
+        if matches!(request.kind, ContextEntityKind::Composer) {
+            if let Some(canonical) = canonical_composer_for_query(&request.title, true) {
+                let escaped_canonical = escape_lucene(&canonical);
+                if !escaped_canonical.is_empty()
+                    && !escaped_canonical.eq_ignore_ascii_case(&escaped)
+                {
+                    artist_queries.push(format!("artist:\"{escaped_canonical}\""));
+                }
+            }
+        }
 
-        let resp: MbArtistSearchResponse = self.mb_get_json(url).await?;
-        let Some(mbid) = select_best_mb_artist(&resp.artists, &normalized_name, request.kind)
-            .map(|a| a.id.clone())
-        else {
+        let mut selected_mbid: Option<String> = None;
+        for query in artist_queries {
+            let mut url =
+                Url::parse("https://musicbrainz.org/ws/2/artist").map_err(|e| e.to_string())?;
+            url.query_pairs_mut()
+                .append_pair("query", &query)
+                .append_pair("limit", "10")
+                .append_pair("fmt", "json");
+
+            let resp: MbArtistSearchResponse = self.mb_get_json(url).await?;
+            if let Some(mbid) = select_best_mb_artist(&resp.artists, &normalized_name, request.kind)
+                .map(|a| a.id.clone())
+            {
+                selected_mbid = Some(mbid);
+                break;
+            }
+        }
+
+        let Some(mbid) = selected_mbid else {
             return Ok(None);
         };
 
@@ -847,45 +967,10 @@ impl ContextService {
         &self,
         request: &ContextLookupRequest,
     ) -> Result<Option<String>, String> {
-        let primary_query = build_wikipedia_search_query(request);
-        if primary_query.trim().is_empty() {
-            return Ok(None);
-        }
-        if let Some(title) = self.query_wikipedia_search(&primary_query, request).await? {
-            return Ok(Some(title));
-        }
-
-        if request.kind.is_composition() {
-            let surname = request.composer.as_deref().and_then(extract_surname);
-            let cleaned =
-                clean_composition_title_with_composer(&request.title, surname.as_deref());
-            if let Some(concise_query) =
-                concise_numbered_work_search_query(&cleaned, surname.as_deref())
-            {
-                if concise_query.to_lowercase() != primary_query.to_lowercase() {
-                    if let Some(title) =
-                        self.query_wikipedia_search(&concise_query, request).await?
-                    {
-                        return Ok(Some(title));
-                    }
-                }
-            }
-            if let Some(catalog) = request
-                .catalog
-                .as_deref()
-                .map(clean_catalog_for_lookup)
-                .filter(|s| !s.is_empty())
-            {
-                if let Some(surname) = surname {
-                    let catalog_query = format!("{surname} {catalog}");
-                    if catalog_query.to_lowercase() != primary_query.to_lowercase() {
-                        if let Some(title) =
-                            self.query_wikipedia_search(&catalog_query, request).await?
-                        {
-                            return Ok(Some(title));
-                        }
-                    }
-                }
+        let queries = build_wikipedia_search_queries(request);
+        for query in queries {
+            if let Some(title) = self.query_wikipedia_search(&query, request).await? {
+                return Ok(Some(title));
             }
         }
 
@@ -903,6 +988,7 @@ impl ContextService {
             .append_pair("action", "query")
             .append_pair("list", "search")
             .append_pair("srsearch", query)
+            .append_pair("srprop", "snippet|redirecttitle")
             .append_pair("srlimit", "10")
             .append_pair("format", "json")
             .append_pair("formatversion", "2");
@@ -1088,15 +1174,18 @@ fn assemble_context_response(
 }
 
 fn has_current_wiki_payload(note: &ContextNotesResponse) -> bool {
-    if !note.found || note.is_ai_generated {
+    if note.is_ai_generated {
         return true;
+    }
+    if !note.found {
+        return note.cache_version >= CONTEXT_CACHE_VERSION;
     }
     let has_wikipedia_source = note.source_label.contains("Wikipedia")
         || note.links.iter().any(|link| link.label == "Wikipedia");
     if !has_wikipedia_source {
         return true;
     }
-    note.cache_version >= CONTEXT_CACHE_VERSION
+    note.cache_version >= MIN_FOUND_WIKI_CACHE_VERSION
 }
 
 fn finalize_context_lookup(
@@ -1203,14 +1292,19 @@ pub fn clean_composition_title(raw: &str) -> String {
 
 pub fn clean_composition_title_with_composer(raw: &str, composer_surname: Option<&str>) -> String {
     static MOVEMENT_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
+    static QUOTED_INCIPIT_SUFFIX_RE: OnceLock<Regex> = OnceLock::new();
     static BOX_SET_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     static EDITION_PAREN_RE: OnceLock<Regex> = OnceLock::new();
 
     let movement_re = MOVEMENT_SUFFIX_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(?::\s*|\s+[-–—/]\s+)(?:(?:[IVX]{1,4}|[0-9]{1,2})\.\s+.+|(?:Movement|Mvt\.?|Part)\s+.+)$",
+            r"(?i)(?::\s*|\s+[-–—/]\s+)(?:(?:[IVX]{1,4}|[0-9]{1,2})\.\s+.+|(?:Movement|Mvt\.?|Part)\s+.+|(?:No\.?|Nr\.?)\s+(?:[IVX]{1,4}|[0-9]{1,3})\b.*|(?:Act|Akt|Atto|Acte|Scene|Szene|Scena|Sc[eè]ne|Tableau|Book|Buch|Livre|Canto)\s+(?:[IVX]{1,4}|[0-9]{1,2}|One|Two|Three|Four|Five|First|Second|Third|Fourth|Fifth)\b.*|(?:Prologue|Prolog|Epilogue|Epilog|Overture|Ouvert[uü]re|Ouverture|Vorspiel|Intermezzo|Entr['’]?acte|Aria|Recitative|Recitativo|Rezitativ|Cavatina|Cabaletta)\b(?::|\s|$).*)$",
         )
         .expect("valid movement regex")
+    });
+    let quoted_incipit_re = QUOTED_INCIPIT_SUFFIX_RE.get_or_init(|| {
+        Regex::new(r#"(?::\s*|\s+[-–—/]\s+)["“„«][^"”»]{2,}["”»]\s*$"#)
+            .expect("valid quoted incipit regex")
     });
     let box_set_re = BOX_SET_PREFIX_RE.get_or_init(|| {
         Regex::new(
@@ -1224,15 +1318,18 @@ pub fn clean_composition_title_with_composer(raw: &str, composer_surname: Option
     });
 
     let trimmed = raw.trim();
-    let mut current = movement_re.replace(trimmed, "").trim().to_string();
+    let mut current = trimmed.to_string();
 
     if let Some(surname) = composer_surname.filter(|s| !s.is_empty()) {
         let lower_surname = fold_key(surname);
         if let Some((prefix, rest)) = current.split_once(':') {
             let prefix_folded = fold_key(prefix);
+            let prefix_last = prefix_folded.split('-').next_back().unwrap_or_default();
             if !lower_surname.is_empty()
+                && !prefix_last.is_empty()
                 && (prefix_folded == lower_surname
-                    || prefix_folded.ends_with(&format!("-{lower_surname}")))
+                    || prefix_folded.ends_with(&format!("-{lower_surname}"))
+                    || surname_matches(prefix_last, &lower_surname))
                 && rest.trim().len() >= 4
             {
                 current = rest.trim().to_string();
@@ -1243,6 +1340,17 @@ pub fn clean_composition_title_with_composer(raw: &str, composer_surname: Option
     let without_box = box_set_re.replace(&current, "").trim().to_string();
     if without_box.len() >= 4 {
         current = without_box;
+    }
+
+    for _ in 0..2 {
+        let next = movement_re.replace(&current, "").trim().to_string();
+        let next = if next.len() >= 3 { next } else { current.clone() };
+        let next2 = quoted_incipit_re.replace(&next, "").trim().to_string();
+        let next2 = if next2.len() >= 3 { next2 } else { next };
+        if next2 == current {
+            break;
+        }
+        current = next2;
     }
 
     // Handle bilingual titles like "Sonate en si bémol majeur, D 960: Piano Sonata No. 21 in B-Flat Major, D. 960"
@@ -1282,6 +1390,129 @@ pub fn clean_composition_title_with_composer(raw: &str, composer_surname: Option
     } else {
         trimmed.to_string()
     }
+}
+
+/// Strips one or more trailing classical catalog identifiers (e.g. `, Op. 65`, `, Op. 58, TH 28`,
+/// `, K. 527`, `, BWV 1007`, `, Hob. I:11`) so we can derive a clean base work title for direct
+/// Wikipedia lookups and cleaner search queries.
+pub(crate) fn strip_trailing_catalog_numbers(raw: &str) -> String {
+    static TRAILING_CATALOG_RE: OnceLock<Regex> = OnceLock::new();
+    let re = TRAILING_CATALOG_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:(?:\s*[,;]\s*|\s+[-–—]\s+|\s+)\(?\s*(?:Op\.?(?:\s*posth\.?)?|BWV|WAB|WWV|WoO|Hob\.?|HWV|TWV|BuxWV|RV|KV|K\.?|D\.?|S\.?|TH|TrV|Sz\.?|[ČC]W|FP|Wq\.?|L\.?|B\.?|H\.?|M\.?|Z\.?|CD|JS|JB|AV|MWV|Anh\.?)\s*(?:[IVXLCDM]{1,5}[a-z]?[:/]\s*)?\d+[a-z]?(?:\s*(?:No\.?|Nr\.?)\s*\d+[a-z]?)?(?:\s*/\s*\d+[a-z]?)?\s*\)?)\s*$",
+        )
+        .expect("valid trailing catalog regex")
+    });
+
+    let mut current = raw.trim().to_string();
+    for _ in 0..4 {
+        let stripped = re.replace(&current, "").trim().trim_end_matches([',', ';', '-', '–', '—']).trim().to_string();
+        if stripped == current || stripped.len() < 3 || !stripped.chars().any(|c| c.is_alphabetic()) {
+            break;
+        }
+        current = stripped;
+    }
+    current
+}
+
+/// Extracts plausible single-work title candidates (including bilingual parenthetical translations)
+/// from an album title such as `"R. Strauss: Die Frau ohne Schatten (The Woman without a Shadow)"`
+/// or `"Tchaikovsky: Manfred Symphony"`.
+pub(crate) fn extract_album_work_candidates(
+    album: Option<&str>,
+    composer: Option<&str>,
+) -> Vec<String> {
+    static EDITION_HINT_RE: OnceLock<Regex> = OnceLock::new();
+    let edition_hint_re = EDITION_HINT_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(?:\d{4}|live|mono|stereo|remaster(?:ed)?|complete|highlights?|excerpts?|version|edition|disc\s*\d|cd\s*\d|sacd|bonus|deluxe|recorded|recording|original|soundtrack|vol\.?\s*\d|volume\s*\d)\b",
+        )
+        .expect("valid album edition hint regex")
+    });
+
+    let Some(raw_album) = album.map(str::trim).filter(|s| s.len() >= 4) else {
+        return Vec::new();
+    };
+
+    let composer_surname = composer.and_then(extract_surname);
+    let mut cleaned = clean_composition_title_with_composer(raw_album, composer_surname.as_deref());
+
+    // Reject multi-work couplings or generic box sets / anthologies.
+    if cleaned.contains(" / ") || cleaned.contains("; ") {
+        return Vec::new();
+    }
+    let folded_all = fold_key(&cleaned);
+    const GENERIC_ALBUM_MARKERS: &[&str] = &[
+        "complete-symphonies",
+        "complete-sonatas",
+        "complete-concertos",
+        "complete-quartets",
+        "complete-quintets",
+        "complete-works",
+        "complete-piano",
+        "complete-violin",
+        "complete-cello",
+        "complete-recordings",
+        "greatest-hits",
+        "best-of",
+        "essential-",
+        "anthology",
+        "collection",
+        "box-set",
+        "penguin-rosettes",
+    ];
+    if GENERIC_ALBUM_MARKERS
+        .iter()
+        .any(|marker| folded_all.contains(marker))
+    {
+        return Vec::new();
+    }
+
+    // Strip any leading "<Initial/Name> <Composer>:" prefix that wasn't already removed.
+    if let Some((prefix, rest)) = cleaned.split_once(':') {
+        let prefix_folded = fold_key(prefix);
+        let rest_trimmed = rest.trim();
+        if let Some(ref surname) = composer_surname {
+            let surname_folded = fold_key(surname);
+            let prefix_last = prefix_folded.split('-').next_back().unwrap_or_default();
+            if !prefix_last.is_empty()
+                && surname_matches(prefix_last, &surname_folded)
+                && rest_trimmed.len() >= 4
+            {
+                cleaned = rest_trimmed.to_string();
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen_folded = Vec::new();
+    let mut push_candidate = |cand: &str| {
+        let stripped = strip_trailing_catalog_numbers(cand.trim());
+        let trimmed = stripped.trim();
+        let folded = fold_key(trimmed);
+        if trimmed.len() >= 4 && !folded.is_empty() && !seen_folded.contains(&folded) {
+            seen_folded.push(folded);
+            out.push(trimmed.to_string());
+        }
+    };
+
+    let (base, paren_hint) = strip_trailing_parenthetical(&cleaned);
+    push_candidate(base);
+    if let Some(hint) = paren_hint {
+        if hint.len() >= 4 && !edition_hint_re.is_match(hint) {
+            push_candidate(hint);
+        }
+    }
+
+    out
+}
+
+fn sanitize_wikipedia_query(input: &str) -> String {
+    input
+        .replace(['"', '“', '”', '„', '«', '»'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn normalize_artist_name(raw: &str) -> String {
@@ -1364,18 +1595,26 @@ fn escape_lucene(input: &str) -> String {
 fn build_mb_work_query(
     cleaned_title: &str,
     catalog: Option<&str>,
-    composer_surname: &str,
+    composer_query: &str,
 ) -> String {
     let escaped_title = escape_lucene(cleaned_title);
-    let mut parts = vec![format!("work:\"{escaped_title}\"")];
+    if escaped_title.is_empty() {
+        return String::new();
+    }
+    let mut parts = vec![format!(
+        "(work:\"{escaped_title}\" OR alias:\"{escaped_title}\")"
+    )];
     if let Some(cat) = catalog {
         let escaped_cat = escape_lucene(cat);
         if !escaped_cat.is_empty() && !cleaned_title.to_lowercase().contains(&cat.to_lowercase()) {
             parts.push(format!("work:\"{escaped_cat}\""));
         }
     }
-    if !composer_surname.is_empty() {
-        parts.push(format!("artist:\"{}\"", escape_lucene(composer_surname)));
+    if !composer_query.is_empty() {
+        let escaped_comp = escape_lucene(composer_query);
+        if !escaped_comp.is_empty() {
+            parts.push(format!("artist:\"{escaped_comp}\""));
+        }
     }
     parts.join(" AND ")
 }
@@ -1383,7 +1622,7 @@ fn build_mb_work_query(
 fn build_mb_work_fallback_query(
     cleaned_title: &str,
     catalog: Option<&str>,
-    composer_surname: &str,
+    composer_query: &str,
 ) -> String {
     let mut tokens = Vec::new();
     let escaped_title = escape_lucene(cleaned_title);
@@ -1392,12 +1631,15 @@ fn build_mb_work_fallback_query(
     }
     if let Some(cat) = catalog {
         let escaped_cat = escape_lucene(cat);
-        if !escaped_cat.is_empty() {
+        if !escaped_cat.is_empty() && !cleaned_title.to_lowercase().contains(&cat.to_lowercase()) {
             tokens.push(escaped_cat);
         }
     }
-    if !composer_surname.is_empty() {
-        tokens.push(escape_lucene(composer_surname));
+    if !composer_query.is_empty() {
+        let escaped_comp = escape_lucene(composer_query);
+        if !escaped_comp.is_empty() {
+            tokens.push(escaped_comp);
+        }
     }
     tokens.join(" ")
 }
@@ -1461,8 +1703,15 @@ fn concise_numbered_work_search_query(
 
 fn build_wikipedia_search_query(request: &ContextLookupRequest) -> String {
     if request.kind.is_composition() {
-        let surname = request.composer.as_deref().and_then(extract_surname);
-        let cleaned = clean_composition_title_with_composer(&request.title, surname.as_deref());
+        let raw_surname = request.composer.as_deref().and_then(extract_surname);
+        let cleaned = sanitize_wikipedia_query(&clean_composition_title_with_composer(
+            &request.title,
+            raw_surname.as_deref(),
+        ));
+        let canonical_surname = raw_surname
+            .as_deref()
+            .map(canonicalize_composer_surname)
+            .filter(|s| !s.is_empty());
         let mut parts = vec![cleaned.clone()];
         if let Some(cat) = request
             .catalog
@@ -1474,8 +1723,8 @@ fn build_wikipedia_search_query(request: &ContextLookupRequest) -> String {
                 parts.push(cat);
             }
         }
-        if let Some(surname) = surname {
-            if !cleaned.to_lowercase().contains(&surname.to_lowercase()) {
+        if let Some(surname) = canonical_surname {
+            if !text_mentions_composer_surname(&fold_key(&cleaned), &fold_key(&surname)) {
                 parts.push(surname);
             }
         }
@@ -1521,45 +1770,214 @@ fn build_wikipedia_search_query(request: &ContextLookupRequest) -> String {
     }
 }
 
+fn build_wikipedia_search_queries(request: &ContextLookupRequest) -> Vec<String> {
+    let mut queries: Vec<String> = Vec::new();
+    let mut push_unique = |q: String| {
+        let sanitized = sanitize_wikipedia_query(&q);
+        if !sanitized.is_empty()
+            && !queries
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&sanitized))
+        {
+            queries.push(sanitized);
+        }
+    };
+
+    let primary = build_wikipedia_search_query(request);
+    push_unique(primary);
+
+    if request.kind.is_composition() {
+        let raw_surname = request.composer.as_deref().and_then(extract_surname);
+        let canonical_surname = raw_surname
+            .as_deref()
+            .map(canonicalize_composer_surname)
+            .filter(|s| !s.is_empty());
+        let composer_for_query = request
+            .composer
+            .as_deref()
+            .and_then(|c| canonical_composer_for_query(c, false))
+            .or_else(|| canonical_surname.clone());
+        let cleaned = sanitize_wikipedia_query(&clean_composition_title_with_composer(
+            &request.title,
+            raw_surname.as_deref(),
+        ));
+        let base_work = sanitize_wikipedia_query(&strip_trailing_catalog_numbers(&cleaned));
+
+        if let Some(concise_query) =
+            concise_numbered_work_search_query(&cleaned, canonical_surname.as_deref())
+        {
+            push_unique(concise_query);
+        }
+
+        if !base_work.is_empty() {
+            if let Some(ref comp) = composer_for_query {
+                if text_mentions_composer_surname(&fold_key(&base_work), &fold_key(comp)) {
+                    push_unique(base_work.clone());
+                } else {
+                    push_unique(format!("{base_work} {comp}"));
+                }
+            } else {
+                push_unique(base_work.clone());
+            }
+        }
+
+        if let Some(catalog) = request
+            .catalog
+            .as_deref()
+            .map(clean_catalog_for_lookup)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(ref comp) = composer_for_query {
+                push_unique(format!("{comp} {catalog}"));
+            }
+        }
+
+        for album_candidate in
+            extract_album_work_candidates(request.album.as_deref(), request.composer.as_deref())
+        {
+            if let Some(ref comp) = composer_for_query {
+                push_unique(format!("{album_candidate} {comp}"));
+            } else {
+                push_unique(album_candidate);
+            }
+        }
+    } else if matches!(request.kind, ContextEntityKind::Composer) {
+        if let Some(canonical_full) = canonical_composer_for_query(&request.title, true) {
+            push_unique(format!("{canonical_full} composer"));
+        }
+    }
+
+    queries
+}
+
+fn looks_like_mb_subwork_title(title: &str) -> bool {
+    static SUBWORK_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SUBWORK_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?::\s*|\s+[-–—/]\s+)(?:(?:[IVX]{1,4}|[0-9]{1,2})\.\s+|(?:Act|Akt|Atto|Acte|Scene|Szene|Scena|Part|Erster|Zweiter|Dritter|Vierter)\b|(?:No\.?|Nr\.?)\s*\d)",
+        )
+        .expect("valid mb subwork regex")
+    });
+    re.is_match(title)
+}
+
 fn select_best_mb_work<'a>(
     candidates: &'a [MbWorkSearchHit],
     cleaned_title: &str,
+    base_work_title: &str,
+    album_candidates: &[String],
     catalog: Option<&str>,
-    composer_surname: &str,
+    composer_raw: Option<&str>,
 ) -> Option<&'a MbWorkSearchHit> {
     let target_title = fold_key(cleaned_title);
+    let target_base = fold_key(base_work_title);
+    let target_album_folded: Vec<String> = album_candidates
+        .iter()
+        .map(|a| fold_key(a))
+        .filter(|a| !a.is_empty())
+        .collect();
     let target_cat = catalog.map(fold_key).filter(|s| !s.is_empty());
-    let target_composer = fold_key(composer_surname);
+    let composer_surname_raw = composer_raw.and_then(extract_surname).unwrap_or_default();
+    let target_composer = fold_key(&composer_surname_raw);
+    let composer_normalized = composer_raw
+        .and_then(|c| c.split(['/', ';']).next())
+        .map(normalize_artist_name)
+        .unwrap_or_default();
+    let (composer_tokens, _) = split_person_tokens(&composer_normalized);
+    let requested_given = (composer_tokens.len() >= 2).then(|| composer_tokens[0].as_str());
 
     candidates
         .iter()
         .enumerate()
         .filter(|(_, hit)| hit.score >= 65)
-        .max_by_key(|(idx, hit)| {
+        .filter_map(|(idx, hit)| {
             let mut rank = hit.score as i32;
             let hit_title = fold_key(&hit.title);
-            if hit_title == target_title {
+            let hit_base = fold_key(&strip_trailing_catalog_numbers(&hit.title));
+            let alias_folded: Vec<String> = hit
+                .aliases
+                .iter()
+                .map(|a| fold_key(&a.name))
+                .filter(|a| !a.is_empty())
+                .collect();
+
+            let exact_title = hit_title == target_title
+                || (!target_base.is_empty() && (hit_title == target_base || hit_base == target_base));
+            let exact_alias = alias_folded.iter().any(|af| {
+                af == &target_title
+                    || (!target_base.is_empty() && af == &target_base)
+                    || target_album_folded.iter().any(|ac| af == ac)
+            });
+            let exact_album = target_album_folded
+                .iter()
+                .any(|ac| hit_title == *ac || hit_base == *ac);
+
+            if exact_title {
+                rank += 45;
+            } else if exact_alias || exact_album {
                 rank += 40;
+            } else if !target_base.is_empty()
+                && (hit_title.contains(&target_base)
+                    || alias_folded.iter().any(|af| af.contains(&target_base)))
+            {
+                rank += 20;
             }
+
             if let Some(ref cat) = target_cat {
-                if hit_title.contains(cat) {
+                if hit_title.contains(cat) || alias_folded.iter().any(|af| af.contains(cat)) {
                     rank += 30;
                 }
             }
+
             if !target_composer.is_empty() {
-                let matches_composer = hit.relations.iter().any(|rel| {
-                    rel.artist
-                        .as_ref()
-                        .map(|a| fold_key(&a.name).contains(&target_composer))
-                        .unwrap_or(false)
-                });
-                if matches_composer {
+                let mut has_artist_rel = false;
+                let mut matched_surname = false;
+                let mut matched_given = false;
+                let mut conflicting_given = false;
+                for rel in &hit.relations {
+                    if let Some(ref artist) = rel.artist {
+                        has_artist_rel = true;
+                        let artist_folded = fold_key(&artist.name);
+                        if text_mentions_composer_surname(&artist_folded, &target_composer) {
+                            matched_surname = true;
+                            if let Some(q_given) = requested_given {
+                                let (a_tokens, _) = split_person_tokens(&artist.name);
+                                if a_tokens.len() >= 2 {
+                                    if a_tokens[..a_tokens.len() - 1]
+                                        .iter()
+                                        .any(|t| given_token_matches(q_given, t))
+                                    {
+                                        matched_given = true;
+                                    } else if is_ambiguous_composer_surname(&target_composer) {
+                                        conflicting_given = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if conflicting_given && !matched_given {
+                    return None;
+                }
+                if has_artist_rel && !matched_surname && !exact_title && !exact_alias {
+                    return None;
+                }
+                if matched_surname {
                     rank += 35;
+                    if matched_given {
+                        rank += 15;
+                    }
                 }
             }
-            (rank, std::cmp::Reverse(*idx))
+
+            if looks_like_mb_subwork_title(&hit.title) {
+                rank -= 15;
+            }
+
+            Some((rank, std::cmp::Reverse(idx), hit))
         })
-        .map(|(_, hit)| hit)
+        .max_by_key(|(rank, rev_idx, _)| (*rank, *rev_idx))
+        .map(|(_, _, hit)| hit)
 }
 
 fn select_best_mb_artist<'a>(
@@ -1631,6 +2049,8 @@ fn select_best_wikipedia_hit(
         let cleaned =
             clean_composition_title_with_composer(&request.title, composer_surname_raw.as_deref());
         let cleaned_folded = fold_key(&cleaned);
+        let base_work = strip_trailing_catalog_numbers(&cleaned);
+        let base_work_folded = fold_key(&base_work);
         let composer_surname = composer_surname_raw
             .as_deref()
             .map(fold_key)
@@ -1642,8 +2062,19 @@ fn select_best_wikipedia_hit(
             .map(|s| fold_key(&s))
             .filter(|s| !s.is_empty());
         let requested_work_num = extract_work_number(&cleaned);
+        let album_candidates_folded: Vec<String> =
+            extract_album_work_candidates(request.album.as_deref(), request.composer.as_deref())
+                .into_iter()
+                .map(|c| fold_key(&c))
+                .filter(|c| !c.is_empty())
+                .collect();
 
-        let significant_words: Vec<String> = cleaned_folded
+        let words_source = if !base_work_folded.is_empty() {
+            base_work_folded.as_str()
+        } else {
+            cleaned_folded.as_str()
+        };
+        let significant_words: Vec<String> = words_source
             .split('-')
             .filter(|w| {
                 w.len() >= 4
@@ -1663,7 +2094,7 @@ fn select_best_wikipedia_hit(
                             | "works"
                             | "complete"
                     )
-                    && *w != composer_surname.as_str()
+                    && !surname_matches(w, &composer_surname)
             })
             .map(str::to_string)
             .collect();
@@ -1703,13 +2134,21 @@ fn select_best_wikipedia_hit(
                 let title_folded = fold_key(&hit.title);
                 let base_title_folded = fold_key(base_title);
                 let snippet_folded = fold_key(&plain_snippet);
+                let redirect_folded = hit
+                    .redirecttitle
+                    .as_deref()
+                    .map(|r| {
+                        let (r_base, _) = strip_trailing_parenthetical(r);
+                        fold_key(r_base)
+                    })
+                    .filter(|s| !s.is_empty());
 
                 let has_composer = composer_surname.is_empty()
                     || paren_hint
-                        .map(|h| fold_key(h).contains(&composer_surname))
+                        .map(|h| text_mentions_composer_surname(&fold_key(h), &composer_surname))
                         .unwrap_or(false)
-                    || snippet_folded.contains(&composer_surname)
-                    || title_folded.contains(&composer_surname);
+                    || text_mentions_composer_surname(&snippet_folded, &composer_surname)
+                    || text_mentions_composer_surname(&title_folded, &composer_surname);
 
                 let catalog_in_title = catalog_folded
                     .as_ref()
@@ -1724,6 +2163,15 @@ fn select_best_wikipedia_hit(
                     .iter()
                     .filter(|w| base_title_folded.contains(w.as_str()))
                     .count();
+                let redirect_word_matches = redirect_folded
+                    .as_ref()
+                    .map(|rf| {
+                        significant_words
+                            .iter()
+                            .filter(|w| rf.contains(w.as_str()))
+                            .count()
+                    })
+                    .unwrap_or(0);
                 let snippet_word_matches = significant_words
                     .iter()
                     .filter(|w| snippet_folded.contains(w.as_str()))
@@ -1732,22 +2180,44 @@ fn select_best_wikipedia_hit(
                 let has_work_parenthetical = paren_hint
                     .map(|h| {
                         let hl = h.to_lowercase();
-                        (!composer_surname.is_empty() && fold_key(h).contains(&composer_surname))
+                        (!composer_surname.is_empty()
+                            && text_mentions_composer_surname(&fold_key(h), &composer_surname))
                             || has_composition_keyword(&hl)
                     })
                     .unwrap_or(false);
                 let snippet_describes_work = snippet_describes_composition(&plain_snippet);
-                let exact_title_match =
-                    !cleaned_folded.is_empty() && base_title_folded == cleaned_folded;
+                let exact_title_match = (!base_work_folded.is_empty()
+                    && base_title_folded == base_work_folded)
+                    || (!cleaned_folded.is_empty() && base_title_folded == cleaned_folded);
+                let redirect_exact_match = redirect_folded.as_ref().is_some_and(|rf| {
+                    (!base_work_folded.is_empty() && rf == &base_work_folded)
+                        || (!cleaned_folded.is_empty() && rf == &cleaned_folded)
+                        || album_candidates_folded.iter().any(|cand| rf == cand)
+                });
+                let album_title_match = album_candidates_folded.contains(&base_title_folded);
 
                 let qualifies_by_title = exact_title_match
+                    || (redirect_exact_match
+                        && (has_composer
+                            || catalog_in_snippet
+                            || has_work_parenthetical
+                            || snippet_describes_work))
+                    || (album_title_match
+                        && (has_composer
+                            || catalog_in_snippet
+                            || has_work_parenthetical
+                            || snippet_describes_work))
                     || catalog_in_title
                     || (work_num_in_title && title_word_matches >= 1 && has_composer)
-                    || (title_word_matches >= 1
-                        && (requested_work_num.is_none() || work_num_in_title || work_num_in_snippet || catalog_in_snippet)
+                    || ((title_word_matches >= 1 || redirect_word_matches >= 2)
+                        && (requested_work_num.is_none()
+                            || work_num_in_title
+                            || work_num_in_snippet
+                            || catalog_in_snippet)
                         && (has_composer
                             || catalog_in_snippet
                             || title_word_matches >= 2
+                            || redirect_word_matches >= 2
                             || has_work_parenthetical));
                 let qualifies_by_translation = has_composer
                     && (catalog_in_snippet
@@ -1763,6 +2233,12 @@ fn select_best_wikipedia_hit(
                 if exact_title_match {
                     rank += 150;
                 }
+                if redirect_exact_match {
+                    rank += 130;
+                }
+                if album_title_match {
+                    rank += 110;
+                }
                 if work_num_in_title {
                     rank += 60;
                 } else if work_num_in_snippet {
@@ -1773,8 +2249,9 @@ fn select_best_wikipedia_hit(
                 } else if catalog_in_snippet {
                     rank += 25;
                 }
-                rank += (title_word_matches as i32) * 35;
-                rank += (snippet_word_matches.saturating_sub(title_word_matches) as i32) * 8;
+                let best_title_word_matches = title_word_matches.max(redirect_word_matches);
+                rank += (best_title_word_matches as i32) * 35;
+                rank += (snippet_word_matches.saturating_sub(best_title_word_matches) as i32) * 8;
                 if has_composer {
                     rank += 25;
                 }
@@ -1965,7 +2442,11 @@ fn looks_like_composer_relative_title(
     }
     let base_folded = fold_key(base_title);
     let tokens: Vec<&str> = base_folded.split('-').filter(|t| !t.is_empty()).collect();
-    if (2..=4).contains(&tokens.len()) && tokens.last() == Some(&composer_surname) {
+    if (2..=4).contains(&tokens.len())
+        && tokens
+            .last()
+            .is_some_and(|last| surname_matches(last, composer_surname))
+    {
         // Allow only if the work title itself literally contains this full person name
         // (e.g. a piece explicitly named after the person).
         let work_folded = fold_key(cleaned_work);
@@ -2074,7 +2555,7 @@ fn has_conflicting_composer_parenthetical(
         return false;
     };
     let hint_folded = fold_key(hint);
-    if hint_folded.contains(composer_surname_folded) {
+    if text_mentions_composer_surname(&hint_folded, composer_surname_folded) {
         return false;
     }
     let hint_lower = hint.to_lowercase();
@@ -2224,6 +2705,56 @@ pub(crate) fn is_valid_composition_article(
     ) {
         if req_num != art_num {
             return false;
+        }
+    }
+
+    if !composer_surname_folded.is_empty() && !extract.trim().is_empty() {
+        let combined_folded = fold_key(&format!(
+            "{article_title} {} {extract}",
+            description.unwrap_or_default()
+        ));
+        if !text_mentions_composer_surname(&combined_folded, &composer_surname_folded) {
+            return false;
+        }
+
+        // For shared composer surnames (e.g. Richard Strauss vs Johann Strauss II,
+        // J. S. Bach vs C. P. E. Bach), reject articles that clearly attribute the work
+        // to a different given name while never mentioning the requested composer's given name.
+        if is_ambiguous_composer_surname(&composer_surname_folded) {
+            if let Some(raw_composer) = request.composer.as_deref() {
+                let first_composer = raw_composer.split(['/', ';']).next().unwrap_or_default();
+                let normalized = normalize_artist_name(first_composer);
+                let (q_tokens, _) = split_person_tokens(&normalized);
+                if q_tokens.len() >= 2 {
+                    let q_given = &q_tokens[0];
+                    if q_given.len() >= 2 {
+                        let article_tokens: Vec<&str> = combined_folded
+                            .split('-')
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                        let mentions_requested_given = article_tokens
+                            .iter()
+                            .any(|t| given_token_matches(q_given, t));
+                        if !mentions_requested_given {
+                            let has_other_given_before_surname = article_tokens
+                                .windows(2)
+                                .any(|w| {
+                                    surname_matches(w[1], &composer_surname_folded)
+                                        && w[0].len() >= 2
+                                        && !is_name_particle(w[0])
+                                        && !matches!(
+                                            w[0],
+                                            "by" | "of" | "for" | "from" | "and" | "the" | "to"
+                                        )
+                                        && !given_token_matches(q_given, w[0])
+                                });
+                            if has_other_given_before_surname {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2618,9 +3149,196 @@ fn is_name_particle(token: &str) -> bool {
     )
 }
 
+/// Equivalence groups for classical composer surname transliterations.
+/// The first entry in each group is the canonical English Wikipedia / MusicBrainz spelling (folded).
+const COMPOSER_SURNAME_EQUIV_GROUPS: &[&[&str]] = &[
+    &[
+        "tchaikovsky",
+        "tchaikovski",
+        "tschaikowsky",
+        "tschaikowski",
+        "tschaikovsky",
+        "tchaikowsky",
+        "chaikovsky",
+        "chaikovski",
+        "cajkovskij",
+    ],
+    &[
+        "rachmaninoff",
+        "rachmaninov",
+        "rachmaninow",
+        "rakhmaninov",
+        "rakhmaninoff",
+    ],
+    &[
+        "shostakovich",
+        "chostakovitch",
+        "schostakowitsch",
+        "shostakovitch",
+        "sostakovic",
+    ],
+    &["stravinsky", "strawinsky", "stravinski", "strawinski"],
+    &["prokofiev", "prokofieff", "prokofjew", "prokofev"],
+    &[
+        "mussorgsky",
+        "moussorgski",
+        "moussorgsky",
+        "mussorgski",
+        "musorgsky",
+        "musorgski",
+    ],
+    &[
+        "rimsky-korsakov",
+        "rimski-korsakow",
+        "rimsky-korsakoff",
+        "rimski-korsakov",
+        "rimski-korsakoff",
+    ],
+    &["korsakov", "korsakow", "korsakoff"],
+    &["scriabin", "skryabin", "skriabin", "skrjabin", "scriabine"],
+    &["borodin", "borodine"],
+    &["glazunov", "glazounov", "glasunow", "glasunov"],
+    &["kabalevsky", "kabalevski", "kabalewski"],
+    &[
+        "khachaturian",
+        "khatchatourian",
+        "chatschaturjan",
+        "khachaturyan",
+    ],
+    &["schnittke", "chnitke", "schnitke"],
+    &["medtner", "metner"],
+    &["taneyev", "taneiev", "tanejew", "taneieff"],
+    &["balakirev", "balakirew", "balakireff"],
+    &["arensky", "arenski", "arenskij"],
+    &["lyadov", "liadov", "ljadow", "liadow"],
+    &["myaskovsky", "miaskovsky", "mjaskowski", "miaskovski"],
+    &["sviridov", "swiridow"],
+    &["handel", "haendel"],
+    &["schoenberg", "schonberg"],
+    &["dvorak", "dworzak"],
+    &["janacek", "janatschek"],
+    &["lully", "lulli"],
+    &["gluck", "glueck"],
+    &["chopin", "szopen"],
+    &["szymanowski", "schimanowski"],
+    &["wieniawski", "wieniawsky"],
+    &["penderecki", "penderezki"],
+    &["desprez", "despres"],
+];
+
+fn title_case_hyphenated_surname(folded: &str) -> String {
+    folded
+        .split('-')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Maps non-English transliterations of classical composer surnames (e.g. `Tchaïkovski`,
+/// `Chostakovitch`, `Schönberg`) to their canonical English Wikipedia / MusicBrainz spelling.
+pub(crate) fn canonicalize_composer_surname(raw_surname: &str) -> String {
+    let trimmed = raw_surname.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let folded = fold_key(trimmed);
+    for group in COMPOSER_SURNAME_EQUIV_GROUPS {
+        if group.contains(&folded.as_str()) {
+            return title_case_hyphenated_surname(group[0]);
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_ambiguous_composer_surname(surname_folded: &str) -> bool {
+    matches!(
+        surname_folded,
+        "strauss"
+            | "bach"
+            | "scarlatti"
+            | "couperin"
+            | "mozart"
+            | "schumann"
+            | "haydn"
+            | "weber"
+            | "mendelssohn"
+            | "stamitz"
+            | "franck"
+            | "wagner"
+            | "sammartini"
+    )
+}
+
+/// Returns a query-friendly composer name using the canonical English surname, including the
+/// composer's first given name when the surname is shared by multiple well-known composers
+/// (e.g. `"Richard Strauss"` instead of `"Strauss"`), or when `include_given` is requested.
+fn canonical_composer_for_query(raw_composer: &str, force_given: bool) -> Option<String> {
+    let first_composer = raw_composer.split(['/', ';']).next()?.trim();
+    if first_composer.is_empty() {
+        return None;
+    }
+    let normalized = normalize_artist_name(first_composer);
+    let surname_raw = extract_surname(&normalized)?;
+    let canonical_surname = canonicalize_composer_surname(&surname_raw);
+    let canonical_surname_folded = fold_key(&canonical_surname);
+
+    if force_given || is_ambiguous_composer_surname(&canonical_surname_folded) {
+        let tokens: Vec<&str> = normalized.split_whitespace().collect();
+        if tokens.len() >= 2 {
+            let given = tokens[0].trim_matches(|c: char| !c.is_alphabetic());
+            if given.len() >= 2 {
+                return Some(format!("{given} {canonical_surname}"));
+            }
+        }
+    }
+
+    Some(canonical_surname)
+}
+
+/// Returns true if `text_folded` (a `fold_key`-normalized string) mentions the composer's
+/// surname, accounting for transliteration variants (e.g. `tchaikovski` <-> `tchaikovsky`)
+/// and close spelling variants.
+pub(crate) fn text_mentions_composer_surname(
+    text_folded: &str,
+    composer_surname_folded: &str,
+) -> bool {
+    if composer_surname_folded.is_empty() {
+        return true;
+    }
+    if text_folded.is_empty() {
+        return false;
+    }
+    if text_folded.contains(composer_surname_folded) {
+        return true;
+    }
+    for group in COMPOSER_SURNAME_EQUIV_GROUPS {
+        if group.contains(&composer_surname_folded) {
+            if group.iter().any(|variant| text_folded.contains(variant)) {
+                return true;
+            }
+            break;
+        }
+    }
+    text_folded
+        .split('-')
+        .any(|tok| !tok.is_empty() && surname_matches(tok, composer_surname_folded))
+}
+
 fn surname_matches(a: &str, b: &str) -> bool {
     if a == b {
         return true;
+    }
+    for group in COMPOSER_SURNAME_EQUIV_GROUPS {
+        if group.contains(&a) && group.contains(&b) {
+            return true;
+        }
     }
     if a.len() >= 5 && b.len() >= 5 {
         let same_first = a.as_bytes().first() == b.as_bytes().first();
@@ -2636,14 +3354,15 @@ fn given_token_matches(a: &str, b: &str) -> bool {
         return true;
     }
     const EQUIV_GROUPS: &[&[&str]] = &[
-        &["pyotr", "piotr", "peter", "petr"],
-        &["sergei", "sergey", "serge"],
-        &["dmitri", "dmitry", "dmitrij", "dmitrii"],
+        &["pyotr", "piotr", "peter", "petr", "pierre"],
+        &["ilyich", "illitch", "ilich", "iljitsch", "ilyitch", "ilitch"],
+        &["sergei", "sergey", "serge", "sergej"],
+        &["dmitri", "dmitry", "dmitrij", "dmitrii", "dimitri"],
         &["nikolai", "nicolai", "nikolay", "nicholas", "nicolas"],
         &["alexander", "aleksandr", "alexandre"],
         &["carl", "karl"],
         &["philipp", "philip", "philippe", "filippo"],
-        &["frederic", "friedrich", "frederick"],
+        &["frederic", "friedrich", "frederick", "frideric"],
         &["georg", "george", "georges"],
         &["joseph", "josef", "giuseppe"],
         &["edvard", "edward", "eduard"],
@@ -2656,6 +3375,10 @@ fn given_token_matches(a: &str, b: &str) -> bool {
         &["ludwig", "louis"],
         &["maurice", "moritz"],
         &["pavel", "paul"],
+        &["modest", "modeste"],
+        &["gustav", "gustave"],
+        &["richard", "riccardo"],
+        &["giacomo", "jacques", "jakob", "jacob"],
     ];
     for group in EQUIV_GROUPS {
         if group.contains(&a) && group.contains(&b) {
@@ -2785,6 +3508,21 @@ fn extract_mb_artist_info(detail: MbArtistDetail) -> MusicBrainzEntityInfo {
         wikidata_qid,
         imslp_url,
     }
+}
+
+fn extract_parent_work_id(relations: &[MbRelation]) -> Option<&str> {
+    relations.iter().find_map(|rel| {
+        if rel.rel_type.as_deref() == Some("parts")
+            && rel.direction.as_deref() == Some("backward")
+        {
+            rel.work
+                .as_ref()
+                .map(|w| w.id.as_str())
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    })
 }
 
 fn extract_url_relations(
@@ -3072,7 +3810,14 @@ struct MbWorkSearchHit {
     #[serde(default)]
     score: u32,
     #[serde(default)]
+    aliases: Vec<MbWorkAlias>,
+    #[serde(default)]
     relations: Vec<MbRelation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbWorkAlias {
+    name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3157,10 +3902,21 @@ struct MbLifeSpan {
 
 #[derive(Debug, Deserialize)]
 struct MbRelation {
+    #[serde(rename = "type", default)]
+    rel_type: Option<String>,
+    #[serde(default)]
+    direction: Option<String>,
     #[serde(default)]
     url: Option<MbUrlResource>,
     #[serde(default)]
     artist: Option<MbRelatedArtist>,
+    #[serde(default)]
+    work: Option<MbRelatedWork>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbRelatedWork {
+    id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3190,6 +3946,8 @@ struct WikiSearchHit {
     title: String,
     #[serde(default)]
     snippet: String,
+    #[serde(default)]
+    redirecttitle: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3312,24 +4070,33 @@ mod tests {
     fn extract_url_relations_finds_wikipedia_wikidata_and_imslp() {
         let rels = vec![
             MbRelation {
+                rel_type: None,
+                direction: None,
                 url: Some(MbUrlResource {
                     resource: "https://www.wikidata.org/wiki/Q11990".to_string(),
                 }),
                 artist: None,
+                work: None,
             },
             MbRelation {
+                rel_type: None,
+                direction: None,
                 url: Some(MbUrlResource {
                     resource: "https://en.wikipedia.org/wiki/Symphony_No._5_(Beethoven)"
                         .to_string(),
                 }),
                 artist: None,
+                work: None,
             },
             MbRelation {
+                rel_type: None,
+                direction: None,
                 url: Some(MbUrlResource {
                     resource: "https://imslp.org/wiki/Symphony_No.5,_Op.67_(Beethoven,_Ludwig_van)"
                         .to_string(),
                 }),
                 artist: None,
+                work: None,
             },
         ];
 
@@ -3488,18 +4255,22 @@ mod tests {
             WikiSearchHit {
                 title: "List of compositions by Johann Sebastian Bach".to_string(),
                 snippet: "This is a list of compositions by Johann Sebastian Bach.".to_string(),
+                redirecttitle: None,
             },
             WikiSearchHit {
                 title: "Bach family".to_string(),
                 snippet: "The Bach family was important in the history of music.".to_string(),
+                redirecttitle: None,
             },
             WikiSearchHit {
                 title: "Johann Christian Bach".to_string(),
                 snippet: "Johann Christian Bach was a German composer of the Classical era.".to_string(),
+                redirecttitle: None,
             },
             WikiSearchHit {
                 title: "Johann Sebastian Bach".to_string(),
                 snippet: "Johann Sebastian Bach was a German composer and musician of the Baroque period.".to_string(),
+                redirecttitle: None,
             },
         ];
 
@@ -3634,18 +4405,22 @@ mod tests {
             WikiSearchHit {
                 title: "Cosima Wagner".to_string(),
                 snippet: "Cosima Wagner (née Francesca Gaetana Cosima Liszt; 24 December 1837 – 1 April 1930) was the second wife of Richard Wagner; he composed the Siegfried Idyll for her birthday.".to_string(),
+                redirecttitle: None,
             },
             WikiSearchHit {
                 title: "Siegfried Wagner".to_string(),
                 snippet: "Siegfried Wagner (6 June 1869 – 4 August 1930) was a German composer and conductor, son of Richard Wagner.".to_string(),
+                redirecttitle: None,
             },
             WikiSearchHit {
                 title: "Richard Wagner".to_string(),
                 snippet: "Wilhelm Richard Wagner (22 May 1813 – 13 February 1883) was a German composer who wrote Siegfried Idyll.".to_string(),
+                redirecttitle: None,
             },
             WikiSearchHit {
                 title: "Siegfried Idyll".to_string(),
                 snippet: "The <span class=\"searchmatch\">Siegfried Idyll</span>, WWV 103, is a symphonic poem for chamber orchestra by Richard Wagner.".to_string(),
+                redirecttitle: None,
             },
         ];
 
@@ -3675,6 +4450,7 @@ mod tests {
             WikiSearchHit {
                 title: "The Flying Dutchman (opera)".to_string(),
                 snippet: "The Flying Dutchman (German: Der fliegende Holländer) is an opera by Richard Wagner.".to_string(),
+                redirecttitle: None,
             },
         ];
         let dutchman_req = ContextLookupRequest {
@@ -3961,14 +4737,17 @@ IMSLP score.
             WikiSearchHit {
                 title: "Cor anglais".to_string(),
                 snippet: "The cor anglais is a double-reed woodwind instrument in the oboe family. Haydn used it in his Symphony No. 22 in E-flat major.".to_string(),
+                redirecttitle: None,
             },
             WikiSearchHit {
                 title: "Symphony No. 22 (Haydn)".to_string(),
                 snippet: "Symphony No. 22 in E-flat major, Hob. I:22, by Joseph Haydn is nicknamed The Philosopher.".to_string(),
+                redirecttitle: None,
             },
             WikiSearchHit {
                 title: "Symphony No. 11 (Shostakovich)".to_string(),
                 snippet: "Symphony No. 11 in G minor, Op. 103, by Dmitri Shostakovich.".to_string(),
+                redirecttitle: None,
             },
         ];
         assert!(select_best_wikipedia_hit(&bad_hits, &req).is_none());
@@ -3977,6 +4756,7 @@ IMSLP score.
         mixed_hits.push(WikiSearchHit {
             title: "Symphony No. 11 (Haydn)".to_string(),
             snippet: "Symphony No. 11 in E-flat major, Hoboken I/11, is a symphony by Joseph Haydn.".to_string(),
+            redirecttitle: None,
         });
         assert_eq!(
             select_best_wikipedia_hit(&mixed_hits, &req).as_deref(),
@@ -4022,5 +4802,300 @@ IMSLP score.
             Some("Concerto for oboe and orchestra by Wolfgang Amadeus Mozart"),
             "The Oboe Concerto in C major, K. 314, was composed by Wolfgang Amadeus Mozart for the oboe, a woodwind instrument."
         ));
+    }
+
+    #[test]
+    fn opera_act_aria_and_bilingual_album_resolve_die_frau_ohne_schatten() {
+        let req = ContextLookupRequest {
+            kind: ContextEntityKind::Composition,
+            title: "The Woman without a Shadow, Op. 65 - Act 2: \"Silence, oh woe, falcon, oh dear!\""
+                .to_string(),
+            composer: Some("Richard Strauss".to_string()),
+            catalog: Some("Op. 65".to_string()),
+            movement: None,
+            album: Some(
+                "R. Strauss: Die Frau ohne Schatten (The Woman without a Shadow)".to_string(),
+            ),
+            musicbrainz_id: None,
+            force_refresh: false,
+            source_mode: ContextSourceMode::Wiki,
+            cache_only: false,
+        };
+
+        let cleaned = clean_composition_title_with_composer(&req.title, Some("Strauss"));
+        assert_eq!(cleaned, "The Woman without a Shadow, Op. 65");
+        assert_eq!(
+            strip_trailing_catalog_numbers(&cleaned),
+            "The Woman without a Shadow"
+        );
+        assert_eq!(
+            extract_album_work_candidates(req.album.as_deref(), req.composer.as_deref()),
+            vec![
+                "Die Frau ohne Schatten".to_string(),
+                "The Woman without a Shadow".to_string(),
+            ]
+        );
+
+        let queries = build_wikipedia_search_queries(&req);
+        assert!(queries.iter().all(|q| !q.contains('"')));
+        assert!(queries
+            .iter()
+            .any(|q| q == "The Woman without a Shadow Richard Strauss"));
+        assert!(queries.iter().any(|q| q == "Richard Strauss Op. 65"));
+        assert!(queries
+            .iter()
+            .any(|q| q == "Die Frau ohne Schatten Richard Strauss"));
+
+        // Match via MediaWiki redirecttitle even when the search snippet doesn't repeat "opera".
+        let redirect_hits = vec![WikiSearchHit {
+            title: "Die Frau ohne Schatten".to_string(),
+            snippet: "Richard Strauss completed the score in 1917 with libretto by Hugo von Hofmannsthal.".to_string(),
+            redirecttitle: Some("The Woman Without a Shadow".to_string()),
+        }];
+        assert_eq!(
+            select_best_wikipedia_hit(&redirect_hits, &req).as_deref(),
+            Some("Die Frau ohne Schatten")
+        );
+
+        // Match via album-extracted original-language title even without redirecttitle.
+        let album_hits = vec![WikiSearchHit {
+            title: "Die Frau ohne Schatten".to_string(),
+            snippet: "Composed by Richard Strauss, Op. 65, premiered in Vienna in 1919.".to_string(),
+            redirecttitle: None,
+        }];
+        assert_eq!(
+            select_best_wikipedia_hit(&album_hits, &req).as_deref(),
+            Some("Die Frau ohne Schatten")
+        );
+
+        // Post-fetch validation accepts Richard Strauss's opera and rejects Johann Strauss II Op. 65.
+        assert!(is_valid_composition_article(
+            &req,
+            "Die Frau ohne Schatten",
+            Some("1919 opera by Richard Strauss"),
+            "Die Frau ohne Schatten (The Woman without a Shadow), Op. 65, is an opera in three acts by Richard Strauss."
+        ));
+        assert!(!is_valid_composition_article(
+            &req,
+            "Fantasiebilder",
+            Some("Waltz by Johann Strauss II"),
+            "Fantasiebilder, Op. 65, is a waltz composed by Johann Strauss II in 1849."
+        ));
+        // Unrelated non-Strauss work with matching English title is rejected.
+        assert!(!is_valid_composition_article(
+            &req,
+            "The Woman Without a Shadow",
+            Some("1990 novel"),
+            "The Woman Without a Shadow is a novel written by an unrelated author."
+        ));
+
+        // MusicBrainz alias matching prefers Richard Strauss's parent opera over sub-works and Johann Strauss II.
+        let mb_hits = vec![
+            MbWorkSearchHit {
+                id: "johann-op65".to_string(),
+                title: "Fantasiebilder, op. 65".to_string(),
+                score: 95,
+                aliases: Vec::new(),
+                relations: vec![MbRelation {
+                    rel_type: Some("composer".to_string()),
+                    direction: None,
+                    url: None,
+                    artist: Some(MbRelatedArtist {
+                        name: "Johann Strauss II".to_string(),
+                    }),
+                    work: None,
+                }],
+            },
+            MbWorkSearchHit {
+                id: "subwork-act2".to_string(),
+                title: "Die Frau ohne Schatten, op. 65: Act II".to_string(),
+                score: 90,
+                aliases: vec![MbWorkAlias {
+                    name: "The Woman Without a Shadow".to_string(),
+                }],
+                relations: vec![MbRelation {
+                    rel_type: Some("composer".to_string()),
+                    direction: None,
+                    url: None,
+                    artist: Some(MbRelatedArtist {
+                        name: "Richard Strauss".to_string(),
+                    }),
+                    work: None,
+                }],
+            },
+            MbWorkSearchHit {
+                id: "parent-opera".to_string(),
+                title: "Die Frau ohne Schatten, op. 65".to_string(),
+                score: 90,
+                aliases: vec![MbWorkAlias {
+                    name: "The Woman Without a Shadow".to_string(),
+                }],
+                relations: vec![MbRelation {
+                    rel_type: Some("composer".to_string()),
+                    direction: None,
+                    url: None,
+                    artist: Some(MbRelatedArtist {
+                        name: "Richard Strauss".to_string(),
+                    }),
+                    work: None,
+                }],
+            },
+        ];
+        let picked = select_best_mb_work(
+            &mb_hits,
+            &cleaned,
+            "The Woman without a Shadow",
+            &[
+                "Die Frau ohne Schatten".to_string(),
+                "The Woman without a Shadow".to_string(),
+            ],
+            Some("Op. 65"),
+            req.composer.as_deref(),
+        )
+        .expect("should select parent opera");
+        assert_eq!(picked.id, "parent-opera");
+
+        // When only Johann Strauss II is returned, select_best_mb_work returns None so fallback queries run.
+        assert!(select_best_mb_work(
+            &mb_hits[..1],
+            &cleaned,
+            "The Woman without a Shadow",
+            &["Die Frau ohne Schatten".to_string()],
+            Some("Op. 65"),
+            req.composer.as_deref(),
+        )
+        .is_none());
+
+        // Parent work relation extraction for MusicBrainz sub-works.
+        let subwork_rels = vec![MbRelation {
+            rel_type: Some("parts".to_string()),
+            direction: Some("backward".to_string()),
+            url: None,
+            artist: None,
+            work: Some(MbRelatedWork {
+                id: "parent-opera".to_string(),
+            }),
+        }];
+        assert_eq!(extract_parent_work_id(&subwork_rels), Some("parent-opera"));
+    }
+
+    #[test]
+    fn dual_catalog_and_transliterated_composer_resolve_manfred_symphony() {
+        let req = ContextLookupRequest {
+            kind: ContextEntityKind::Composition,
+            title: "Manfred Symphony, Op. 58, TH 28: IV. Allegro con fuoco".to_string(),
+            composer: Some("Pyotr Illitch Tchaïkovski".to_string()),
+            catalog: Some("Op. 58".to_string()),
+            movement: None,
+            album: Some("Tchaikovsky: Manfred Symphony".to_string()),
+            musicbrainz_id: None,
+            force_refresh: false,
+            source_mode: ContextSourceMode::Wiki,
+            cache_only: false,
+        };
+
+        let cleaned = clean_composition_title_with_composer(&req.title, Some("Tchaïkovski"));
+        assert_eq!(cleaned, "Manfred Symphony, Op. 58, TH 28");
+        assert_eq!(strip_trailing_catalog_numbers(&cleaned), "Manfred Symphony");
+        assert_eq!(canonicalize_composer_surname("Tchaïkovski"), "Tchaikovsky");
+        assert_eq!(
+            canonicalize_composer_surname("Chostakovitch"),
+            "Shostakovich"
+        );
+        assert_eq!(canonicalize_composer_surname("Schönberg"), "Schoenberg");
+        assert_eq!(
+            canonicalize_composer_surname("Rimski-Korsakow"),
+            "Rimsky-Korsakov"
+        );
+        assert_eq!(
+            extract_album_work_candidates(req.album.as_deref(), req.composer.as_deref()),
+            vec!["Manfred Symphony".to_string()]
+        );
+
+        let queries = build_wikipedia_search_queries(&req);
+        assert!(queries.iter().any(|q| q == "Manfred Symphony Tchaikovsky"));
+        assert!(queries.iter().any(|q| q == "Tchaikovsky Op. 58"));
+        assert!(queries.iter().all(|q| !q.contains("Tchaïkovski")));
+
+        // Wikipedia search hit & post-fetch validation match "Tchaikovsky" against "Tchaïkovski".
+        let hits = vec![
+            WikiSearchHit {
+                title: "Manfred".to_string(),
+                snippet: "Manfred is a closet drama written in 1816–1817 by Lord Byron.".to_string(),
+                redirecttitle: None,
+            },
+            WikiSearchHit {
+                title: "Manfred Symphony".to_string(),
+                snippet: "The Manfred Symphony in B minor, Op. 58, is a programmatic symphony composed by Pyotr Ilyich Tchaikovsky.".to_string(),
+                redirecttitle: None,
+            },
+        ];
+        assert_eq!(
+            select_best_wikipedia_hit(&hits, &req).as_deref(),
+            Some("Manfred Symphony")
+        );
+        assert!(is_valid_composition_article(
+            &req,
+            "Manfred Symphony",
+            Some("Programmatic symphony by Pyotr Ilyich Tchaikovsky"),
+            "The Manfred Symphony in B minor, Op. 58, is a programmatic symphony composed by Pyotr Ilyich Tchaikovsky in 1885."
+        ));
+        assert!(is_valid_composition_article(
+            &req,
+            "Manfred Symphony (Tchaikovsky)",
+            Some("Symphony by Pyotr Ilyich Tchaikovsky"),
+            "The Manfred Symphony, Op. 58, was composed by Pyotr Ilyich Tchaikovsky."
+        ));
+        assert!(!is_valid_composition_article(
+            &req,
+            "Manfred",
+            Some("1817 dramatic poem by Lord Byron"),
+            "Manfred is a closet drama written in 1816–1817 by Lord Byron."
+        ));
+
+        // Composer bio matching handles French patronymic + surname transliteration.
+        assert!(is_artist_name_compatible(
+            "Pyotr Illitch Tchaïkovski",
+            "Pyotr Ilyich Tchaikovsky",
+            ContextEntityKind::Composer
+        ));
+    }
+
+    #[test]
+    fn negative_cache_entries_from_older_version_are_revalidated_while_found_v2_stays_valid() {
+        let base = ContextNotesResponse {
+            cache_key: "composition:tchaikovski:op-58:manfred".to_string(),
+            kind: ContextEntityKind::Composition,
+            found: false,
+            title: "Manfred Symphony".to_string(),
+            subtitle: None,
+            summary: None,
+            sections: Vec::new(),
+            thumbnail_url: None,
+            facts: Vec::new(),
+            source_label: "Wikipedia / MusicBrainz".to_string(),
+            links: Vec::new(),
+            fetched_at: Utc::now().to_rfc3339(),
+            from_cache: true,
+            is_ai_generated: false,
+            model_id: None,
+            cache_version: 2,
+        };
+        assert!(!has_current_wiki_payload(&base));
+
+        let current_not_found = ContextNotesResponse {
+            cache_version: CONTEXT_CACHE_VERSION,
+            ..base.clone()
+        };
+        assert!(has_current_wiki_payload(&current_not_found));
+
+        let found_v2 = ContextNotesResponse {
+            found: true,
+            summary: Some("Found summary".to_string()),
+            source_label: "Wikipedia".to_string(),
+            cache_version: 2,
+            ..base
+        };
+        assert!(has_current_wiki_payload(&found_v2));
     }
 }
