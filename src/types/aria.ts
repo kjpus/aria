@@ -17,6 +17,7 @@ export type PlaybackPreferences = {
   outputDeviceId: string | null;
   exclusiveMode: boolean;
   volume: number;
+  deviceVolumes: Record<string, number>;
 };
 
 export type LibraryRootMode = 'localScan' | 'portableIndex';
@@ -163,6 +164,8 @@ export type ContextLookupRequest = {
   forceRefresh?: boolean;
   sourceMode?: ContextSourceMode;
   cacheOnly?: boolean;
+  aiDepth?: AiAnalysisDepth | null;
+  aiCustomPrompt?: string | null;
 };
 
 export type ContextFact = {
@@ -204,6 +207,7 @@ export type ContextNotesResponse = {
 export type AiNotesProvider = 'gemini';
 export type AiNotesMode = 'off' | 'fallback' | 'prefer_ai';
 export type AiNotesTrigger = 'on_demand' | 'auto';
+export type AiAnalysisDepth = 'concise' | 'detailed' | 'in_depth';
 
 export type AiNotesSettings = {
   mode: AiNotesMode;
@@ -211,6 +215,7 @@ export type AiNotesSettings = {
   provider: AiNotesProvider;
   model: string;
   apiBaseUrl: string;
+  detailLevel: AiAnalysisDepth;
   maxOutputTokens: number;
   temperature: number;
   disableThinking: boolean;

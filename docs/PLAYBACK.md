@@ -32,4 +32,5 @@ Implemented in `crates/playback/src/resample.rs` using `rubato::FftFixedIn`:
 - **`previous_track()`:** Restarts the current track if playback position is `>= 3,000 ms`; otherwise steps to the previous queue item.
 - **`restore_queue_order()` (disabling shuffle):** Preserves the already-played prefix without duplicating tracks in the remaining tail and discards stale pre-warmed decoders.
 - **Remote tracks in queue:** `replace_queue` skips unavailable leading `remote://` tracks rather than attempting to decode an unresolved URI.
+- **Per-device in-app volume memory:** `PlaybackPreferences.device_volumes` persists Aria's software attenuation level separately per resolved output device (without touching system-wide volume). Switching output devices manually, via unplug/hotplug fallback, or via desktop OS default device changes saves the outgoing device's volume and restores the incoming device's saved volume (preserving the current level when encountering a new device for the first time).
 - **Shutdown safety:** `PlaybackService::shutdown()` is idempotent and safe whether invoked from inside or outside a Tokio runtime.

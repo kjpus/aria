@@ -440,7 +440,11 @@ export function PlayerBar({
 
       <div className="player-bar__facts">
         {!isMobileOrTablet ? (
-          <label className="player-bar__volume" htmlFor="player-volume-range">
+          <label
+            className="player-bar__volume"
+            htmlFor="player-volume-range"
+            title={`In-app volume for ${outputDeviceName} (remembered per output device)`}
+          >
             <VolumeIcon muted={draftVolumePercent === 0} />
             <input
               aria-label="Playback volume"

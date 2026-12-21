@@ -48,6 +48,9 @@ type LibraryPaneProps = {
   ) => void | Promise<void>;
   onRandomPlayTracks?: (tracks: ScannedTrack[]) => void | Promise<void>;
   onGoToDirectory: (albumIds: string[]) => void | Promise<void>;
+  onRescanAlbums?: (albumIds: string[]) => void | Promise<void>;
+  isRescanningAlbums?: boolean;
+  artRefreshVersion?: number;
   onUploadAlbum?: (albumTitle: string, albumId?: string) => void;
   onRefreshRemote?: () => void;
   isSyncingRemote?: boolean;
@@ -84,6 +87,9 @@ export function LibraryPane({
   onAddTracksToPlaylist,
   onRandomPlayTracks,
   onGoToDirectory,
+  onRescanAlbums,
+  isRescanningAlbums = false,
+  artRefreshVersion = 0,
   onUploadAlbum,
   onRefreshRemote,
   isSyncingRemote,
@@ -442,6 +448,21 @@ export function LibraryPane({
     onOpenAlbum(albumId);
   }
 
+  const rescanLocalAlbumCount = useMemo(() => {
+    if (!contextMenu) {
+      return 0;
+    }
+
+    let count = 0;
+    for (const albumId of contextMenu.albumIds) {
+      const albumTracks = tracksByAlbumId.get(albumId) ?? [];
+      if (albumTracks.some((track) => !track.path.startsWith('remote://'))) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [contextMenu, tracksByAlbumId]);
+
   function openContextMenu(
     event: ReactMouseEvent<HTMLElement>,
     albumId: string,
@@ -454,7 +475,7 @@ export function LibraryPane({
     }
     setContextMenu({
       albumIds,
-      ...resolveContextMenuPlacement(event.clientX, event.clientY, 240, 260),
+      ...resolveContextMenuPlacement(event.clientX, event.clientY, 240, 300),
       anchorX: event.clientX,
       anchorY: event.clientY,
     });
@@ -662,7 +683,11 @@ export function LibraryPane({
             </div>
           ) : (
             filteredAlbums.map((album) => {
-              const art = toLocalImageSrc(album.artPath);
+              const baseArt = toLocalImageSrc(album.artPath);
+              const art =
+                baseArt && artRefreshVersion > 0
+                  ? `${baseArt}?v=${artRefreshVersion}`
+                  : baseArt;
               const selected = selectedAlbumSet.has(album.id);
 
               return (
@@ -768,6 +793,19 @@ export function LibraryPane({
                 >
                   Add to playlist...
                 </button>
+                {onRescanAlbums && rescanLocalAlbumCount > 0 ? (
+                  <button
+                    disabled={isRescanningAlbums}
+                    onClick={() => void runContextAction(onRescanAlbums)}
+                    type="button"
+                  >
+                    {isRescanningAlbums
+                      ? 'Rescanning tags...'
+                      : rescanLocalAlbumCount > 1
+                        ? `Rescan / import tags (${rescanLocalAlbumCount} albums)`
+                        : 'Rescan / import tags'}
+                  </button>
+                ) : null}
                 <button
                   onClick={() => void runContextAction(onGoToDirectory)}
                   type="button"

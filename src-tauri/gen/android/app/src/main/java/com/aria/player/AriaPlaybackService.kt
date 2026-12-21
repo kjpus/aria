@@ -394,7 +394,12 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
     }
 
     private fun activeRow1Title(carMode: Boolean): String =
-        if (carMode && currentMovementTitle.isNotBlank()) currentMovementTitle else currentTitle
+        AutoTitleFormatter.resolveRow1AndRow2(
+            currentWorkTitle,
+            currentMovementTitle,
+            currentTitle,
+            carMode
+        ).row1
 
     private val titleScrollRunnable = object : Runnable {
         override fun run() {
@@ -1510,15 +1515,20 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         if (carMode && pendingFormattedTitle != null) {
             return
         }
-        val row1Title = activeRow1Title(carMode)
+        val rows = AutoTitleFormatter.resolveRow1AndRow2(
+            currentWorkTitle,
+            currentMovementTitle,
+            currentTitle,
+            carMode
+        )
         val displayTitle = AutoTitleFormatter.formatTitleAtOffset(
-            row1Title,
+            rows.row1,
             titleScrollOffset,
             carMode,
             isTitleScrollEnabled
         )
         val displaySubtitle = AutoTitleFormatter.formatSubtitle(
-            currentWorkTitle,
+            rows.row2,
             currentRow3Credits,
             currentArtist,
             carMode

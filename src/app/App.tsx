@@ -256,7 +256,7 @@ export function App() {
   const [isSyncingRemote, setIsSyncingRemote] = useState(false);
   const [activeSyncProgress, setActiveSyncProgress] = useState<RemoteSyncProgressEvent | null>(null);
   const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(null);
-  const [rescanningAlbumTitle, setRescanningAlbumTitle] = useState<string | null>(null);
+  const [rescanningLabel, setRescanningLabel] = useState<string | null>(null);
   const [rescanStatusMessage, setRescanStatusMessage] = useState<string | null>(null);
   const [artRefreshVersion, setArtRefreshVersion] = useState(0);
   const [exportingRootPath, setExportingRootPath] = useState<string | null>(null);
@@ -853,29 +853,59 @@ export function App() {
     }
   }
 
-  async function handleRescanAlbum(albumId: string) {
-    if (!bootstrap || bootstrap.library.isScanning || rescanningAlbumTitle) {
+  async function handleRescanAlbums(albumIds: string[]) {
+    if (!bootstrap || bootstrap.library.isScanning || rescanningLabel) {
       return;
     }
 
-    const albumTracksToRescan = tracksForAlbum(visibleTracks, albumId).filter(
-      (track) => !track.path.startsWith('remote://'),
-    );
-    if (albumTracksToRescan.length === 0) {
+    const uniqueAlbumIds = Array.from(new Set(albumIds));
+    const localAlbumIds: string[] = [];
+    const trackPathSet = new Set<string>();
+    const trackPaths: string[] = [];
+    let selectedPrimaryTrackPath: string | null = null;
+    let firstPrimaryTrackPath: string | null = null;
+
+    for (const albumId of uniqueAlbumIds) {
+      const localTracks = tracksForAlbum(visibleTracks, albumId).filter(
+        (track) => !track.path.startsWith('remote://'),
+      );
+      if (localTracks.length === 0) {
+        continue;
+      }
+
+      localAlbumIds.push(albumId);
+      if (firstPrimaryTrackPath === null) {
+        firstPrimaryTrackPath = localTracks[0].path;
+      }
+      if (albumId === selectedAlbumId && selectedPrimaryTrackPath === null) {
+        selectedPrimaryTrackPath = localTracks[0].path;
+      }
+
+      for (const track of localTracks) {
+        if (!trackPathSet.has(track.path)) {
+          trackPathSet.add(track.path);
+          trackPaths.push(track.path);
+        }
+      }
+    }
+
+    if (trackPaths.length === 0) {
       return;
     }
 
-    const albumTitle =
-      albumCards.find((album) => album.id === albumId)?.title ?? 'album';
-    const trackPaths = albumTracksToRescan.map((track) => track.path);
-    const primaryTrackPath = trackPaths[0];
+    const singleAlbumTitle =
+      localAlbumIds.length === 1
+        ? albumCards.find((album) => album.id === localAlbumIds[0])?.title ?? 'album'
+        : null;
+    const label =
+      singleAlbumTitle ?? `${localAlbumIds.length} albums`;
 
     if (rescanStatusTimerRef.current !== null) {
       window.clearTimeout(rescanStatusTimerRef.current);
       rescanStatusTimerRef.current = null;
     }
 
-    setRescanningAlbumTitle(albumTitle);
+    setRescanningLabel(label);
     setRescanStatusMessage(null);
     setError(null);
 
@@ -884,22 +914,34 @@ export function App() {
       setBootstrap((current) => (current ? { ...current, library } : current));
       setArtRefreshVersion((current) => current + 1);
 
-      const refreshedPrimaryTrack = library.tracks.find(
-        (track) => track.path === primaryTrackPath,
-      );
-      if (refreshedPrimaryTrack) {
-        const nextAlbumId = albumIdForTrack(refreshedPrimaryTrack);
-        if (nextAlbumId !== albumId) {
-          setSelectedAlbumId(nextAlbumId);
+      if (selectedPrimaryTrackPath && selectedAlbumId) {
+        const refreshedSelectedTrack = library.tracks.find(
+          (track) => track.path === selectedPrimaryTrackPath,
+        );
+        if (refreshedSelectedTrack) {
+          const nextAlbumId = albumIdForTrack(refreshedSelectedTrack);
+          if (nextAlbumId !== selectedAlbumId) {
+            setSelectedAlbumId(nextAlbumId);
+          }
         }
       }
 
-      const refreshedTitle =
-        refreshedPrimaryTrack?.mappedFields.album?.[0] || albumTitle;
       const count = trackPaths.length;
-      setRescanStatusMessage(
-        `Rescanned tags for "${refreshedTitle}" (${count} ${count === 1 ? 'track' : 'tracks'}).`,
-      );
+      if (singleAlbumTitle !== null) {
+        const refreshedPrimaryTrack = firstPrimaryTrackPath
+          ? library.tracks.find((track) => track.path === firstPrimaryTrackPath)
+          : undefined;
+        const refreshedTitle =
+          refreshedPrimaryTrack?.mappedFields.album?.[0] || singleAlbumTitle;
+        setRescanStatusMessage(
+          `Rescanned tags for "${refreshedTitle}" (${count} ${count === 1 ? 'track' : 'tracks'}).`,
+        );
+      } else {
+        setRescanStatusMessage(
+          `Rescanned tags for ${localAlbumIds.length} albums (${count} ${count === 1 ? 'track' : 'tracks'}).`,
+        );
+      }
+
       rescanStatusTimerRef.current = window.setTimeout(() => {
         setRescanStatusMessage(null);
         rescanStatusTimerRef.current = null;
@@ -907,8 +949,12 @@ export function App() {
     } catch (reason) {
       setError(String(reason));
     } finally {
-      setRescanningAlbumTitle(null);
+      setRescanningLabel(null);
     }
+  }
+
+  function handleRescanAlbum(albumId: string) {
+    return handleRescanAlbums([albumId]);
   }
 
   async function handleRefreshFromRemote() {
@@ -2191,13 +2237,13 @@ export function App() {
                     })()}
                   </span>
                 </div>
-              ) : rescanningAlbumTitle ? (
+              ) : rescanningLabel ? (
                 <div
                   className="device-chip workspace__status-chip workspace__status-chip--active"
-                  title={`Rescanning tags for ${rescanningAlbumTitle}`}
+                  title={`Rescanning tags for ${rescanningLabel}`}
                 >
                   <RefreshIcon className="aria-spinning" />
-                  <span>Rescanning tags: {rescanningAlbumTitle}...</span>
+                  <span>Rescanning tags: {rescanningLabel}...</span>
                 </div>
               ) : uploadStatusMessage ? (
                 <div
@@ -2224,8 +2270,12 @@ export function App() {
           <section className="workspace__content">
             {activePane === 'library' ? (
               <LibraryPane
+                artRefreshVersion={artRefreshVersion}
                 filter={libraryFilter}
                 gridSize={uiPrefs.gridSize}
+                isRescanningAlbums={
+                  Boolean(rescanningLabel) || bootstrap.library.isScanning
+                }
                 isSyncingRemote={isSyncingRemote}
                 onAddToPlaylist={handleAddAlbumsToPlaylist}
                 onAddToQueue={handleAddAlbumsToQueue}
@@ -2241,6 +2291,7 @@ export function App() {
                 onRefreshRemote={handleRefreshFromRemote}
                 onReplaceQueue={(albumIds) =>
                   handleReplaceQueueForAlbums(albumIds, false)}
+                onRescanAlbums={handleRescanAlbums}
                 onSortByChange={setLibrarySortBy}
                 onUploadAlbum={(albumTitle, albumId) => {
                   setUploadAlbumTitle(albumTitle);
@@ -2257,7 +2308,7 @@ export function App() {
               <AlbumPane
                 artRefreshVersion={artRefreshVersion}
                 isRescanningAlbum={
-                  Boolean(rescanningAlbumTitle) || bootstrap.library.isScanning
+                  Boolean(rescanningLabel) || bootstrap.library.isScanning
                 }
                 mappings={bootstrap.library.fieldMappings}
                 onAddAlbumToPlaylist={handleAddAlbumToPlaylist}

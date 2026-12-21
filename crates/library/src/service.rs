@@ -2966,6 +2966,7 @@ fn picture_extension(picture: &Picture, image_bytes: &[u8]) -> Option<&'static s
         Some(MimeType::Tiff) => Some("tif"),
         Some(MimeType::Bmp) => Some("bmp"),
         Some(MimeType::Gif) => Some("gif"),
+        Some(MimeType::Unknown(mime)) if mime.eq_ignore_ascii_case("image/webp") => Some("webp"),
         Some(MimeType::Unknown(_)) | None | Some(_) => guess_image_extension(image_bytes),
     }
 }
@@ -2975,6 +2976,11 @@ fn guess_image_extension(image_bytes: &[u8]) -> Option<&'static str> {
         Some("jpg")
     } else if image_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
         Some("png")
+    } else if image_bytes.len() >= 12
+        && &image_bytes[0..4] == b"RIFF"
+        && &image_bytes[8..12] == b"WEBP"
+    {
+        Some("webp")
     } else if image_bytes.starts_with(b"GIF87a") || image_bytes.starts_with(b"GIF89a") {
         Some("gif")
     } else if image_bytes.starts_with(b"BM") {
@@ -2998,9 +3004,15 @@ fn find_sidecar_album_art(track_path: &Path) -> Option<PathBuf> {
         "cover.jpg",
         "folder.jpg",
         "front.jpg",
+        "cover.jpeg",
+        "folder.jpeg",
+        "front.jpeg",
         "cover.png",
         "folder.png",
         "front.png",
+        "cover.webp",
+        "folder.webp",
+        "front.webp",
     ];
 
     let mut candidates = Vec::new();
@@ -3554,6 +3566,70 @@ mod tests {
         assert_eq!(album_art, temp_root.join("cover.jpg"));
 
         std::fs::remove_dir_all(&temp_root).ok();
+    }
+
+    #[test]
+    fn embedded_flac_webp_art_is_extracted_and_cached() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after unix epoch")
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("aria-flac-webp-art-test-{unique}"));
+        let cache_root = temp_root.join("cache");
+        std::fs::create_dir_all(&temp_root).expect("temp directory should be created");
+
+        let flac_path = temp_root.join("01-trout.flac");
+        let webp_bytes = b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let embedded_pic = Picture::unchecked(webp_bytes.clone())
+            .pic_type(PictureType::CoverFront)
+            .mime_type(MimeType::Unknown("image/webp".into()))
+            .build();
+        write_minimal_flac(
+            &flac_path,
+            &[("ALBUM", "Trout Quintet")],
+            Some(embedded_pic),
+        );
+
+        let album_art = find_album_art(&flac_path, &cache_root)
+            .expect("flac fixture with embedded WebP art should resolve cover");
+
+        assert!(album_art.starts_with(&cache_root));
+        assert_eq!(
+            album_art.extension().and_then(|ext| ext.to_str()),
+            Some("webp")
+        );
+        assert_eq!(
+            std::fs::read(&album_art).expect("cached webp cover should be readable"),
+            webp_bytes
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn sidecar_webp_art_is_discovered() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock should be after unix epoch")
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("aria-sidecar-webp-test-{unique}"));
+        let cache_root = temp_root.join("cache");
+        std::fs::create_dir_all(&temp_root).expect("temp directory should be created");
+
+        let track_path = temp_root.join("track.mp3");
+        std::fs::write(&track_path, b"not audio").expect("track placeholder should be written");
+        std::fs::write(
+            temp_root.join("cover.webp"),
+            b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00",
+        )
+        .expect("webp sidecar should be written");
+
+        let album_art = find_album_art(&track_path, &cache_root)
+            .expect("expected cover.webp sidecar to be discovered");
+
+        assert_eq!(album_art, temp_root.join("cover.webp"));
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 
     #[test]

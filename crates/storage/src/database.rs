@@ -1389,7 +1389,11 @@ mod tests {
             playback: PlaybackPreferences {
                 output_device_id: Some("wasapi:test-device".into()),
                 exclusive_mode: false,
-                volume: 1.0,
+                volume: 0.45,
+                device_volumes: BTreeMap::from([
+                    ("wasapi:test-device".into(), 0.45),
+                    ("wasapi:usb-dac".into(), 1.0),
+                ]),
             },
             auto_sync_on_startup: false,
             remote_storage_only: false,
@@ -1436,6 +1440,15 @@ mod tests {
         assert_eq!(
             loaded.settings.playback.output_device_id.as_deref(),
             Some("wasapi:test-device")
+        );
+        assert!((loaded.settings.playback.volume - 0.45).abs() < f32::EPSILON);
+        assert_eq!(loaded.settings.playback.device_volumes.len(), 2);
+        assert!(
+            (loaded.settings.playback.device_volumes["wasapi:test-device"] - 0.45).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (loaded.settings.playback.device_volumes["wasapi:usb-dac"] - 1.0).abs() < f32::EPSILON
         );
         assert_eq!(loaded.library.roots.len(), 1);
         assert_eq!(loaded.library.roots[0].path, r"C:\Music\Test");
@@ -2000,6 +2013,50 @@ mod tests {
             reloaded.library.roots[1].index_updated_at.as_deref(),
             Some("2026-12-13T12:30:00Z")
         );
+
+        let _ = fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn loads_legacy_playback_preferences_without_device_volumes() {
+        let test_root = std::env::temp_dir().join(format!(
+            "aria-legacy-playback-volumes-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = test_root.join("aria.sqlite");
+        let database = AppDatabase::at(db_path).expect("database should open");
+
+        let legacy_json = r##"{
+            "theme": "dark",
+            "accentColor": "#d6b16a",
+            "trackTable": {
+                "visibleColumns": ["title"],
+                "columnWidths": {},
+                "sortKey": "title",
+                "sortDirection": "asc",
+                "secondarySort": []
+            },
+            "playback": {
+                "outputDeviceId": null,
+                "exclusiveMode": false,
+                "volume": 0.35
+            }
+        }"##;
+        let conn = database.connect().expect("connect");
+        conn.execute(
+            "insert into app_settings (setting_key, value_json) values (?1, ?2)
+             on conflict(setting_key) do update set value_json = excluded.value_json",
+            rusqlite::params![super::SETTINGS_KEY, legacy_json],
+        )
+        .expect("insert legacy settings");
+        drop(conn);
+
+        let loaded = database.load_state().expect("legacy state should load");
+        assert!((loaded.settings.playback.volume - 0.35).abs() < f32::EPSILON);
+        assert!(loaded.settings.playback.device_volumes.is_empty());
 
         let _ = fs::remove_dir_all(&test_root);
     }

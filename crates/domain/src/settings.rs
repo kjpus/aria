@@ -172,6 +172,15 @@ pub enum AiNotesTrigger {
     Auto,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AiAnalysisDepth {
+    #[default]
+    Concise,
+    Detailed,
+    InDepth,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AiNotesSettings {
@@ -185,6 +194,8 @@ pub struct AiNotesSettings {
     pub model: String,
     #[serde(default = "default_ai_api_base_url")]
     pub api_base_url: String,
+    #[serde(default)]
+    pub detail_level: AiAnalysisDepth,
     #[serde(default = "default_ai_max_output_tokens")]
     pub max_output_tokens: u32,
     #[serde(default = "default_ai_temperature")]
@@ -209,6 +220,7 @@ impl Default for AiNotesSettings {
             provider: AiNotesProvider::Gemini,
             model: default_ai_model(),
             api_base_url: default_ai_api_base_url(),
+            detail_level: AiAnalysisDepth::Concise,
             max_output_tokens: default_ai_max_output_tokens(),
             temperature: default_ai_temperature(),
             disable_thinking: default_ai_disable_thinking(),
@@ -254,6 +266,8 @@ pub struct PlaybackPreferences {
     pub exclusive_mode: bool,
     #[serde(default = "default_playback_volume")]
     pub volume: f32,
+    #[serde(default)]
+    pub device_volumes: BTreeMap<String, f32>,
 }
 
 impl Default for PlaybackPreferences {
@@ -262,6 +276,7 @@ impl Default for PlaybackPreferences {
             output_device_id: None,
             exclusive_mode: false,
             volume: default_playback_volume(),
+            device_volumes: BTreeMap::new(),
         }
     }
 }

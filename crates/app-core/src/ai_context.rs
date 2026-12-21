@@ -6,9 +6,12 @@
 //! 1. Environment variable (`ARIA_GEMINI_API_KEY`, then `GEMINI_API_KEY`)
 //! 2. Stored secret in SQLite (`app_settings` -> `ai_notes_api_key`)
 
+use std::time::Duration;
+
 use aria_domain::{
-    log_diagnostic, AiModelOption, AiNotesSettings, ContextEntityKind, ContextFact,
-    ContextLookupRequest, ContextNotesResponse, DiagnosticLogLevel, DiagnosticSubsystem,
+    log_diagnostic, AiAnalysisDepth, AiModelOption, AiNotesSettings, ContextArticleSection,
+    ContextEntityKind, ContextFact, ContextLookupRequest, ContextNotesResponse, DiagnosticLogLevel,
+    DiagnosticSubsystem,
 };
 use aria_storage::AppDatabase;
 use chrono::Utc;
@@ -22,17 +25,88 @@ const USER_AGENT: &str = "AriaClassicalPlayer/0.7.2 (https://github.com/aria-pla
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 const MIN_MAX_OUTPUT_TOKENS: u32 = 200;
-const MAX_MAX_OUTPUT_TOKENS: u32 = 1500;
-const MAX_PARAGRAPH_CHARS: usize = 900;
-const MAX_FACTS: usize = 5;
+const MAX_MAX_OUTPUT_TOKENS: u32 = 8192;
+const MAX_CUSTOM_PROMPT_CHARS: usize = 2000;
+const AI_HTTP_TIMEOUT: Duration = Duration::from_secs(90);
 
-const COMPOSITION_SYSTEM_PROMPT: &str = "\
+#[derive(Debug, Clone, Copy)]
+struct DepthSpec {
+    min_visible_tokens: u32,
+    max_paragraph_chars: usize,
+    max_facts: usize,
+    max_fact_value_chars: usize,
+    include_sections: bool,
+    max_sections: usize,
+    max_section_chars: usize,
+    label: &'static str,
+    slug: &'static str,
+}
+
+fn depth_spec(depth: AiAnalysisDepth, has_custom_prompt: bool) -> DepthSpec {
+    match depth {
+        AiAnalysisDepth::Concise => DepthSpec {
+            min_visible_tokens: 0,
+            max_paragraph_chars: if has_custom_prompt { 1400 } else { 900 },
+            max_facts: 5,
+            max_fact_value_chars: 90,
+            include_sections: false,
+            max_sections: 0,
+            max_section_chars: 0,
+            label: "Concise",
+            slug: "concise",
+        },
+        AiAnalysisDepth::Detailed => DepthSpec {
+            min_visible_tokens: 1800,
+            max_paragraph_chars: 2400,
+            max_facts: 8,
+            max_fact_value_chars: 140,
+            include_sections: true,
+            max_sections: 5,
+            max_section_chars: 3200,
+            label: "Detailed",
+            slug: "detailed",
+        },
+        AiAnalysisDepth::InDepth => DepthSpec {
+            min_visible_tokens: 3600,
+            max_paragraph_chars: 4000,
+            max_facts: 10,
+            max_fact_value_chars: 180,
+            include_sections: true,
+            max_sections: 8,
+            max_section_chars: 4800,
+            label: "In-Depth",
+            slug: "in_depth",
+        },
+    }
+}
+
+const CONCISE_SYSTEM_PROMPT: &str = "\
 You are a concise classical musicologist writing program notes for a music player. \
 Always surface four pillars clearly and accurately: (1) musical form and structure, (2) key and tonality, \
 (3) principal themes and motivic development, and (4) historical background. \
 Write in plain prose (no markdown, no bullet symbols, no headings inside field values). \
 Be strictly factual: if you are unsure of a specific year, premiere, key, or catalog number, omit it rather than guessing. \
 Keep the entire analysis tight and scannable (roughly 170 to 230 words total across formAndTonality, themes, and historicalBackground).";
+
+const DETAILED_SYSTEM_PROMPT: &str = "\
+You are a knowledgeable classical musicologist writing detailed concert program notes for a classical music player. \
+Cover four core pillars thoroughly: (1) musical form and structure, (2) key and tonality, \
+(3) principal themes and motivic development, and (4) historical background, plus structured analytical sections \
+covering a movement-by-movement guide (or structural walkthrough for single-movement works), orchestration and texture, \
+and notable listening highlights. \
+Write in clear, engaging plain prose (no markdown formatting such as **, *, or # headings inside field values; \
+you may separate paragraphs within section content using blank lines). \
+Be strictly factual: if you are unsure of a specific year, premiere, key, catalog number, or movement marking, omit it rather than guessing. \
+Aim for roughly 500 to 750 words total across all fields and sections.";
+
+const IN_DEPTH_SYSTEM_PROMPT: &str = "\
+You are a senior classical musicologist writing an in-depth analytical essay for an attentive classical listener. \
+Provide rigorous, substantive coverage of formal architecture, tonal and harmonic language, thematic and motivic craft, \
+orchestration and counterpoint, historical context, and performance or interpretive considerations. \
+Write in clear, polished plain prose (no markdown formatting such as **, *, or # headings inside field values; \
+separate paragraphs within section content using blank lines). \
+Be strictly factual: never invent catalog numbers, premiere dates, keys, or movement markings—omit uncertain specifics rather than guessing. \
+Aim for roughly 950 to 1,400 words total across all fields and sections.";
 
 pub fn detect_env_gemini_api_key() -> Option<(String, &'static str)> {
     for var_name in ["ARIA_GEMINI_API_KEY", "GEMINI_API_KEY"] {
@@ -71,7 +145,7 @@ pub fn sanitize_ai_notes_settings(settings: &mut AiNotesSettings) {
         settings.temperature = settings.temperature.clamp(0.0, 1.0);
     }
 
-    settings.custom_prompt = truncate_chars(settings.custom_prompt.trim(), 500);
+    settings.custom_prompt = truncate_chars(settings.custom_prompt.trim(), MAX_CUSTOM_PROMPT_CHARS);
 }
 
 pub fn hydrate_ai_notes_settings(database: &AppDatabase, settings: &mut AiNotesSettings) {
@@ -102,19 +176,96 @@ pub fn resolve_gemini_api_key(
     None
 }
 
+pub fn resolve_effective_depth(
+    request: &ContextLookupRequest,
+    settings: &AiNotesSettings,
+) -> AiAnalysisDepth {
+    request.ai_depth.unwrap_or(settings.detail_level)
+}
+
+pub fn resolve_effective_custom_prompt(
+    request: &ContextLookupRequest,
+    settings: &AiNotesSettings,
+) -> String {
+    let raw = match request.ai_custom_prompt.as_deref() {
+        Some(override_prompt) => override_prompt,
+        None => settings.custom_prompt.as_str(),
+    };
+    truncate_chars(raw.trim(), MAX_CUSTOM_PROMPT_CHARS)
+}
+
+fn fnv1a_prompt_hash(prompt: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut prev_ws = false;
+    for ch in prompt.trim().chars().flat_map(char::to_lowercase) {
+        if ch.is_whitespace() {
+            if prev_ws {
+                continue;
+            }
+            prev_ws = true;
+            hash ^= b' ' as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        } else {
+            prev_ws = false;
+            let mut buf = [0u8; 4];
+            for byte in ch.encode_utf8(&mut buf).as_bytes() {
+                hash ^= *byte as u64;
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    hash
+}
+
 /// Work-level cache key so all movements of a symphony or suite share one cached AI note.
-pub fn build_ai_composition_cache_key(request: &ContextLookupRequest) -> String {
+/// Concise notes without a custom prompt preserve the legacy key format so existing caches stay valid.
+pub fn build_ai_composition_cache_key_for(
+    request: &ContextLookupRequest,
+    depth: AiAnalysisDepth,
+    custom_prompt: &str,
+) -> String {
     let composer = request.composer.as_deref().unwrap_or_default();
     let composer_surname = extract_surname(composer);
     let cleaned =
         clean_composition_title_with_composer(&request.title, composer_surname.as_deref());
     let catalog = request.catalog.as_deref().unwrap_or_default();
-    format!(
-        "ai:composition:{}:{}:{}",
+    let base = format!(
+        "{}:{}:{}",
         fold_key(composer),
         fold_key(catalog),
         fold_key(&cleaned)
+    );
+    let prompt_trimmed = custom_prompt.trim();
+    if depth == AiAnalysisDepth::Concise && prompt_trimmed.is_empty() {
+        return format!("ai:composition:{base}");
+    }
+    let slug = depth_spec(depth, !prompt_trimmed.is_empty()).slug;
+    if prompt_trimmed.is_empty() {
+        format!("ai:composition:{slug}:{base}")
+    } else {
+        let prompt_hash = fnv1a_prompt_hash(prompt_trimmed) & 0xffff_ffff_ffff;
+        format!("ai:composition:{slug}:p{prompt_hash:012x}:{base}")
+    }
+}
+
+#[cfg(test)]
+fn build_ai_composition_cache_key(request: &ContextLookupRequest) -> String {
+    build_ai_composition_cache_key_for(
+        request,
+        request.ai_depth.unwrap_or(AiAnalysisDepth::Concise),
+        request.ai_custom_prompt.as_deref().unwrap_or(""),
     )
+}
+
+fn format_ai_source_label(model: &str, depth: AiAnalysisDepth, has_custom_prompt: bool) -> String {
+    let mut parts = vec![format!("Gemini ({model})")];
+    if depth != AiAnalysisDepth::Concise {
+        parts.push(depth_spec(depth, has_custom_prompt).label.to_string());
+    }
+    if has_custom_prompt {
+        parts.push("Custom prompt".to_string());
+    }
+    parts.join(" • ")
 }
 
 pub async fn fetch_ai_composition_notes(
@@ -132,7 +283,17 @@ pub async fn fetch_ai_composition_notes(
         return Err("Composition lookup requires a non-empty title.".to_string());
     }
 
-    let cache_key = build_ai_composition_cache_key(request);
+    let mut effective = ai_settings.clone();
+    sanitize_ai_notes_settings(&mut effective);
+
+    let effective_depth = resolve_effective_depth(request, &effective);
+    let effective_custom_prompt = resolve_effective_custom_prompt(request, &effective);
+    let has_custom_prompt = !effective_custom_prompt.is_empty();
+    let spec = depth_spec(effective_depth, has_custom_prompt);
+    let source_label = format_ai_source_label(&effective.model, effective_depth, has_custom_prompt);
+
+    let cache_key =
+        build_ai_composition_cache_key_for(request, effective_depth, &effective_custom_prompt);
 
     if !request.force_refresh {
         let db = database.clone();
@@ -160,18 +321,15 @@ pub async fn fetch_ai_composition_notes(
             sections: Vec::new(),
             thumbnail_url: None,
             facts: Vec::new(),
-            source_label: format!("Gemini ({})", ai_settings.model),
+            source_label,
             links: Vec::new(),
             fetched_at: Utc::now().to_rfc3339(),
             from_cache: false,
             is_ai_generated: true,
-            model_id: Some(ai_settings.model.clone()),
+            model_id: Some(effective.model),
             cache_version: 0,
         });
     }
-
-    let mut effective = ai_settings.clone();
-    sanitize_ai_notes_settings(&mut effective);
 
     let db_for_key = database.clone();
     let Some((api_key, key_source)) =
@@ -190,15 +348,20 @@ pub async fn fetch_ai_composition_notes(
     let cleaned_work =
         clean_composition_title_with_composer(&request.title, composer_surname.as_deref());
 
-    let user_prompt = build_composition_user_prompt(request, &cleaned_work);
-    let system_prompt = build_composition_system_prompt(&effective);
+    let user_prompt = build_composition_user_prompt(request, &cleaned_work, effective_depth);
+    let system_prompt = build_composition_system_prompt(effective_depth, &effective_custom_prompt);
+
+    let requested_visible_tokens = effective
+        .max_output_tokens
+        .max(spec.min_visible_tokens)
+        .min(MAX_MAX_OUTPUT_TOKENS);
 
     log_diagnostic(
         DiagnosticSubsystem::General,
         DiagnosticLogLevel::Info,
         format!(
-            "Generating AI composition notes for '{}' with model '{}' ({key_source})",
-            cleaned_work, effective.model
+            "Generating {} AI composition notes for '{}' with model '{}' ({key_source}, visibleTokenTarget={requested_visible_tokens})",
+            spec.label, cleaned_work, effective.model
         ),
         None,
     );
@@ -207,13 +370,17 @@ pub async fn fetch_ai_composition_notes(
         client,
         &effective,
         &api_key,
-        &system_prompt,
-        &user_prompt,
-        true,
+        &GeminiGenerateRequest {
+            system_prompt: &system_prompt,
+            user_prompt: &user_prompt,
+            structured_json: true,
+            include_sections: spec.include_sections,
+            requested_visible_tokens,
+        },
     )
     .await?;
 
-    let parsed = parse_structured_composition_note(&raw_text, &cleaned_work)?;
+    let parsed = parse_structured_composition_note(&raw_text, &cleaned_work, spec)?;
 
     let mut summary_parts = Vec::new();
     if !parsed.form_and_tonality.is_empty() {
@@ -240,14 +407,14 @@ pub async fn fetch_ai_composition_notes(
     let response = ContextNotesResponse {
         cache_key: cache_key.clone(),
         kind: ContextEntityKind::Composition,
-        found: summary.is_some() || !parsed.facts.is_empty(),
+        found: summary.is_some() || !parsed.facts.is_empty() || !parsed.sections.is_empty(),
         title: parsed.title,
         subtitle: parsed.subtitle,
         summary,
-        sections: Vec::new(),
+        sections: parsed.sections,
         thumbnail_url: None,
         facts: parsed.facts,
-        source_label: format!("Gemini ({})", effective.model),
+        source_label,
         links: Vec::new(),
         fetched_at: Utc::now().to_rfc3339(),
         from_cache: false,
@@ -346,9 +513,13 @@ pub async fn test_gemini_connection(
         client,
         &effective,
         &api_key,
-        "Reply briefly with OK.",
-        "Respond with OK.",
-        false,
+        &GeminiGenerateRequest {
+            system_prompt: "Reply briefly with OK.",
+            user_prompt: "Respond with OK.",
+            structured_json: false,
+            include_sections: false,
+            requested_visible_tokens: 128,
+        },
     )
     .await?;
 
@@ -363,7 +534,29 @@ pub async fn test_gemini_connection(
 enum GeminiThinkingMode {
     None,
     LevelMinimal,
+    LevelLow,
     BudgetZero,
+    BudgetMinimal,
+}
+
+fn is_thinking_required_level_model(lower: &str) -> bool {
+    lower.starts_with("gemini-4")
+        || lower.contains("hydrogen")
+        || lower.contains("carbon")
+        || lower.contains("neon")
+        || lower.contains("helium")
+        || (lower.starts_with("gemini-3") && lower.contains("pro"))
+}
+
+fn is_likely_thinking_model(lower: &str) -> bool {
+    lower.starts_with("gemini-2.5")
+        || lower.starts_with("gemini-3")
+        || lower.starts_with("gemini-4")
+        || lower.contains("hydrogen")
+        || lower.contains("carbon")
+        || lower.contains("neon")
+        || lower.contains("helium")
+        || lower.contains("thinking")
 }
 
 fn thinking_attempt_sequence(model: &str, disable_thinking: bool) -> Vec<GeminiThinkingMode> {
@@ -371,24 +564,64 @@ fn thinking_attempt_sequence(model: &str, disable_thinking: bool) -> Vec<GeminiT
         return vec![GeminiThinkingMode::None];
     }
     let lower = model.to_lowercase();
-    if lower.starts_with("gemini-2.") || lower.starts_with("gemini-2-") {
+    if lower.starts_with("gemini-2.5-pro") {
+        vec![GeminiThinkingMode::BudgetMinimal, GeminiThinkingMode::None]
+    } else if lower.starts_with("gemini-2.5") {
+        vec![
+            GeminiThinkingMode::BudgetZero,
+            GeminiThinkingMode::BudgetMinimal,
+            GeminiThinkingMode::None,
+        ]
+    } else if lower.starts_with("gemini-2.") || lower.starts_with("gemini-2-") {
         vec![GeminiThinkingMode::BudgetZero, GeminiThinkingMode::None]
+    } else if is_thinking_required_level_model(&lower) {
+        vec![GeminiThinkingMode::LevelLow, GeminiThinkingMode::None]
     } else {
         vec![
             GeminiThinkingMode::LevelMinimal,
+            GeminiThinkingMode::LevelLow,
             GeminiThinkingMode::BudgetZero,
             GeminiThinkingMode::None,
         ]
     }
 }
 
+/// In Gemini's generateContent API, `maxOutputTokens` covers both hidden thinking tokens
+/// and visible output tokens. When thinking is active (or required by models such as
+/// Gemini 4 Hydrogen or Gemini 2.5/3 Pro), add thinking headroom so reasoning tokens do
+/// not exhaust `maxOutputTokens` before visible output is emitted.
+fn effective_max_output_tokens(
+    model: &str,
+    requested: u32,
+    thinking_mode: GeminiThinkingMode,
+) -> u32 {
+    match thinking_mode {
+        GeminiThinkingMode::BudgetZero | GeminiThinkingMode::LevelMinimal => requested,
+        GeminiThinkingMode::BudgetMinimal => requested.saturating_add(256),
+        GeminiThinkingMode::LevelLow => requested.saturating_add(3072).max(3072),
+        GeminiThinkingMode::None => {
+            if is_likely_thinking_model(&model.to_lowercase()) {
+                requested.saturating_add(8192).max(8192)
+            } else {
+                requested
+            }
+        }
+    }
+}
+
+struct GeminiGenerateRequest<'a> {
+    system_prompt: &'a str,
+    user_prompt: &'a str,
+    structured_json: bool,
+    include_sections: bool,
+    requested_visible_tokens: u32,
+}
+
 async fn call_gemini_generate_content(
     client: &Client,
     settings: &AiNotesSettings,
     api_key: &str,
-    system_prompt: &str,
-    user_prompt: &str,
-    structured_json: bool,
+    request: &GeminiGenerateRequest<'_>,
 ) -> Result<String, String> {
     let url = format!(
         "{}/models/{}:generateContent",
@@ -400,16 +633,73 @@ async fn call_gemini_generate_content(
     let mut last_body = String::new();
 
     for (idx, thinking_mode) in attempts.iter().copied().enumerate() {
+        let initial_max_tokens = effective_max_output_tokens(
+            &settings.model,
+            request.requested_visible_tokens,
+            thinking_mode,
+        );
         let body = build_gemini_request_body(
             settings,
-            system_prompt,
-            user_prompt,
-            structured_json,
+            request.system_prompt,
+            request.user_prompt,
+            request.structured_json,
+            request.include_sections,
             thinking_mode,
+            initial_max_tokens,
         );
         let (status, text) = post_gemini_json(client, &url, api_key, &body).await?;
         if (200..300).contains(&status) {
-            return extract_gemini_response_text(&text);
+            let outcome = inspect_gemini_response(&text, request.structured_json)?;
+            match outcome {
+                GeminiResponseOutcome::Text(content) => return Ok(content),
+                GeminiResponseOutcome::TruncatedMaxTokens {
+                    thoughts_tokens,
+                    has_partial_text,
+                } => {
+                    let retry_max_tokens = initial_max_tokens.saturating_mul(2).clamp(8192, 24576);
+                    if retry_max_tokens > initial_max_tokens {
+                        log_diagnostic(
+                            DiagnosticSubsystem::General,
+                            DiagnosticLogLevel::Warn,
+                            format!(
+                                "Gemini model '{}' hit MAX_TOKENS (maxOutputTokens={}, thoughts={:?}); retrying with maxOutputTokens={}",
+                                settings.model, initial_max_tokens, thoughts_tokens, retry_max_tokens
+                            ),
+                            None,
+                        );
+                        let retry_body = build_gemini_request_body(
+                            settings,
+                            request.system_prompt,
+                            request.user_prompt,
+                            request.structured_json,
+                            request.include_sections,
+                            thinking_mode,
+                            retry_max_tokens,
+                        );
+                        let (retry_status, retry_text) =
+                            post_gemini_json(client, &url, api_key, &retry_body).await?;
+                        if (200..300).contains(&retry_status) {
+                            return match inspect_gemini_response(
+                                &retry_text,
+                                request.structured_json,
+                            )? {
+                                GeminiResponseOutcome::Text(content) => Ok(content),
+                                GeminiResponseOutcome::TruncatedMaxTokens {
+                                    thoughts_tokens,
+                                    has_partial_text,
+                                } => Err(format_max_tokens_error(
+                                    thoughts_tokens,
+                                    has_partial_text,
+                                )),
+                                GeminiResponseOutcome::Empty(reason) => Err(reason),
+                            };
+                        }
+                        return Err(format_gemini_api_error(retry_status, &retry_text));
+                    }
+                    return Err(format_max_tokens_error(thoughts_tokens, has_partial_text));
+                }
+                GeminiResponseOutcome::Empty(reason) => return Err(reason),
+            }
         }
 
         last_status = status;
@@ -442,6 +732,7 @@ async fn post_gemini_json(
 ) -> Result<(u16, String), String> {
     let response = client
         .post(url)
+        .timeout(AI_HTTP_TIMEOUT)
         .header(reqwest::header::USER_AGENT, USER_AGENT)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header("x-goog-api-key", api_key)
@@ -458,16 +749,31 @@ async fn post_gemini_json(
     Ok((status, text))
 }
 
-fn build_composition_system_prompt(settings: &AiNotesSettings) -> String {
-    let custom = settings.custom_prompt.trim();
+fn build_composition_system_prompt(depth: AiAnalysisDepth, custom_prompt: &str) -> String {
+    let base = match depth {
+        AiAnalysisDepth::Concise => CONCISE_SYSTEM_PROMPT,
+        AiAnalysisDepth::Detailed => DETAILED_SYSTEM_PROMPT,
+        AiAnalysisDepth::InDepth => IN_DEPTH_SYSTEM_PROMPT,
+    };
+    let custom = custom_prompt.trim();
     if custom.is_empty() {
-        COMPOSITION_SYSTEM_PROMPT.to_string()
+        base.to_string()
+    } else if depth == AiAnalysisDepth::Concise {
+        format!(
+            "{base}\nAdditional user instructions (follow closely while staying strictly factual and concise): {custom}"
+        )
     } else {
-        format!("{COMPOSITION_SYSTEM_PROMPT}\nAdditional user preference: {custom}")
+        format!(
+            "{base}\nAdditional user instructions (follow these closely—prioritize any requested topics, analytical angles, or comparisons, and feel free to add dedicated entries in 'sections' for them while staying strictly factual and conforming to the JSON schema): {custom}"
+        )
     }
 }
 
-fn build_composition_user_prompt(request: &ContextLookupRequest, cleaned_work: &str) -> String {
+fn build_composition_user_prompt(
+    request: &ContextLookupRequest,
+    cleaned_work: &str,
+    depth: AiAnalysisDepth,
+) -> String {
     let mut lines = vec![format!("Composition: {cleaned_work}")];
     if let Some(composer) = request
         .composer
@@ -503,14 +809,32 @@ fn build_composition_user_prompt(request: &ContextLookupRequest, cleaned_work: &
     }
 
     lines.push(String::new());
-    lines.push(
-        "Return JSON with: title (canonical work title), subtitle (one short line naming genre, key/tonality, and composition year), \
+    let instruction = match depth {
+        AiAnalysisDepth::Concise => {
+            "Return JSON with: title (canonical work title), subtitle (one short line naming genre, key/tonality, and composition year), \
 facts (up to 5 concise {label, value} pairs prioritizing Form, Key / Tonality, Composed, Instrumentation, and Premiere — omit any uncertain item), \
 formAndTonality (55-75 words detailing the overall form and movement structure, home key, tonal plan across sections or movements, and notable harmonic shifts), \
 themes (55-75 words identifying the main melodic themes or motifs, their character and contrast, and how they develop or return), \
 and historicalBackground (55-75 words on when and why the work was composed, biographical or cultural context, premiere or dedication, and significance)."
-            .to_string(),
-    );
+        }
+        AiAnalysisDepth::Detailed => {
+            "Return JSON with: title (canonical work title), subtitle (one concise line naming genre, key/tonality, and composition year), \
+facts (up to 8 concise {label, value} pairs prioritizing Form, Key / Tonality, Composed, Instrumentation, Premiere, Dedication, Movements / Scale, and Edition / Version — omit any uncertain item), \
+formAndTonality (90-130 words detailing the overall form, movement layout, home key, tonal plan across sections or movements, and notable harmonic shifts), \
+themes (90-130 words examining the principal melodic themes or motifs, their expressive character and contrast, and how they develop or return), \
+historicalBackground (90-130 words on genesis, biographical and cultural context, premiere, reception, and historical significance), \
+and sections (an array of 2 to 4 structured {title, content} sections such as 'Movement-by-Movement Guide' or 'Structural Walkthrough', 'Orchestration & Texture', and 'Listening Highlights', with roughly 80-130 words per section)."
+        }
+        AiAnalysisDepth::InDepth => {
+            "Return JSON with: title (canonical work title), subtitle (one concise line naming genre, key/tonality, and composition year), \
+facts (up to 10 concise {label, value} pairs covering Form, Key / Tonality, Composed, Instrumentation, Premiere, Dedication, Movements / Scale, Typical Duration, Edition / Revisions, and Musical Period — omit any uncertain item), \
+formAndTonality (140-200 words analyzing the large-scale formal architecture, movement proportions, home key, tonal plan, and structural key relationships), \
+themes (140-200 words analyzing principal themes, contrapuntal or motivic cells, cyclical links, and developmental techniques), \
+historicalBackground (140-200 words detailing compositional genesis, biographical and stylistic context, premiere, reception history, and legacy), \
+and sections (an array of 3 to 6 detailed {title, content} analytical sections such as 'Movement-by-Movement Analysis', 'Harmonic Language & Tonal Architecture', 'Orchestration, Counterpoint & Texture', and 'Performance Practice & Interpretive Notes', with roughly 130-220 words per section)."
+        }
+    };
+    lines.push(instruction.to_string());
 
     lines.join("\n")
 }
@@ -520,36 +844,59 @@ fn build_gemini_request_body(
     system_prompt: &str,
     user_prompt: &str,
     structured_json: bool,
+    include_sections: bool,
     thinking_mode: GeminiThinkingMode,
+    max_output_tokens: u32,
 ) -> Value {
     let mut gen_config = json!({
         "temperature": settings.temperature,
-        "maxOutputTokens": settings.max_output_tokens,
+        "maxOutputTokens": max_output_tokens,
     });
 
     if structured_json {
+        let mut properties = json!({
+            "title": { "type": "STRING" },
+            "subtitle": { "type": "STRING" },
+            "facts": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "label": { "type": "STRING" },
+                        "value": { "type": "STRING" }
+                    },
+                    "required": ["label", "value"]
+                }
+            },
+            "formAndTonality": { "type": "STRING" },
+            "themes": { "type": "STRING" },
+            "historicalBackground": { "type": "STRING" }
+        });
+        let mut required = vec![
+            "title",
+            "formAndTonality",
+            "themes",
+            "historicalBackground",
+        ];
+        if include_sections {
+            properties["sections"] = json!({
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "title": { "type": "STRING" },
+                        "content": { "type": "STRING" }
+                    },
+                    "required": ["title", "content"]
+                }
+            });
+            required.push("sections");
+        }
         gen_config["responseMimeType"] = json!("application/json");
         gen_config["responseSchema"] = json!({
             "type": "OBJECT",
-            "properties": {
-                "title": { "type": "STRING" },
-                "subtitle": { "type": "STRING" },
-                "facts": {
-                    "type": "ARRAY",
-                    "items": {
-                        "type": "OBJECT",
-                        "properties": {
-                            "label": { "type": "STRING" },
-                            "value": { "type": "STRING" }
-                        },
-                        "required": ["label", "value"]
-                    }
-                },
-                "formAndTonality": { "type": "STRING" },
-                "themes": { "type": "STRING" },
-                "historicalBackground": { "type": "STRING" }
-            },
-            "required": ["title", "formAndTonality", "themes", "historicalBackground"]
+            "properties": properties,
+            "required": required
         });
     }
 
@@ -560,9 +907,19 @@ fn build_gemini_request_body(
                 "thinkingLevel": "minimal"
             });
         }
+        GeminiThinkingMode::LevelLow => {
+            gen_config["thinkingConfig"] = json!({
+                "thinkingLevel": "low"
+            });
+        }
         GeminiThinkingMode::BudgetZero => {
             gen_config["thinkingConfig"] = json!({
                 "thinkingBudget": 0
+            });
+        }
+        GeminiThinkingMode::BudgetMinimal => {
+            gen_config["thinkingConfig"] = json!({
+                "thinkingBudget": 128
             });
         }
     }
@@ -579,11 +936,53 @@ fn build_gemini_request_body(
     })
 }
 
-fn extract_gemini_response_text(raw_body: &str) -> Result<String, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum GeminiResponseOutcome {
+    Text(String),
+    TruncatedMaxTokens {
+        thoughts_tokens: Option<u32>,
+        has_partial_text: bool,
+    },
+    Empty(String),
+}
+
+fn format_max_tokens_error(thoughts_tokens: Option<u32>, has_partial_text: bool) -> String {
+    let base = if has_partial_text {
+        "Gemini reached the output token limit and truncated the response"
+    } else {
+        "Gemini reached the output token limit before producing a response"
+    };
+    match thoughts_tokens.filter(|&n| n > 0) {
+        Some(n) => format!(
+            "{base} (thinking used {n} tokens). Try enabling 'Minimize or disable thinking tokens' in Settings."
+        ),
+        None => format!("{base}. Try increasing Max Output Tokens in Settings."),
+    }
+}
+
+fn inspect_gemini_response(
+    raw_body: &str,
+    structured_json: bool,
+) -> Result<GeminiResponseOutcome, String> {
     let parsed: GeminiGenerateResponse = serde_json::from_str(raw_body)
         .map_err(|e| format!("Failed to decode Gemini response JSON: {e}"))?;
 
+    let thoughts_tokens = parsed
+        .usage_metadata
+        .as_ref()
+        .and_then(|u| u.thoughts_token_count);
+
+    let mut first_finish_reason: Option<String> = None;
+
     for candidate in parsed.candidates {
+        let finish_reason = candidate.finish_reason.clone();
+        if first_finish_reason.is_none() {
+            first_finish_reason = finish_reason.clone();
+        }
+        let is_max_tokens = finish_reason
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("MAX_TOKENS"));
+
         if let Some(content) = candidate.content {
             let joined: String = content
                 .parts
@@ -593,12 +992,58 @@ fn extract_gemini_response_text(raw_body: &str) -> Result<String, String> {
                 .collect::<Vec<_>>()
                 .join("");
             if !joined.trim().is_empty() {
-                return Ok(joined);
+                if is_max_tokens && structured_json {
+                    let cleaned = strip_code_fences(&joined);
+                    if serde_json::from_str::<Value>(&cleaned).is_err() {
+                        return Ok(GeminiResponseOutcome::TruncatedMaxTokens {
+                            thoughts_tokens,
+                            has_partial_text: true,
+                        });
+                    }
+                }
+                return Ok(GeminiResponseOutcome::Text(joined));
             }
+        }
+
+        if is_max_tokens {
+            return Ok(GeminiResponseOutcome::TruncatedMaxTokens {
+                thoughts_tokens,
+                has_partial_text: false,
+            });
         }
     }
 
-    Err("Gemini returned an empty response.".to_string())
+    if let Some(block_reason) = parsed
+        .prompt_feedback
+        .and_then(|f| f.block_reason)
+        .filter(|r| !r.trim().is_empty())
+    {
+        return Ok(GeminiResponseOutcome::Empty(format!(
+            "Gemini blocked the request ({block_reason})."
+        )));
+    }
+
+    if let Some(reason) = first_finish_reason.filter(|r| !r.trim().is_empty()) {
+        return Ok(GeminiResponseOutcome::Empty(format!(
+            "Gemini returned an empty response (finishReason: {reason})."
+        )));
+    }
+
+    Ok(GeminiResponseOutcome::Empty(
+        "Gemini returned an empty response.".to_string(),
+    ))
+}
+
+#[cfg(test)]
+fn extract_gemini_response_text(raw_body: &str) -> Result<String, String> {
+    match inspect_gemini_response(raw_body, false)? {
+        GeminiResponseOutcome::Text(text) => Ok(text),
+        GeminiResponseOutcome::TruncatedMaxTokens {
+            thoughts_tokens,
+            has_partial_text,
+        } => Err(format_max_tokens_error(thoughts_tokens, has_partial_text)),
+        GeminiResponseOutcome::Empty(reason) => Err(reason),
+    }
 }
 
 fn format_gemini_api_error(status: u16, raw_body: &str) -> String {
@@ -630,6 +1075,16 @@ struct ParsedCompositionNote {
     form_and_tonality: String,
     themes: String,
     historical_background: String,
+    sections: Vec<ContextArticleSection>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAiSection {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    content: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -647,6 +1102,8 @@ struct RawAiCompositionJson {
     themes: Option<String>,
     #[serde(default)]
     historical_background: Option<String>,
+    #[serde(default)]
+    sections: Vec<RawAiSection>,
     // Legacy field fallbacks in case a custom model ignores schema property names.
     #[serde(default)]
     overview: Option<String>,
@@ -667,9 +1124,19 @@ fn format_labeled_section(label: &str, body: &str) -> String {
     format!("{label}: {trimmed}")
 }
 
+fn clean_section_title(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('#')
+        .trim()
+        .trim_matches('*')
+        .trim()
+        .to_string()
+}
+
 fn parse_structured_composition_note(
     raw_text: &str,
     fallback_title: &str,
+    spec: DepthSpec,
 ) -> Result<ParsedCompositionNote, String> {
     let cleaned = strip_code_fences(raw_text);
     let parsed: RawAiCompositionJson = serde_json::from_str(&cleaned)
@@ -688,21 +1155,21 @@ fn parse_structured_composition_note(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, 200));
+        .map(|s| truncate_chars(s, 220));
 
     let facts = parsed
         .facts
         .into_iter()
         .filter_map(|f| {
             let label = truncate_chars(f.label.trim(), 40);
-            let value = truncate_chars(f.value.trim(), 90);
+            let value = truncate_chars(f.value.trim(), spec.max_fact_value_chars);
             if label.is_empty() || value.is_empty() {
                 None
             } else {
                 Some(ContextFact { label, value })
             }
         })
-        .take(MAX_FACTS)
+        .take(spec.max_facts)
         .collect();
 
     let form_and_tonality = parsed
@@ -710,7 +1177,7 @@ fn parse_structured_composition_note(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, MAX_PARAGRAPH_CHARS))
+        .map(|s| truncate_chars(s, spec.max_paragraph_chars))
         .unwrap_or_default();
 
     let themes = parsed
@@ -719,7 +1186,7 @@ fn parse_structured_composition_note(
         .or(parsed.listening_guide.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, MAX_PARAGRAPH_CHARS))
+        .map(|s| truncate_chars(s, spec.max_paragraph_chars))
         .unwrap_or_default();
 
     let historical_background = parsed
@@ -728,8 +1195,32 @@ fn parse_structured_composition_note(
         .or(parsed.overview.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| truncate_chars(s, MAX_PARAGRAPH_CHARS))
+        .map(|s| truncate_chars(s, spec.max_paragraph_chars))
         .unwrap_or_default();
+
+    let sections = if spec.max_sections > 0 {
+        parsed
+            .sections
+            .into_iter()
+            .filter_map(|s| {
+                let sec_title = truncate_chars(&clean_section_title(&s.title), 120);
+                let sec_content = truncate_chars(s.content.trim(), spec.max_section_chars);
+                if sec_title.is_empty() || sec_content.is_empty() {
+                    None
+                } else {
+                    Some(ContextArticleSection {
+                        title: sec_title,
+                        level: 2,
+                        content: sec_content,
+                        subsections: Vec::new(),
+                    })
+                }
+            })
+            .take(spec.max_sections)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     Ok(ParsedCompositionNote {
         title,
@@ -738,6 +1229,7 @@ fn parse_structured_composition_note(
         form_and_tonality,
         themes,
         historical_background,
+        sections,
     })
 }
 
@@ -826,15 +1318,37 @@ fn extract_text_generation_models(payload: GeminiListModelsResponse) -> Vec<AiMo
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GeminiGenerateResponse {
     #[serde(default)]
     candidates: Vec<GeminiCandidate>,
+    #[serde(default)]
+    prompt_feedback: Option<GeminiPromptFeedback>,
+    #[serde(default)]
+    usage_metadata: Option<GeminiUsageMetadata>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GeminiCandidate {
     #[serde(default)]
     content: Option<GeminiContent>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiPromptFeedback {
+    #[serde(default)]
+    block_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiUsageMetadata {
+    #[serde(default)]
+    thoughts_token_count: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -887,6 +1401,8 @@ mod tests {
             force_refresh: false,
             source_mode: ContextSourceMode::Ai,
             cache_only: false,
+            ai_depth: None,
+            ai_custom_prompt: None,
         };
         let mvt2 = ContextLookupRequest {
             title: "Bruckner: Symphonies Nos. 1 - 9 - Symphony No. 1 in C Minor: II. Adagio (1877 Linz Version)".to_string(),
@@ -894,11 +1410,32 @@ mod tests {
             ..mvt1.clone()
         };
 
-        assert_eq!(
-            build_ai_composition_cache_key(&mvt1),
-            build_ai_composition_cache_key(&mvt2)
+        let concise_key = build_ai_composition_cache_key(&mvt1);
+        assert_eq!(concise_key, build_ai_composition_cache_key(&mvt2));
+        assert!(concise_key.starts_with("ai:composition:"));
+        assert!(!concise_key.contains(":detailed:"));
+        assert!(!concise_key.contains(":in_depth:"));
+
+        let detailed_key =
+            build_ai_composition_cache_key_for(&mvt1, AiAnalysisDepth::Detailed, "");
+        let in_depth_key = build_ai_composition_cache_key_for(&mvt1, AiAnalysisDepth::InDepth, "");
+        let custom_key = build_ai_composition_cache_key_for(
+            &mvt1,
+            AiAnalysisDepth::Detailed,
+            "Compare 1877 Linz and 1891 Vienna revisions",
         );
-        assert!(build_ai_composition_cache_key(&mvt1).starts_with("ai:composition:"));
+        let custom_key_whitespace = build_ai_composition_cache_key_for(
+            &mvt1,
+            AiAnalysisDepth::Detailed,
+            "  compare   1877 linz and 1891 vienna revisions ",
+        );
+
+        assert_ne!(concise_key, detailed_key);
+        assert_ne!(detailed_key, in_depth_key);
+        assert_ne!(detailed_key, custom_key);
+        assert_eq!(custom_key, custom_key_whitespace);
+        assert!(detailed_key.starts_with("ai:composition:detailed:"));
+        assert!(in_depth_key.starts_with("ai:composition:in_depth:"));
     }
 
     #[test]
@@ -921,9 +1458,15 @@ mod tests {
 }
 ```"#;
 
-        let note = parse_structured_composition_note(fenced, "Fallback").expect("parse");
+        let note = parse_structured_composition_note(
+            fenced,
+            "Fallback",
+            depth_spec(AiAnalysisDepth::Concise, false),
+        )
+        .expect("parse");
         assert_eq!(note.title, "Symphony No. 1 in C minor, WAB 101");
         assert_eq!(note.facts.len(), 5);
+        assert!(note.sections.is_empty());
         assert!(note.form_and_tonality.contains("C minor"));
         assert!(note.themes.contains("march-like"));
         assert!(note.historical_background.contains("saucy little maid"));
@@ -931,6 +1474,74 @@ mod tests {
             format_labeled_section("Themes", "Themes: Bold motif"),
             "Themes: Bold motif"
         );
+    }
+
+    #[test]
+    fn parse_structured_composition_note_parses_sections_for_detailed_and_in_depth() {
+        let detailed_json = json!({
+            "title": "Symphony No. 9 in D minor, Op. 125",
+            "subtitle": "Choral symphony in D minor by Ludwig van Beethoven (1822–1824)",
+            "facts": [
+                {"label": "Form", "value": "Four-movement choral symphony"},
+                {"label": "Key / Tonality", "value": "D minor to D major"},
+                {"label": "Composed", "value": "1822–1824"},
+                {"label": "Instrumentation", "value": "Large orchestra, SATB soloists, chorus"},
+                {"label": "Premiere", "value": "7 May 1824, Vienna"},
+                {"label": "Dedication", "value": "King Frederick William III of Prussia"}
+            ],
+            "formAndTonality": "Expansive four-movement plan placing the Scherzo second and the Adagio third before the choral finale.",
+            "themes": "Opens from an ambiguous open fifth into a jagged D minor unison theme, culminating in the Ode to Joy melody.",
+            "historicalBackground": "Commissioned by the Philharmonic Society of London and premiered in Vienna to rapturous acclaim.",
+            "sections": [
+                {
+                    "title": "**Movement-by-Movement Guide**",
+                    "content": "I. Allegro ma non troppo establishes cosmic tension.\n\nII. Molto vivace transforms the scherzo into a driving fugato."
+                },
+                {
+                    "title": "## Orchestration & Texture",
+                    "content": "Adds contrabassoon, four horns, Turkish percussion, and vocal forces in the finale."
+                }
+            ]
+        })
+        .to_string();
+
+        let note = parse_structured_composition_note(
+            &detailed_json,
+            "Fallback",
+            depth_spec(AiAnalysisDepth::Detailed, false),
+        )
+        .expect("parse detailed");
+        assert_eq!(note.facts.len(), 6);
+        assert_eq!(note.sections.len(), 2);
+        assert_eq!(note.sections[0].title, "Movement-by-Movement Guide");
+        assert_eq!(note.sections[1].title, "Orchestration & Texture");
+        assert!(note.sections[0].content.contains("Molto vivace"));
+    }
+
+    #[test]
+    fn build_gemini_request_body_includes_sections_schema_only_when_requested() {
+        let settings = AiNotesSettings::default();
+        let concise_body = build_gemini_request_body(
+            &settings,
+            "sys",
+            "usr",
+            true,
+            false,
+            GeminiThinkingMode::None,
+            500,
+        );
+        let detailed_body = build_gemini_request_body(
+            &settings,
+            "sys",
+            "usr",
+            true,
+            true,
+            GeminiThinkingMode::None,
+            1800,
+        );
+
+        assert!(concise_body["generationConfig"]["responseSchema"]["properties"]["sections"].is_null());
+        assert!(detailed_body["generationConfig"]["responseSchema"]["properties"]["sections"].is_object());
     }
 
     #[test]
@@ -985,19 +1596,121 @@ mod tests {
     fn thinking_attempt_sequence_adapts_by_gemini_generation() {
         assert_eq!(
             thinking_attempt_sequence("gemini-2.5-flash", true),
-            vec![GeminiThinkingMode::BudgetZero, GeminiThinkingMode::None]
+            vec![
+                GeminiThinkingMode::BudgetZero,
+                GeminiThinkingMode::BudgetMinimal,
+                GeminiThinkingMode::None
+            ]
+        );
+        assert_eq!(
+            thinking_attempt_sequence("gemini-2.5-pro", true),
+            vec![GeminiThinkingMode::BudgetMinimal, GeminiThinkingMode::None]
+        );
+        assert_eq!(
+            thinking_attempt_sequence("gemini-4-hydrogen", true),
+            vec![GeminiThinkingMode::LevelLow, GeminiThinkingMode::None]
         );
         assert_eq!(
             thinking_attempt_sequence("gemini-3.5-flash-lite", true),
             vec![
                 GeminiThinkingMode::LevelMinimal,
+                GeminiThinkingMode::LevelLow,
                 GeminiThinkingMode::BudgetZero,
                 GeminiThinkingMode::None
             ]
         );
         assert_eq!(
-            thinking_attempt_sequence("gemini-3.5-flash-lite", false),
+            thinking_attempt_sequence("gemini-4-hydrogen", false),
             vec![GeminiThinkingMode::None]
+        );
+    }
+
+    #[test]
+    fn effective_max_output_tokens_adds_thinking_headroom_when_active() {
+        assert_eq!(
+            effective_max_output_tokens("gemini-2.5-flash", 500, GeminiThinkingMode::BudgetZero),
+            500
+        );
+        assert_eq!(
+            effective_max_output_tokens("gemini-4-hydrogen", 500, GeminiThinkingMode::LevelLow),
+            3572
+        );
+        assert_eq!(
+            effective_max_output_tokens("gemini-4-hydrogen", 128, GeminiThinkingMode::LevelLow),
+            3200
+        );
+        assert_eq!(
+            effective_max_output_tokens("gemini-4-hydrogen", 500, GeminiThinkingMode::None),
+            8692
+        );
+        assert_eq!(
+            effective_max_output_tokens("gemini-2.0-flash", 500, GeminiThinkingMode::None),
+            500
+        );
+    }
+
+    #[test]
+    fn inspect_gemini_response_detects_max_tokens_exhausted_by_thinking() {
+        let raw = json!({
+            "candidates": [{
+                "content": { "role": "model" },
+                "finishReason": "MAX_TOKENS"
+            }],
+            "usageMetadata": {
+                "thoughtsTokenCount": 500
+            }
+        })
+        .to_string();
+
+        assert_eq!(
+            inspect_gemini_response(&raw, true).expect("inspect"),
+            GeminiResponseOutcome::TruncatedMaxTokens {
+                thoughts_tokens: Some(500),
+                has_partial_text: false,
+            }
+        );
+
+        let err = extract_gemini_response_text(&raw).expect_err("should report max tokens");
+        assert!(err.contains("thinking used 500 tokens"));
+    }
+
+    #[test]
+    fn inspect_gemini_response_detects_truncated_structured_json() {
+        let raw = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [{ "text": "{\"title\":\"Mass in B Minor\",\"formAndTona" }]
+                },
+                "finishReason": "MAX_TOKENS"
+            }],
+            "usageMetadata": {
+                "thoughtsTokenCount": 420
+            }
+        })
+        .to_string();
+
+        assert_eq!(
+            inspect_gemini_response(&raw, true).expect("inspect"),
+            GeminiResponseOutcome::TruncatedMaxTokens {
+                thoughts_tokens: Some(420),
+                has_partial_text: true,
+            }
+        );
+    }
+
+    #[test]
+    fn inspect_gemini_response_surfaces_prompt_block_reason() {
+        let raw = json!({
+            "candidates": [],
+            "promptFeedback": {
+                "blockReason": "SAFETY"
+            }
+        })
+        .to_string();
+
+        assert_eq!(
+            inspect_gemini_response(&raw, true).expect("inspect"),
+            GeminiResponseOutcome::Empty("Gemini blocked the request (SAFETY).".to_string())
         );
     }
 

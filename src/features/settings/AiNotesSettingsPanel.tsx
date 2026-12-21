@@ -1,6 +1,13 @@
 import { useEffect, useState } from 'react';
 import { SectionCard } from '../../components/SectionCard';
 import {
+  AI_DEPTH_OPTIONS,
+  AI_MAX_CUSTOM_PROMPT_CHARS,
+  AI_PROMPT_PRESETS,
+  getAiDepthOption,
+  togglePromptPreset,
+} from '../../lib/aiAnalysis';
+import {
   clearAiCache,
   getAiCacheStats,
   listAiModels,
@@ -8,6 +15,7 @@ import {
   updateAiNotesSettings,
 } from '../../lib/aria';
 import type {
+  AiAnalysisDepth,
   AiModelOption,
   AiNotesMode,
   AiNotesSettings,
@@ -29,6 +37,7 @@ const DEFAULT_AI_NOTES_SETTINGS: AiNotesSettings = {
   provider: 'gemini',
   model: 'gemini-2.5-flash',
   apiBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+  detailLevel: 'concise',
   maxOutputTokens: 500,
   temperature: 0.3,
   disableThinking: true,
@@ -37,6 +46,8 @@ const DEFAULT_AI_NOTES_SETTINGS: AiNotesSettings = {
   hasEnvApiKey: false,
   envVarName: null,
 };
+
+const DEPTH_DEFAULT_TOKENS = new Set(AI_DEPTH_OPTIONS.map((o) => o.recommendedTokens));
 
 const BUILTIN_MODEL_PRESETS: AiModelOption[] = [
   { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash (Recommended)' },
@@ -53,7 +64,11 @@ export function AiNotesSettingsPanel({
   collapsed,
   onCollapsedChange,
 }: AiNotesSettingsPanelProps) {
-  const incoming = aiNotes ?? DEFAULT_AI_NOTES_SETTINGS;
+  const incoming: AiNotesSettings = {
+    ...DEFAULT_AI_NOTES_SETTINGS,
+    ...(aiNotes ?? {}),
+    detailLevel: aiNotes?.detailLevel ?? 'concise',
+  };
 
   const [draft, setDraft] = useState<AiNotesSettings>(incoming);
   const [apiKeyInput, setApiKeyInput] = useState('');
@@ -68,8 +83,12 @@ export function AiNotesSettingsPanel({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   useEffect(() => {
-    setDraft(incoming);
-  }, [incoming]);
+    setDraft({
+      ...DEFAULT_AI_NOTES_SETTINGS,
+      ...(aiNotes ?? {}),
+      detailLevel: aiNotes?.detailLevel ?? 'concise',
+    });
+  }, [aiNotes]);
 
   useEffect(() => {
     getAiCacheStats()
@@ -84,6 +103,7 @@ export function AiNotesSettingsPanel({
     draft.trigger !== incoming.trigger ||
     draft.model !== incoming.model ||
     draft.apiBaseUrl !== incoming.apiBaseUrl ||
+    draft.detailLevel !== incoming.detailLevel ||
     draft.maxOutputTokens !== incoming.maxOutputTokens ||
     draft.temperature !== incoming.temperature ||
     draft.disableThinking !== incoming.disableThinking ||
@@ -96,11 +116,13 @@ export function AiNotesSettingsPanel({
         ? 'Fallback'
         : 'Off';
   const savedTriggerLabel = incoming.trigger === 'auto' ? 'Automatic (3s)' : 'By request';
+  const savedDepthLabel = getAiDepthOption(incoming.detailLevel).shortLabel;
+  const activeDepthOption = getAiDepthOption(draft.detailLevel);
 
   const keyStatusText = draft.hasEnvApiKey
-    ? `Active key: ${draft.envVarName ?? 'GEMINI_API_KEY'} (environment) • Saved config: ${savedModeLabel} / ${savedTriggerLabel} / ${incoming.model}`
+    ? `Active key: ${draft.envVarName ?? 'GEMINI_API_KEY'} (environment) • Saved config: ${savedModeLabel} / ${savedTriggerLabel} / ${savedDepthLabel} / ${incoming.model}`
     : draft.hasStoredApiKey
-      ? `Active key: ${isAndroid ? 'Encrypted with Android Keystore' : 'Encrypted in local storage'} • Saved config: ${savedModeLabel} / ${savedTriggerLabel} / ${incoming.model}`
+      ? `Active key: ${isAndroid ? 'Encrypted with Android Keystore' : 'Encrypted in local storage'} • Saved config: ${savedModeLabel} / ${savedTriggerLabel} / ${savedDepthLabel} / ${incoming.model}`
       : isAndroid
         ? `No API key saved yet. Enter your Gemini API key below (encrypted on device with Android Keystore) • Saved config: ${savedModeLabel}`
         : `No API key detected (set ARIA_GEMINI_API_KEY or GEMINI_API_KEY, or save an encrypted key below) • Saved config: ${savedModeLabel}`;
@@ -222,9 +244,9 @@ export function AiNotesSettingsPanel({
       }
     >
       <p className="panel-copy">
-        Optionally generate concise, structured program notes for classical compositions with
-        Google Gemini. Artist and composer biographies always remain powered by Wikipedia and
-        MusicBrainz. Generated composition notes are cached permanently per work in SQLite.
+        Optionally generate structured program notes and musicological analysis for classical
+        compositions with Google Gemini. Artist and composer biographies always remain powered by
+        Wikipedia and MusicBrainz. Generated notes are cached per work and analysis depth in SQLite.
       </p>
 
       <div className="device-chip">
@@ -378,12 +400,51 @@ export function AiNotesSettingsPanel({
         </div>
 
         <div className="field-stack">
+          <label className="field-label" htmlFor="ai-notes-depth">
+            Default Analysis Depth
+          </label>
+          <select
+            id="ai-notes-depth"
+            onChange={(event) => {
+              const nextDepth = event.target.value as AiAnalysisDepth;
+              const nextRecommended = getAiDepthOption(nextDepth).recommendedTokens;
+              const nextTokens =
+                DEPTH_DEFAULT_TOKENS.has(draft.maxOutputTokens) ||
+                draft.maxOutputTokens < nextRecommended
+                  ? nextRecommended
+                  : draft.maxOutputTokens;
+              const next = {
+                ...draft,
+                detailLevel: nextDepth,
+                maxOutputTokens: nextTokens,
+              };
+              setDraft(next);
+              void persistSettings(next, {
+                apiKey: apiKeyInput.trim() || null,
+                successText: `Default analysis depth set to ${getAiDepthOption(nextDepth).shortLabel}.`,
+              });
+            }}
+            value={draft.detailLevel}
+          >
+            {AI_DEPTH_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <span className="ai-settings__hint">
+            {activeDepthOption.description} You can also override depth or prompt per composition in
+            Now Playing.
+          </span>
+        </div>
+
+        <div className="field-stack">
           <label className="field-label" htmlFor="ai-notes-max-tokens">
             Max Output Tokens ({draft.maxOutputTokens})
           </label>
           <input
             id="ai-notes-max-tokens"
-            max={1500}
+            max={8192}
             min={200}
             onChange={(event) => {
               const parsed = parseInt(event.target.value, 10);
@@ -397,7 +458,8 @@ export function AiNotesSettingsPanel({
             value={draft.maxOutputTokens}
           />
           <span className="ai-settings__hint">
-            Caps response length (recommended: 450–600 tokens for concise ~200-word liner notes).
+            Recommended: 500 (Concise), 1800 (Detailed), 3600 (In-Depth). Deeper per-work requests
+            automatically scale above 500 when needed.
           </span>
         </div>
 
@@ -431,9 +493,63 @@ export function AiNotesSettingsPanel({
               }
               type="checkbox"
             />
-            <span>Disable thinking tokens for faster, lower-cost Flash responses</span>
+            <span>Minimize or disable thinking tokens for faster, lower-cost responses</span>
           </label>
         </div>
+      </div>
+
+      <div className="ai-settings__prompt-block">
+        <div className="ai-settings__prompt-header">
+          <label className="field-label" htmlFor="ai-notes-custom-prompt">
+            Default Analysis Prompt / Focus Guidance (optional)
+          </label>
+          <div className="ai-settings__prompt-meta">
+            <span className="ai-settings__hint">
+              {draft.customPrompt.length} / {AI_MAX_CUSTOM_PROMPT_CHARS}
+            </span>
+            {draft.customPrompt.trim().length > 0 ? (
+              <button
+                className="ghost-button ai-settings__clear-prompt"
+                onClick={() => setDraft((prev) => ({ ...prev, customPrompt: '' }))}
+                type="button"
+              >
+                Clear
+              </button>
+            ) : null}
+          </div>
+        </div>
+        <div className="ai-prompt-chips" role="group" aria-label="Quick focus presets">
+          {AI_PROMPT_PRESETS.map((preset) => {
+            const isActive = draft.customPrompt.includes(preset.guidance);
+            return (
+              <button
+                aria-pressed={isActive}
+                className={`ai-prompt-chip${isActive ? ' ai-prompt-chip--active' : ''}`}
+                key={preset.id}
+                onClick={() =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    customPrompt: togglePromptPreset(prev.customPrompt, preset.guidance),
+                  }))
+                }
+                title={preset.guidance}
+                type="button"
+              >
+                {preset.label}
+              </button>
+            );
+          })}
+        </div>
+        <textarea
+          id="ai-notes-custom-prompt"
+          maxLength={AI_MAX_CUSTOM_PROMPT_CHARS}
+          onChange={(event) =>
+            setDraft((prev) => ({ ...prev, customPrompt: event.target.value }))
+          }
+          placeholder="Optional: guide what Gemini emphasizes (e.g. harmonic modulations, movement structure, orchestration, historical editions, or comparison with related works). Leave blank for Aria's default balanced program notes."
+          rows={3}
+          value={draft.customPrompt}
+        />
       </div>
 
       <div className="ai-settings__footer-row">
@@ -442,7 +558,7 @@ export function AiNotesSettingsPanel({
           onClick={() => setShowAdvanced((open) => !open)}
           type="button"
         >
-          {showAdvanced ? 'Hide Advanced' : 'Advanced Endpoint & Prompt'}
+          {showAdvanced ? 'Hide Advanced' : 'Advanced Endpoint'}
         </button>
 
         <div className="inline-actions">
@@ -474,21 +590,6 @@ export function AiNotesSettingsPanel({
               placeholder="https://generativelanguage.googleapis.com/v1beta"
               type="text"
               value={draft.apiBaseUrl}
-            />
-          </div>
-
-          <div className="field-stack">
-            <label className="field-label" htmlFor="ai-notes-custom-prompt">
-              Additional Prompt Guidance (optional)
-            </label>
-            <textarea
-              id="ai-notes-custom-prompt"
-              onChange={(event) =>
-                setDraft((prev) => ({ ...prev, customPrompt: event.target.value }))
-              }
-              placeholder="e.g. Mention orchestration highlights and historical editions when relevant."
-              rows={2}
-              value={draft.customPrompt}
             />
           </div>
         </div>

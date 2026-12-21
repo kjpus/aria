@@ -3,9 +3,17 @@ import { RefreshIcon } from '../../components/RefreshIcon';
 import { SectionCard } from '../../components/SectionCard';
 import { TrackRawTagsDialog } from '../../components/TrackRawTagsDialog';
 import { WikipediaArticleSections } from './WikipediaArticleSections';
+import {
+  AI_DEPTH_OPTIONS,
+  AI_MAX_CUSTOM_PROMPT_CHARS,
+  AI_PROMPT_PRESETS,
+  getAiDepthOption,
+  togglePromptPreset,
+} from '../../lib/aiAnalysis';
 import { cancelContextNotes, fetchContextNotes, openUrl, readTrackRawTags } from '../../lib/aria';
 import { toLocalImageSrc } from '../../lib/runtime';
 import type {
+  AiAnalysisDepth,
   AiNotesSettings,
   ContextEntityKind,
   ContextNotesResponse,
@@ -68,6 +76,17 @@ function PlayerPaneImpl({
   const [compositionError, setCompositionError] = useState<string | null>(null);
   const [compositionSource, setCompositionSource] = useState<'wiki' | 'ai'>('wiki');
   const [aiAutoPending, setAiAutoPending] = useState(false);
+  const [isAiControlsOpen, setIsAiControlsOpen] = useState(false);
+  const [selectedAiDepth, setSelectedAiDepth] = useState<AiAnalysisDepth>(
+    aiNotesSettings?.detailLevel ?? 'concise',
+  );
+  const [customPromptDraft, setCustomPromptDraft] = useState<string>(
+    aiNotesSettings?.customPrompt ?? '',
+  );
+  const [hasCustomPromptOverride, setHasCustomPromptOverride] = useState(false);
+  const [loadingAiDepth, setLoadingAiDepth] = useState<AiAnalysisDepth>(
+    aiNotesSettings?.detailLevel ?? 'concise',
+  );
   const compositionRequestIdRef = useRef(0);
   const aiAutoTimerRef = useRef<number | null>(null);
 
@@ -287,6 +306,21 @@ function PlayerPaneImpl({
   const aiMode = aiNotesSettings?.mode ?? 'off';
   const aiTrigger = aiNotesSettings?.trigger ?? 'on_demand';
   const aiModel = aiNotesSettings?.model ?? 'gemini-2.5-flash';
+  const defaultAiDepth: AiAnalysisDepth = aiNotesSettings?.detailLevel ?? 'concise';
+  const defaultAiCustomPrompt = aiNotesSettings?.customPrompt ?? '';
+
+  const selectedAiDepthOption = getAiDepthOption(selectedAiDepth);
+  const activePromptText = hasCustomPromptOverride ? customPromptDraft : defaultAiCustomPrompt;
+  const hasActiveCustomPrompt = activePromptText.trim().length > 0;
+  const hasPerWorkOverride =
+    selectedAiDepth !== defaultAiDepth ||
+    (hasCustomPromptOverride && customPromptDraft.trim() !== defaultAiCustomPrompt.trim());
+
+  useEffect(() => {
+    setSelectedAiDepth(defaultAiDepth);
+    setCustomPromptDraft(defaultAiCustomPrompt);
+    setHasCustomPromptOverride(false);
+  }, [compositionQueryTitle, composer, catalog, defaultAiDepth, defaultAiCustomPrompt]);
 
   function clearAiAutoTimer() {
     if (aiAutoTimerRef.current !== null) {
@@ -321,7 +355,12 @@ function PlayerPaneImpl({
 
   async function loadCompositionNotes(
     source: 'wiki' | 'ai',
-    options: { forceRefresh?: boolean; cacheOnly?: boolean } = {},
+    options: {
+      forceRefresh?: boolean;
+      cacheOnly?: boolean;
+      aiDepth?: AiAnalysisDepth;
+      aiCustomPrompt?: string | null;
+    } = {},
   ) {
     clearAiAutoTimer();
     if (!compositionQueryTitle) {
@@ -334,6 +373,12 @@ function PlayerPaneImpl({
     }
     const forceRefresh = Boolean(options.forceRefresh);
     const cacheOnly = Boolean(options.cacheOnly);
+    const requestedDepth = options.aiDepth ?? defaultAiDepth;
+    const requestedCustomPrompt =
+      options.aiCustomPrompt !== undefined ? options.aiCustomPrompt : null;
+    if (source === 'ai') {
+      setLoadingAiDepth(requestedDepth);
+    }
     const requestId = ++compositionRequestIdRef.current;
     if (!forceRefresh) {
       setCompositionNotes(null);
@@ -352,6 +397,8 @@ function PlayerPaneImpl({
         forceRefresh,
         sourceMode: source,
         cacheOnly,
+        aiDepth: source === 'ai' ? requestedDepth : null,
+        aiCustomPrompt: source === 'ai' ? requestedCustomPrompt : null,
       });
       if (compositionRequestIdRef.current !== requestId) return;
 
@@ -366,6 +413,8 @@ function PlayerPaneImpl({
           forceRefresh: false,
           sourceMode: 'ai',
           cacheOnly: true,
+          aiDepth: defaultAiDepth,
+          aiCustomPrompt: null,
         });
         if (compositionRequestIdRef.current !== requestId) return;
         if (cachedAi.found) {
@@ -399,6 +448,8 @@ function PlayerPaneImpl({
             forceRefresh: false,
             sourceMode: 'ai',
             cacheOnly: true,
+            aiDepth: defaultAiDepth,
+            aiCustomPrompt: null,
           });
           if (compositionRequestIdRef.current !== requestId) return;
           if (cachedAi.found) {
@@ -477,9 +528,22 @@ function PlayerPaneImpl({
     void loadCompositionNotes(initialSource, {
       forceRefresh: false,
       cacheOnly: initialSource === 'ai',
+      aiDepth: defaultAiDepth,
+      aiCustomPrompt: null,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [compositionQueryTitle, composer, catalog, musicbrainzWorkId, aiEnabled, aiMode, aiTrigger, aiModel]);
+  }, [
+    compositionQueryTitle,
+    composer,
+    catalog,
+    musicbrainzWorkId,
+    aiEnabled,
+    aiMode,
+    aiTrigger,
+    aiModel,
+    defaultAiDepth,
+    defaultAiCustomPrompt,
+  ]);
 
   useEffect(() => {
     setArtistThumbFailed(false);
@@ -766,12 +830,14 @@ function PlayerPaneImpl({
                         void loadCompositionNotes('ai', {
                           forceRefresh: isViewingAi,
                           cacheOnly: false,
+                          aiDepth: selectedAiDepth,
+                          aiCustomPrompt: hasCustomPromptOverride ? customPromptDraft.trim() : null,
                         });
                       }}
                       title={
                         compositionSource === 'ai' && compositionNotes?.found
-                          ? `Regenerate AI composition analysis with ${aiModel} and update cache`
-                          : `Generate AI composition analysis with ${aiModel}`
+                          ? `Regenerate ${selectedAiDepthOption.shortLabel.toLowerCase()} AI composition analysis with ${aiModel}`
+                          : `Generate ${selectedAiDepthOption.shortLabel.toLowerCase()} AI composition analysis with ${aiModel}`
                       }
                       type="button"
                     >
@@ -781,6 +847,18 @@ function PlayerPaneImpl({
                           : compositionSource === 'ai' && compositionNotes?.found
                             ? 'Regenerate AI'
                             : 'AI Analysis'}
+                      </span>
+                    </button>
+                    <button
+                      aria-expanded={isAiControlsOpen}
+                      className={`ghost-button player-pane__note-ai-options-btn${isAiControlsOpen || hasPerWorkOverride ? ' player-pane__note-ai-options-btn--active' : ''}`}
+                      onClick={() => setIsAiControlsOpen((open) => !open)}
+                      title="Choose AI analysis depth (Concise, Detailed, In-Depth) or add a custom prompt"
+                      type="button"
+                    >
+                      <span>
+                        {selectedAiDepthOption.shortLabel}
+                        {hasActiveCustomPrompt ? ' • Custom' : ''}
                       </span>
                     </button>
                     {compositionSource === 'ai' && (
@@ -822,6 +900,144 @@ function PlayerPaneImpl({
                   </div>
                 )}
               </div>
+              {compositionQueryTitle && isAiControlsOpen && (
+                <div className="player-pane__ai-controls">
+                  <div className="player-pane__ai-controls-row">
+                    <span className="player-pane__ai-controls-label">Depth</span>
+                    <div
+                      className="player-pane__ai-depth-group"
+                      role="group"
+                      aria-label="AI analysis depth"
+                    >
+                      {AI_DEPTH_OPTIONS.map((option) => {
+                        const isActive = selectedAiDepth === option.value;
+                        return (
+                          <button
+                            aria-pressed={isActive}
+                            className={`player-pane__ai-depth-pill${isActive ? ' player-pane__ai-depth-pill--active' : ''}`}
+                            key={option.value}
+                            onClick={() => setSelectedAiDepth(option.value)}
+                            title={option.description}
+                            type="button"
+                          >
+                            {option.shortLabel}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <p className="player-pane__ai-controls-hint">
+                    {selectedAiDepthOption.description}
+                  </p>
+                  <div className="ai-prompt-chips" role="group" aria-label="Quick focus presets">
+                    {AI_PROMPT_PRESETS.map((preset) => {
+                      const isActive = customPromptDraft.includes(preset.guidance);
+                      return (
+                        <button
+                          aria-pressed={isActive}
+                          className={`ai-prompt-chip${isActive ? ' ai-prompt-chip--active' : ''}`}
+                          key={preset.id}
+                          onClick={() => {
+                            setHasCustomPromptOverride(true);
+                            setCustomPromptDraft((prev) =>
+                              togglePromptPreset(prev, preset.guidance),
+                            );
+                          }}
+                          title={preset.guidance}
+                          type="button"
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <textarea
+                    aria-label="Custom AI analysis prompt"
+                    className="player-pane__ai-prompt-input"
+                    maxLength={AI_MAX_CUSTOM_PROMPT_CHARS}
+                    onChange={(event) => {
+                      setHasCustomPromptOverride(true);
+                      setCustomPromptDraft(event.target.value);
+                    }}
+                    placeholder="Optional prompt for this composition (e.g. compare the 1877 and 1891 versions, focus on the fugato in the finale, or emphasize orchestration)…"
+                    rows={2}
+                    value={customPromptDraft}
+                  />
+                  <div className="player-pane__ai-controls-footer">
+                    <div className="player-pane__ai-controls-secondary">
+                      {customPromptDraft.trim().length > 0 && (
+                        <button
+                          className="ghost-button player-pane__ai-controls-link"
+                          onClick={() => {
+                            setHasCustomPromptOverride(true);
+                            setCustomPromptDraft('');
+                          }}
+                          type="button"
+                        >
+                          Clear prompt
+                        </button>
+                      )}
+                      {hasPerWorkOverride && (
+                        <button
+                          className="ghost-button player-pane__ai-controls-link"
+                          onClick={() => {
+                            setSelectedAiDepth(defaultAiDepth);
+                            setCustomPromptDraft(defaultAiCustomPrompt);
+                            setHasCustomPromptOverride(false);
+                          }}
+                          type="button"
+                        >
+                          Reset to default
+                        </button>
+                      )}
+                    </div>
+                    <div className="player-pane__ai-controls-actions">
+                      {compositionSource === 'ai' && compositionNotes?.found && (
+                        <button
+                          className="ghost-button player-pane__note-refresh"
+                          disabled={compositionLoading}
+                          onClick={() => {
+                            setCompositionSource('ai');
+                            void loadCompositionNotes('ai', {
+                              forceRefresh: true,
+                              cacheOnly: false,
+                              aiDepth: selectedAiDepth,
+                              aiCustomPrompt: hasCustomPromptOverride
+                                ? customPromptDraft.trim()
+                                : null,
+                            });
+                          }}
+                          title="Force a fresh regeneration bypassing cached notes"
+                          type="button"
+                        >
+                          Regenerate
+                        </button>
+                      )}
+                      <button
+                        className="ghost-button player-pane__note-ai-button"
+                        disabled={compositionLoading && compositionSource === 'ai'}
+                        onClick={() => {
+                          setCompositionSource('ai');
+                          setIsAiControlsOpen(false);
+                          void loadCompositionNotes('ai', {
+                            forceRefresh: false,
+                            cacheOnly: false,
+                            aiDepth: selectedAiDepth,
+                            aiCustomPrompt: hasCustomPromptOverride
+                              ? customPromptDraft.trim()
+                              : null,
+                          });
+                        }}
+                        type="button"
+                      >
+                        {compositionLoading && compositionSource === 'ai'
+                          ? 'Generating…'
+                          : `Analyze (${selectedAiDepthOption.shortLabel})`}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
             <div className="player-pane__note-body">
               <div className="player-pane__note-content">
@@ -833,7 +1049,7 @@ function PlayerPaneImpl({
                 {compositionQueryTitle && compositionLoading && !compositionNotes?.found && (
                   <p className="player-pane__note-placeholder">
                     {compositionSource === 'ai'
-                      ? `Generating concise composition notes with ${aiModel}…`
+                      ? `Generating ${getAiDepthOption(loadingAiDepth).shortLabel.toLowerCase()} composition analysis with ${aiModel}…`
                       : 'Looking up composition details on MusicBrainz and Wikipedia...'}
                   </p>
                 )}
@@ -848,6 +1064,10 @@ function PlayerPaneImpl({
                           void loadCompositionNotes('ai', {
                             forceRefresh: Boolean(compositionNotes?.found),
                             cacheOnly: false,
+                            aiDepth: selectedAiDepth,
+                            aiCustomPrompt: hasCustomPromptOverride
+                              ? customPromptDraft.trim()
+                              : null,
                           });
                         }}
                         type="button"
@@ -889,6 +1109,10 @@ function PlayerPaneImpl({
                           void loadCompositionNotes('ai', {
                             forceRefresh: false,
                             cacheOnly: false,
+                            aiDepth: selectedAiDepth,
+                            aiCustomPrompt: hasCustomPromptOverride
+                              ? customPromptDraft.trim()
+                              : null,
                           });
                         }}
                         type="button"
@@ -941,14 +1165,16 @@ function PlayerPaneImpl({
                           })}
                       </div>
                     )}
-                    {!compositionNotes.isAiGenerated &&
-                      compositionNotes.sections &&
-                      compositionNotes.sections.length > 0 && (
-                        <WikipediaArticleSections
-                          key={`${compositionNotes.cacheKey}:${compositionNotes.fetchedAt}`}
-                          sections={compositionNotes.sections}
-                        />
-                      )}
+                    {compositionNotes.sections && compositionNotes.sections.length > 0 && (
+                      <WikipediaArticleSections
+                        defaultExpanded={Boolean(compositionNotes.isAiGenerated)}
+                        headingLabel={
+                          compositionNotes.isAiGenerated ? 'Analysis Sections' : 'Article Sections'
+                        }
+                        key={`${compositionNotes.cacheKey}:${compositionNotes.fetchedAt}`}
+                        sections={compositionNotes.sections}
+                      />
+                    )}
                   </>
                 )}
               </div>

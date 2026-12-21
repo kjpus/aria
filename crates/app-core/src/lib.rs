@@ -139,8 +139,16 @@ impl AppCore {
         let initial_library_mappings = persisted.library.field_mappings.clone();
         let initial_library_tracks = persisted.library.tracks.clone();
 
+        let persisted_playback_preferences = persisted.settings.playback.clone();
         let mut initial_settings = persisted.settings;
+        initial_settings.playback = playback.preferences();
         ai_context::hydrate_ai_notes_settings(&database, &mut initial_settings.ai_notes);
+
+        if initial_settings.playback != persisted_playback_preferences {
+            if let Err(e) = database.save_settings_snapshot(&initial_settings) {
+                eprintln!("[app-core] failed to persist synced playback preferences: {e}");
+            }
+        }
 
         let core = Self {
             events,
@@ -1553,10 +1561,10 @@ impl AppCore {
         &self,
         playback: PlaybackPreferences,
     ) -> Result<SettingsSnapshot, AppCoreError> {
-        let playback_snapshot = self.playback.update_preferences(playback.clone()).await?;
-        let settings_snapshot = self.settings.update_playback(playback).await;
+        let update = self.playback.update_preferences(playback).await?;
+        let settings_snapshot = self.settings.update_playback(update.preferences).await;
         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
-            playback_snapshot,
+            update.playback_snapshot,
         )));
         self.emit(AppEvent::Settings(Box::new(settings_snapshot.clone())));
         Ok(settings_snapshot)

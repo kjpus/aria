@@ -40,7 +40,7 @@ class AutoTitleFormatterTest {
         val work = "Sonata No. 1 for Solo Violin in G Minor, BWV 1001"
         val row3 = "Bach / Milstein"
         val subtitle = AutoTitleFormatter.formatSubtitle(
-            workTitle = work,
+            row2Text = work,
             row3Credits = row3,
             fallbackArtist = "Johann Sebastian Bach • Nathan Milstein",
             isCarMode = true
@@ -51,11 +51,11 @@ class AutoTitleFormatterTest {
         assertTrue(lines[0].startsWith("Sonata No. 1 for Solo Violin"))
         assertEquals(row3, lines[1])
 
-        // Standalone work (empty workTitle) places credits directly without blank line
+        // Standalone work (empty row2Text) places credits directly without blank line
         assertEquals(
             "Strauss / Solti / Runkel / Vienna Philharmonic",
             AutoTitleFormatter.formatSubtitle(
-                workTitle = "",
+                row2Text = "",
                 row3Credits = "Strauss / Solti / Runkel / Vienna Philharmonic",
                 fallbackArtist = "Richard Strauss • Sir Georg Solti",
                 isCarMode = true
@@ -66,12 +66,79 @@ class AutoTitleFormatterTest {
         assertEquals(
             "Johann Sebastian Bach • Nathan Milstein",
             AutoTitleFormatter.formatSubtitle(
-                workTitle = work,
+                row2Text = work,
                 row3Credits = row3,
                 fallbackArtist = "Johann Sebastian Bach • Nathan Milstein",
                 isCarMode = false
             )
         )
+    }
+
+    @Test
+    fun placesLongerWorkOnRowOneAndShorterTitleOnRowTwo() {
+        val work = "Sonata No. 1 for Solo Violin in G Minor, BWV 1001"
+        val movement = "II. Fuga. Allegro"
+        val resolved = AutoTitleFormatter.resolveRow1AndRow2(
+            workTitle = work,
+            movementTitle = movement,
+            fallbackTitle = "$work: $movement",
+            isCarMode = true
+        )
+        assertEquals(work, resolved.row1)
+        assertEquals(movement, resolved.row2)
+        assertTrue(AutoTitleFormatter.shouldScrollTitle(resolved.row1, isCarMode = true, scrollEnabled = true))
+
+        val subtitle = AutoTitleFormatter.formatSubtitle(
+            row2Text = resolved.row2,
+            row3Credits = "Bach / Milstein",
+            fallbackArtist = "Johann Sebastian Bach • Nathan Milstein",
+            isCarMode = true
+        )
+        assertEquals("II. Fuga. Allegro\nBach / Milstein", subtitle)
+    }
+
+    @Test
+    fun keepsTitleOnRowOneWhenTitleIsLongerOrEqualToWork() {
+        val shortWork = "Don Giovanni, K. 527"
+        val longMovement = "Act 2: \"Non mi dir, bell'idol mio\""
+        val resolved = AutoTitleFormatter.resolveRow1AndRow2(
+            workTitle = shortWork,
+            movementTitle = longMovement,
+            fallbackTitle = "$shortWork: $longMovement",
+            isCarMode = true
+        )
+        assertEquals(longMovement, resolved.row1)
+        assertEquals(shortWork, resolved.row2)
+
+        // Equal lengths keep movement/title on Row 1 and work on Row 2
+        val tie = AutoTitleFormatter.resolveRow1AndRow2(
+            workTitle = "Partita No. 2",
+            movementTitle = "Allemande I..",
+            fallbackTitle = "Partita No. 2: Allemande I..",
+            isCarMode = true
+        )
+        assertEquals("Allemande I..", tie.row1)
+        assertEquals("Partita No. 2", tie.row2)
+
+        // Standalone work (empty workTitle) keeps title on Row 1 and empty Row 2
+        val standalone = AutoTitleFormatter.resolveRow1AndRow2(
+            workTitle = "",
+            movementTitle = "Nocturne in E-Flat Major, Op. 9, No. 2",
+            fallbackTitle = "Nocturne in E-Flat Major, Op. 9, No. 2",
+            isCarMode = true
+        )
+        assertEquals("Nocturne in E-Flat Major, Op. 9, No. 2", standalone.row1)
+        assertEquals("", standalone.row2)
+
+        // Outside car mode uses fallbackTitle and leaves row2 empty
+        val nonCar = AutoTitleFormatter.resolveRow1AndRow2(
+            workTitle = shortWork,
+            movementTitle = longMovement,
+            fallbackTitle = "$shortWork: $longMovement",
+            isCarMode = false
+        )
+        assertEquals("$shortWork: $longMovement", nonCar.row1)
+        assertEquals("", nonCar.row2)
     }
 
     @Test

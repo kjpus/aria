@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::settings::AiAnalysisDepth;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContextEntityKind {
@@ -58,6 +60,10 @@ pub struct ContextLookupRequest {
     pub source_mode: ContextSourceMode,
     #[serde(default)]
     pub cache_only: bool,
+    #[serde(default)]
+    pub ai_depth: Option<AiAnalysisDepth>,
+    #[serde(default)]
+    pub ai_custom_prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

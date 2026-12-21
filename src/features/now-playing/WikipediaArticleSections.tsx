@@ -1,8 +1,10 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ContextArticleSection } from '../../types/aria';
 
 type WikipediaArticleSectionsProps = {
   sections: ContextArticleSection[];
+  headingLabel?: string;
+  defaultExpanded?: boolean;
 };
 
 function splitParagraphs(content: string): string[] {
@@ -74,11 +76,24 @@ function SectionParagraphs({ content }: { content: string }) {
   );
 }
 
-export function WikipediaArticleSections({ sections }: WikipediaArticleSectionsProps) {
+export function WikipediaArticleSections({
+  sections,
+  headingLabel = 'Article Sections',
+  defaultExpanded = false,
+}: WikipediaArticleSectionsProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const [allExpanded, setAllExpanded] = useState(false);
+  const [allExpanded, setAllExpanded] = useState(defaultExpanded);
 
   const totalPanels = useMemo(() => countDisclosurePanels(sections), [sections]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container || !defaultExpanded) return;
+    container.querySelectorAll('details').forEach((el) => {
+      el.open = true;
+    });
+    setAllExpanded(true);
+  }, [defaultExpanded]);
 
   const syncExpandedState = useCallback(() => {
     const container = containerRef.current;
@@ -110,7 +125,7 @@ export function WikipediaArticleSections({ sections }: WikipediaArticleSectionsP
     <div className="player-pane__wiki-sections" ref={containerRef}>
       <div className="player-pane__wiki-header">
         <span className="player-pane__wiki-label">
-          Article Sections ({sections.length})
+          {headingLabel} ({sections.length})
         </span>
         {totalPanels > 1 && (
           <button

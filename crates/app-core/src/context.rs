@@ -4053,6 +4053,8 @@ mod tests {
             force_refresh: false,
             source_mode: ContextSourceMode::Auto,
             cache_only: false,
+            ai_depth: None,
+            ai_custom_prompt: None,
         };
         assert_eq!(build_cache_key(&req), "composer:antonin-dvorak");
 
@@ -4285,6 +4287,8 @@ mod tests {
             force_refresh: false,
             source_mode: ContextSourceMode::Auto,
             cache_only: false,
+            ai_depth: None,
+            ai_custom_prompt: None,
         };
         assert_eq!(
             select_best_wikipedia_hit(&hits, &req).as_deref(),
@@ -4435,6 +4439,8 @@ mod tests {
             force_refresh: false,
             source_mode: ContextSourceMode::Auto,
             cache_only: false,
+            ai_depth: None,
+            ai_custom_prompt: None,
         };
 
         assert_eq!(
@@ -4719,6 +4725,8 @@ IMSLP score.
             force_refresh: false,
             source_mode: ContextSourceMode::Auto,
             cache_only: false,
+            ai_depth: None,
+            ai_custom_prompt: None,
         };
 
         assert_eq!(clean_catalog_for_lookup("Hob. I:11: IV"), "Hob. I:11");
@@ -4820,6 +4828,8 @@ IMSLP score.
             force_refresh: false,
             source_mode: ContextSourceMode::Wiki,
             cache_only: false,
+            ai_depth: None,
+            ai_custom_prompt: None,
         };
 
         let cleaned = clean_composition_title_with_composer(&req.title, Some("Strauss"));
@@ -4992,6 +5002,8 @@ IMSLP score.
             force_refresh: false,
             source_mode: ContextSourceMode::Wiki,
             cache_only: false,
+            ai_depth: None,
+            ai_custom_prompt: None,
         };
 
         let cleaned = clean_composition_title_with_composer(&req.title, Some("Tchaïkovski"));

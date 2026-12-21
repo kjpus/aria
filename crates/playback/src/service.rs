@@ -77,6 +77,12 @@ pub struct OutputDeviceRefresh {
     pub updated_preferences: Option<PlaybackPreferences>,
 }
 
+#[derive(Debug, Clone)]
+pub struct PlaybackPreferencesUpdate {
+    pub playback_snapshot: PlaybackSnapshot,
+    pub preferences: PlaybackPreferences,
+}
+
 struct PlaybackBackend {
     shared_output: Option<MixerDeviceSink>,
     output_device: OutputDeviceSnapshot,
@@ -157,6 +163,14 @@ impl ActivePlayback {
         }
     }
 
+    fn set_volume(&self, volume: f32) {
+        match self {
+            Self::Shared { player, .. } => player.set_volume(volume),
+            #[cfg(any(target_os = "windows", target_os = "android"))]
+            Self::Exclusive { player, .. } => player.set_volume(volume),
+        }
+    }
+
     fn request(&self) -> &PlayTrackRequest {
         match self {
             Self::Shared { request, .. } => request,
@@ -222,9 +236,10 @@ impl PlaybackService {
         preferences: PlaybackPreferences,
         session: PlaybackSessionSnapshot,
     ) -> Self {
-        let preferences = normalize_playback_preferences(preferences);
+        let mut preferences = normalize_playback_preferences(preferences);
         let output_device = resolve_output_snapshot(&preferences, false)
             .unwrap_or_else(|_| OutputDeviceSnapshot::default());
+        apply_startup_device_volume(&mut preferences, &output_device);
         let normalized_session = normalize_session(session);
         let current_track = normalized_session
             .current_queue_index
@@ -310,6 +325,14 @@ impl PlaybackService {
             .then(|| next_req.queue_item.id.clone())
     }
 
+    pub fn preferences(&self) -> PlaybackPreferences {
+        self.backend
+            .lock()
+            .expect("playback backend poisoned")
+            .preferences
+            .clone()
+    }
+
     pub fn list_output_devices(&self) -> Result<Vec<OutputDeviceSnapshot>, PlaybackError> {
         list_output_devices()
     }
@@ -339,18 +362,34 @@ impl PlaybackService {
             #[cfg(not(target_os = "android"))]
             let usb_newly_available = false;
 
+            #[cfg(not(target_os = "android"))]
+            let system_default_changed = backend.preferences.output_device_id.is_none()
+                && devices
+                    .iter()
+                    .find(|device| device.is_default)
+                    .is_some_and(|default_dev| default_dev.id != backend.output_device.id);
+
+            #[cfg(target_os = "android")]
+            let system_default_changed = false;
+
             if selected_device_missing
                 || (backend.active.is_some() && !active_device_available)
                 || usb_newly_available
+                || system_default_changed
             {
                 let mut fallback_preferences = backend.preferences.clone();
                 if selected_device_missing {
                     fallback_preferences.output_device_id = None;
                 }
-                if fallback_preferences != previous_preferences {
-                    updated_preferences = Some(fallback_preferences.clone());
+                if fallback_preferences.exclusive_mode
+                    && !exclusive_capable_for_preferences(&fallback_preferences)
+                {
+                    fallback_preferences.exclusive_mode = false;
                 }
-                rebind_output(&mut backend, fallback_preferences.clone(), false)?;
+                rebind_output(&mut backend, fallback_preferences, false)?;
+                if backend.preferences != previous_preferences {
+                    updated_preferences = Some(backend.preferences.clone());
+                }
                 changed = true;
             } else if let Some(current_snapshot) = devices
                 .iter()
@@ -369,7 +408,19 @@ impl PlaybackService {
                 let merged_snapshot =
                     snapshot_with_backend_label(default_snapshot, backend_backend_label(&backend));
                 if merged_snapshot != backend.output_device {
+                    let mut next_preferences = backend.preferences.clone();
+                    apply_device_volume_transition(
+                        &backend.preferences,
+                        &backend.output_device,
+                        &mut next_preferences,
+                        &merged_snapshot,
+                    );
+                    backend.preferences = next_preferences;
+                    backend.shared_output = None;
                     backend.output_device = merged_snapshot;
+                    if backend.preferences != previous_preferences {
+                        updated_preferences = Some(backend.preferences.clone());
+                    }
                     changed = true;
                 }
             }
@@ -390,22 +441,33 @@ impl PlaybackService {
     pub async fn update_preferences(
         &self,
         preferences: PlaybackPreferences,
-    ) -> Result<PlaybackSnapshot, PlaybackError> {
-        let preferences = normalize_playback_preferences(preferences);
+    ) -> Result<PlaybackPreferencesUpdate, PlaybackError> {
+        let mut next = normalize_playback_preferences(preferences);
 
-        {
+        let canonical_preferences = {
             let mut backend = self.backend.lock().expect("playback backend poisoned");
-            if output_binding_changed(&backend.preferences, &preferences) {
-                rebind_output(&mut backend, preferences, true)?;
+            if output_binding_changed(&backend.preferences, &next) {
+                rebind_output(&mut backend, next, true)?;
             } else {
-                backend.preferences = preferences;
+                let current_device = backend.output_device.clone();
+                apply_device_volume_transition(
+                    &backend.preferences,
+                    &current_device,
+                    &mut next,
+                    &current_device,
+                );
+                backend.preferences = next;
                 apply_active_volume(&backend);
             }
-        }
+            backend.preferences.clone()
+        };
 
         let mut state = self.state.write().await;
         self.refresh_state(&mut state);
-        Ok(state.clone())
+        Ok(PlaybackPreferencesUpdate {
+            playback_snapshot: state.clone(),
+            preferences: canonical_preferences,
+        })
     }
 
     pub async fn play(&self) -> Result<PlaybackSnapshot, PlaybackError> {
@@ -1343,6 +1405,7 @@ fn jump_to_queue_index(
         if prewarmed.request().queue_item.id == request.queue_item.id {
             #[cfg(target_os = "android")]
             let prewarmed_spec = prewarmed.audio_spec();
+            prewarmed.set_volume(backend.preferences.volume);
             if !start_paused {
                 prewarmed.play();
             }
@@ -1633,7 +1696,7 @@ fn rebind_output(
     preferences: PlaybackPreferences,
     strict_selected: bool,
 ) -> Result<(), PlaybackError> {
-    let preferences = normalize_playback_preferences(preferences);
+    let mut preferences = normalize_playback_preferences(preferences);
 
     if preferences.exclusive_mode && !exclusive_capable_for_preferences(&preferences) {
         return Err(PlaybackError::ExclusiveModeUnavailable);
@@ -1653,9 +1716,18 @@ fn rebind_output(
         || backend.output_device.name.to_lowercase().contains("headphones");
 
     let resolved_snapshot = resolve_output_snapshot(&preferences, strict_selected)?;
+    apply_device_volume_transition(
+        &backend.preferences,
+        &backend.output_device,
+        &mut preferences,
+        &resolved_snapshot,
+    );
     #[cfg(target_os = "android")]
     let now_speaker = resolved_snapshot.is_default && !resolved_snapshot.is_usb;
 
+    if let Some(stale) = backend.prewarmed.take() {
+        std::thread::spawn(move || drop(stale));
+    }
     backend.preferences = preferences;
     backend.shared_output = None;
     backend.output_device = resolved_snapshot;
@@ -1686,11 +1758,11 @@ fn rebind_output(
 fn apply_active_volume(backend: &PlaybackBackend) {
     let volume = backend.preferences.volume;
 
-    match backend.active.as_ref() {
-        Some(ActivePlayback::Shared { player, .. }) => player.set_volume(volume),
-        #[cfg(any(target_os = "windows", target_os = "android"))]
-        Some(ActivePlayback::Exclusive { player, .. }) => player.set_volume(volume),
-        None => {}
+    if let Some(active) = backend.active.as_ref() {
+        active.set_volume(volume);
+    }
+    if let Some(prewarmed) = backend.prewarmed.as_ref() {
+        prewarmed.set_volume(volume);
     }
 }
 
@@ -2325,10 +2397,113 @@ fn output_binding_changed(
         || current.exclusive_mode != next.exclusive_mode
 }
 
+fn volume_key_for_device(device: &OutputDeviceSnapshot) -> Option<String> {
+    if device.backend == "placeholder" {
+        return None;
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let name = device.name.trim();
+        if !name.is_empty() {
+            return Some(format!("android:{name}"));
+        }
+    }
+
+    let id = device.id.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn merge_device_volumes(
+    authoritative: &std::collections::BTreeMap<String, f32>,
+    incoming: &std::collections::BTreeMap<String, f32>,
+) -> std::collections::BTreeMap<String, f32> {
+    let mut merged = std::collections::BTreeMap::new();
+    for (key, volume) in incoming {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            merged.insert(trimmed.to_string(), normalize_volume(*volume));
+        }
+    }
+    for (key, volume) in authoritative {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() {
+            merged.insert(trimmed.to_string(), normalize_volume(*volume));
+        }
+    }
+    merged
+}
+
+fn apply_startup_device_volume(
+    preferences: &mut PlaybackPreferences,
+    active_device: &OutputDeviceSnapshot,
+) {
+    let Some(key) = volume_key_for_device(active_device) else {
+        return;
+    };
+
+    if let Some(&saved_volume) = preferences.device_volumes.get(&key) {
+        preferences.volume = normalize_volume(saved_volume);
+    } else {
+        preferences.device_volumes.insert(key, preferences.volume);
+    }
+}
+
+fn apply_device_volume_transition(
+    current_preferences: &PlaybackPreferences,
+    current_device: &OutputDeviceSnapshot,
+    next_preferences: &mut PlaybackPreferences,
+    next_device: &OutputDeviceSnapshot,
+) {
+    let current_volume = normalize_volume(current_preferences.volume);
+    let old_key = volume_key_for_device(current_device);
+    let new_key = volume_key_for_device(next_device);
+
+    next_preferences.device_volumes = merge_device_volumes(
+        &current_preferences.device_volumes,
+        &next_preferences.device_volumes,
+    );
+
+    if old_key != new_key {
+        if let Some(key) = old_key {
+            next_preferences.device_volumes.insert(key, current_volume);
+        }
+        if let Some(key) = new_key {
+            if let Some(&saved_volume) = next_preferences.device_volumes.get(&key) {
+                next_preferences.volume = normalize_volume(saved_volume);
+            } else {
+                next_preferences.volume = current_volume;
+                next_preferences
+                    .device_volumes
+                    .insert(key, next_preferences.volume);
+            }
+        }
+    } else {
+        next_preferences.volume = normalize_volume(next_preferences.volume);
+        if let Some(key) = new_key {
+            next_preferences
+                .device_volumes
+                .insert(key, next_preferences.volume);
+        }
+    }
+}
+
 fn normalize_playback_preferences(
     mut preferences: PlaybackPreferences,
 ) -> PlaybackPreferences {
     preferences.volume = normalize_volume(preferences.volume);
+    preferences.device_volumes = preferences
+        .device_volumes
+        .into_iter()
+        .filter_map(|(key, volume)| {
+            let trimmed = key.trim();
+            (!trimmed.is_empty()).then(|| (trimmed.to_string(), normalize_volume(volume)))
+        })
+        .collect();
     preferences
 }
 
@@ -2740,5 +2915,230 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&wav_path);
+    }
+
+    fn make_output_device(id: &str, name: &str, is_default: bool) -> OutputDeviceSnapshot {
+        OutputDeviceSnapshot {
+            id: id.into(),
+            name: name.into(),
+            backend: "rodio / WASAPI shared".into(),
+            exclusive_capable: true,
+            is_default,
+            is_usb: id.contains("dac"),
+            is_bluetooth: false,
+        }
+    }
+
+    #[test]
+    fn test_startup_volume_seeds_legacy_preferences_and_restores_saved_device_volume() {
+        let speaker = make_output_device("wasapi:speaker", "Internal Speaker", true);
+        let dac = make_output_device("wasapi:usb-dac", "External USB DAC", false);
+
+        // Legacy upgrade: no device_volumes saved yet -> seed active device from legacy volume
+        let mut legacy = PlaybackPreferences {
+            output_device_id: None,
+            exclusive_mode: false,
+            volume: 0.35,
+            device_volumes: std::collections::BTreeMap::new(),
+        };
+        apply_startup_device_volume(&mut legacy, &speaker);
+        assert!((legacy.volume - 0.35).abs() < f32::EPSILON);
+        assert!(
+            (legacy.device_volumes[&volume_key_for_device(&speaker).unwrap()] - 0.35).abs()
+                < f32::EPSILON
+        );
+
+        // Restart when OS default switched to DAC while app was closed -> restore DAC's saved volume
+        legacy
+            .device_volumes
+            .insert(volume_key_for_device(&dac).unwrap(), 1.0);
+        apply_startup_device_volume(&mut legacy, &dac);
+        assert!((legacy.volume - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_device_volume_transition_remembers_each_device_independently() {
+        let speaker = make_output_device("wasapi:speaker", "Internal Speaker", true);
+        let dac = make_output_device("wasapi:usb-dac", "External USB DAC", false);
+        let hdmi = make_output_device("wasapi:hdmi", "HDMI Monitor", false);
+
+        // Start on speaker at 30%
+        let mut current_prefs = PlaybackPreferences {
+            output_device_id: None,
+            exclusive_mode: false,
+            volume: 0.30,
+            device_volumes: std::collections::BTreeMap::new(),
+        };
+        apply_startup_device_volume(&mut current_prefs, &speaker);
+
+        // Switch to USB DAC (unseen): keeps 30% safely without jumping to 100%
+        let mut to_dac = current_prefs.clone();
+        to_dac.output_device_id = Some(dac.id.clone());
+        apply_device_volume_transition(&current_prefs, &speaker, &mut to_dac, &dac);
+        assert!((to_dac.volume - 0.30).abs() < f32::EPSILON);
+        assert!(
+            (to_dac.device_volumes[&volume_key_for_device(&speaker).unwrap()] - 0.30).abs()
+                < f32::EPSILON
+        );
+        current_prefs = to_dac;
+
+        // Adjust USB DAC to 100% (hardware knob controls DAC loudness)
+        let mut dac_full = current_prefs.clone();
+        dac_full.volume = 1.0;
+        apply_device_volume_transition(&current_prefs, &dac, &mut dac_full, &dac);
+        assert!((dac_full.volume - 1.0).abs() < f32::EPSILON);
+        current_prefs = dac_full;
+
+        // Switch to HDMI (unseen) and set it to 60%
+        let mut to_hdmi = current_prefs.clone();
+        to_hdmi.output_device_id = Some(hdmi.id.clone());
+        apply_device_volume_transition(&current_prefs, &dac, &mut to_hdmi, &hdmi);
+        assert!((to_hdmi.volume - 1.0).abs() < f32::EPSILON);
+        current_prefs = to_hdmi;
+
+        let mut hdmi_adjusted = current_prefs.clone();
+        hdmi_adjusted.volume = 0.60;
+        apply_device_volume_transition(&current_prefs, &hdmi, &mut hdmi_adjusted, &hdmi);
+        current_prefs = hdmi_adjusted;
+
+        // Switch back to Speaker -> restores 30%
+        let mut back_to_speaker = current_prefs.clone();
+        back_to_speaker.output_device_id = None;
+        apply_device_volume_transition(&current_prefs, &hdmi, &mut back_to_speaker, &speaker);
+        assert!((back_to_speaker.volume - 0.30).abs() < f32::EPSILON);
+        current_prefs = back_to_speaker;
+
+        // Explicitly select Speaker (same concrete device as system default) -> stays 30%
+        let mut explicit_speaker = current_prefs.clone();
+        explicit_speaker.output_device_id = Some(speaker.id.clone());
+        apply_device_volume_transition(&current_prefs, &speaker, &mut explicit_speaker, &speaker);
+        assert!((explicit_speaker.volume - 0.30).abs() < f32::EPSILON);
+        current_prefs = explicit_speaker;
+
+        // Switch back to USB DAC -> restores 100%
+        let mut back_to_dac = current_prefs.clone();
+        back_to_dac.output_device_id = Some(dac.id.clone());
+        apply_device_volume_transition(&current_prefs, &speaker, &mut back_to_dac, &dac);
+        assert!((back_to_dac.volume - 1.0).abs() < f32::EPSILON);
+        current_prefs = back_to_dac;
+
+        // Switch back to HDMI -> restores 60%
+        let mut back_to_hdmi = current_prefs.clone();
+        back_to_hdmi.output_device_id = Some(hdmi.id.clone());
+        apply_device_volume_transition(&current_prefs, &dac, &mut back_to_hdmi, &hdmi);
+        assert!((back_to_hdmi.volume - 0.60).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_device_volume_transition_preserves_authoritative_map_against_stale_frontend_payload() {
+        let speaker = make_output_device("wasapi:speaker", "Internal Speaker", true);
+        let dac = make_output_device("wasapi:usb-dac", "External USB DAC", false);
+        let speaker_key = volume_key_for_device(&speaker).unwrap();
+        let dac_key = volume_key_for_device(&dac).unwrap();
+
+        let current_prefs = PlaybackPreferences {
+            output_device_id: Some(speaker.id.clone()),
+            exclusive_mode: false,
+            volume: 0.40,
+            device_volumes: std::collections::BTreeMap::from([
+                (speaker_key.clone(), 0.40),
+                (dac_key.clone(), 1.0),
+            ]),
+        };
+
+        // Simulate a stale frontend update that lacks the DAC entry while adjusting speaker volume
+        let mut stale_incoming = PlaybackPreferences {
+            output_device_id: Some(speaker.id.clone()),
+            exclusive_mode: false,
+            volume: 0.55,
+            device_volumes: std::collections::BTreeMap::from([(speaker_key.clone(), 0.20)]),
+        };
+        apply_device_volume_transition(&current_prefs, &speaker, &mut stale_incoming, &speaker);
+
+        assert!((stale_incoming.volume - 0.55).abs() < f32::EPSILON);
+        assert!((stale_incoming.device_volumes[&speaker_key] - 0.55).abs() < f32::EPSILON);
+        assert!((stale_incoming.device_volumes[&dac_key] - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn test_placeholder_device_is_never_persisted_in_device_volumes() {
+        let placeholder = OutputDeviceSnapshot::default();
+        let speaker = make_output_device("wasapi:speaker", "Internal Speaker", true);
+        let speaker_key = volume_key_for_device(&speaker).unwrap();
+
+        assert_eq!(volume_key_for_device(&placeholder), None);
+
+        let mut prefs = PlaybackPreferences {
+            output_device_id: None,
+            exclusive_mode: false,
+            volume: 0.80,
+            device_volumes: std::collections::BTreeMap::from([(speaker_key.clone(), 0.25)]),
+        };
+        apply_startup_device_volume(&mut prefs, &placeholder);
+        assert_eq!(prefs.device_volumes.len(), 1);
+        assert!(!prefs.device_volumes.contains_key("system-default"));
+
+        let mut next = prefs.clone();
+        apply_device_volume_transition(&prefs, &placeholder, &mut next, &speaker);
+        assert!((next.volume - 0.25).abs() < f32::EPSILON);
+        assert!(!next.device_volumes.contains_key("system-default"));
+    }
+
+    #[test]
+    fn test_normalize_playback_preferences_clamps_device_volumes_and_drops_empty_keys() {
+        let normalized = normalize_playback_preferences(PlaybackPreferences {
+            output_device_id: None,
+            exclusive_mode: false,
+            volume: 1.5,
+            device_volumes: std::collections::BTreeMap::from([
+                ("".into(), 0.5),
+                ("   ".into(), 0.5),
+                ("wasapi:low".into(), -0.2),
+                ("wasapi:high".into(), 2.5),
+                ("wasapi:nan".into(), f32::NAN),
+                (" wasapi:trimmed ".into(), 0.42),
+            ]),
+        });
+
+        assert!((normalized.volume - 1.0).abs() < f32::EPSILON);
+        assert_eq!(normalized.device_volumes.len(), 4);
+        assert!((normalized.device_volumes["wasapi:low"] - 0.0).abs() < f32::EPSILON);
+        assert!((normalized.device_volumes["wasapi:high"] - 1.0).abs() < f32::EPSILON);
+        assert!((normalized.device_volumes["wasapi:nan"] - 1.0).abs() < f32::EPSILON);
+        assert!((normalized.device_volumes["wasapi:trimmed"] - 0.42).abs() < f32::EPSILON);
+    }
+
+    #[tokio::test]
+    async fn test_update_preferences_volume_records_active_device_and_returns_canonical_preferences() {
+        let service = PlaybackService::new();
+        let active_device = make_output_device("wasapi:test-speaker", "Test Speaker", true);
+        let dac_key = "wasapi:test-dac".to_string();
+        let speaker_key = volume_key_for_device(&active_device).unwrap();
+
+        {
+            let mut backend = service.backend.lock().unwrap();
+            backend.output_device = active_device.clone();
+            backend.preferences.output_device_id = Some(active_device.id.clone());
+            backend.preferences.volume = 0.40;
+            backend.preferences.device_volumes = std::collections::BTreeMap::from([
+                (speaker_key.clone(), 0.40),
+                (dac_key.clone(), 1.0),
+            ]);
+        }
+
+        let update = service
+            .update_preferences(PlaybackPreferences {
+                output_device_id: Some(active_device.id.clone()),
+                exclusive_mode: false,
+                volume: 0.65,
+                device_volumes: std::collections::BTreeMap::new(),
+            })
+            .await
+            .expect("volume update on same device should succeed");
+
+        assert!((update.preferences.volume - 0.65).abs() < f32::EPSILON);
+        assert!((update.preferences.device_volumes[&speaker_key] - 0.65).abs() < f32::EPSILON);
+        assert!((update.preferences.device_volumes[&dac_key] - 1.0).abs() < f32::EPSILON);
+        assert_eq!(service.preferences(), update.preferences);
     }
 }

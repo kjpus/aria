@@ -10,6 +10,11 @@ object AutoTitleFormatter {
     const val INITIAL_HOLD_MS = 1500L
     const val STEP_MS = 380L
 
+    data class AutoRowTexts(
+        val row1: String,
+        val row2: String
+    )
+
     private class PaintMeasurer(bold: Boolean) {
         private val paint: Paint?
         private val unitWidth: Float
@@ -60,6 +65,37 @@ object AutoTitleFormatter {
 
     fun visualWidth(text: String, bold: Boolean = true): Float =
         if (bold) boldMeasurer.measureEm(text) else regularMeasurer.measureEm(text)
+
+    /**
+     * Resolves Row 1 (scrollable DISPLAY_TITLE) and Row 2 (static first line of DISPLAY_SUBTITLE)
+     * in Android Auto car mode.
+     *
+     * When both a work name and a movement/part title are present, places whichever is visually
+     * wider on Row 1 (so the longer string gets the scrolling marquee) and the shorter string on
+     * static Row 2. On ties, keeps movement/title on Row 1 and work on Row 2.
+     */
+    fun resolveRow1AndRow2(
+        workTitle: String,
+        movementTitle: String,
+        fallbackTitle: String,
+        isCarMode: Boolean
+    ): AutoRowTexts {
+        val cleanFallback = normalizeTitle(fallbackTitle)
+        if (!isCarMode) {
+            return AutoRowTexts(row1 = cleanFallback, row2 = "")
+        }
+        val cleanWork = normalizeTitle(workTitle)
+        val cleanTitle = normalizeTitle(movementTitle).ifEmpty { cleanFallback }
+        if (cleanWork.isEmpty() || cleanWork.equals(cleanTitle, ignoreCase = true)) {
+            return AutoRowTexts(row1 = cleanTitle, row2 = "")
+        }
+        val workIsLonger = visualWidth(cleanWork, bold = true) > visualWidth(cleanTitle, bold = true)
+        return if (workIsLonger) {
+            AutoRowTexts(row1 = cleanWork, row2 = cleanTitle)
+        } else {
+            AutoRowTexts(row1 = cleanTitle, row2 = cleanWork)
+        }
+    }
 
     fun shouldScrollTitle(
         title: String,
@@ -116,12 +152,12 @@ object AutoTitleFormatter {
     }
 
     fun formatSubtitle(
-        workTitle: String,
+        row2Text: String,
         row3Credits: String,
         fallbackArtist: String,
         isCarMode: Boolean
     ): String {
-        val cleanWork = normalizeTitle(workTitle)
+        val cleanRow2 = normalizeTitle(row2Text)
         val cleanRow3 = row3Credits.trim()
         val cleanFallback = fallbackArtist.trim()
 
@@ -129,12 +165,12 @@ object AutoTitleFormatter {
             return cleanFallback
         }
 
-        if (cleanWork.isNotEmpty() && cleanRow3.isNotEmpty()) {
-            val row2 = truncateByVisualWidth(cleanWork, ROW2_MAX_VISUAL_WIDTH, bold = false)
+        if (cleanRow2.isNotEmpty() && cleanRow3.isNotEmpty()) {
+            val row2 = truncateByVisualWidth(cleanRow2, ROW2_MAX_VISUAL_WIDTH, bold = false)
             return "$row2\n$cleanRow3"
         }
-        if (cleanWork.isNotEmpty()) {
-            return cleanWork
+        if (cleanRow2.isNotEmpty()) {
+            return cleanRow2
         }
         if (cleanRow3.isNotEmpty()) {
             return cleanRow3

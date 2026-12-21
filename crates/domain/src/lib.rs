@@ -47,9 +47,9 @@ pub use playback::{
 pub use playlist::{Playlist, PlaylistImportPreview, PlaylistSnapshot, PreviewTrack};
 pub use settings::{
     default_album_track_table_settings, default_playlist_track_table_settings,
-    default_track_table_settings, AiCacheStats, AiModelOption, AiNotesMode, AiNotesProvider,
-    AiNotesSettings, AiNotesSettingsUpdate, AiNotesTrigger, PlaybackPreferences, SettingsSnapshot,
-    ThemePreference, TrackSortCriterion, TrackSortDirection, TrackTableSettings,
+    default_track_table_settings, AiAnalysisDepth, AiCacheStats, AiModelOption, AiNotesMode,
+    AiNotesProvider, AiNotesSettings, AiNotesSettingsUpdate, AiNotesTrigger, PlaybackPreferences,
+    SettingsSnapshot, ThemePreference, TrackSortCriterion, TrackSortDirection, TrackTableSettings,
 };
 
 use serde::{Deserialize, Serialize};

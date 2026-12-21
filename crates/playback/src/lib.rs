@@ -14,7 +14,7 @@
 pub(crate) mod resample;
 mod service;
 
-pub use service::{PlaybackError, PlaybackService};
+pub use service::{PlaybackError, PlaybackPreferencesUpdate, PlaybackService};
 #[cfg(target_os = "android")]
 pub use service::{refresh_playback_service, register_android_context};
 

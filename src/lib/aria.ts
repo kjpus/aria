@@ -268,6 +268,9 @@ let previewBootstrap: AppBootstrap = {
       outputDeviceId: null,
       exclusiveMode: false,
       volume: 1,
+      deviceVolumes: {
+        'system-default': 1,
+      },
     },
     autoSyncOnStartup: false,
     remoteStorageOnly: false,
@@ -979,23 +982,61 @@ export async function fetchContextNotes(
         modelId: previewBootstrap.settings.aiNotes?.model ?? 'gemini-2.5-flash',
       };
     }
+    const aiDepth =
+      request.aiDepth ?? previewBootstrap.settings.aiNotes?.detailLevel ?? 'concise';
+    const aiPrompt =
+      request.aiCustomPrompt !== undefined && request.aiCustomPrompt !== null
+        ? request.aiCustomPrompt.trim()
+        : (previewBootstrap.settings.aiNotes?.customPrompt ?? '').trim();
+    const depthLabel =
+      aiDepth === 'in_depth' ? 'In-Depth' : aiDepth === 'detailed' ? 'Detailed' : 'Concise';
+    const aiSourceParts = ['Gemini (Preview)'];
+    if (aiDepth !== 'concise') {
+      aiSourceParts.push(depthLabel);
+    }
+    if (aiPrompt) {
+      aiSourceParts.push('Custom prompt');
+    }
     return {
-      cacheKey: `${isAi ? 'ai:' : ''}preview:${request.kind}:${cleanTitle.toLowerCase()}`,
+      cacheKey: `${isAi ? `ai:${aiDepth}:` : ''}preview:${request.kind}:${cleanTitle.toLowerCase()}`,
       kind: request.kind,
       found: true,
       title: cleanTitle,
       subtitle: isAi
-        ? 'Preview mode — live Gemini program notes run in the desktop app'
+        ? `Preview mode (${depthLabel}) — live Gemini program notes run in the desktop app`
         : request.kind === 'composition'
           ? 'Preview mode — live Wikipedia & MusicBrainz lookup runs in the desktop/mobile app'
           : 'Preview mode biographical profile',
       summary: isAi
-        ? `In the desktop app, Aria generates concise, structured Gemini program notes for "${cleanTitle}" using your configured model and caches them permanently per composition in SQLite.`
+        ? `Form & Tonality: In the desktop app, Aria generates ${depthLabel.toLowerCase()} Gemini program notes for "${cleanTitle}" using your configured model and caches them per composition and depth in SQLite.\n\nThemes: Detailed and In-Depth modes expand thematic, harmonic, and structural analysis alongside dedicated sections below.${aiPrompt ? `\n\nHistorical Background: Active prompt guidance — "${aiPrompt}".` : ''}`
         : request.kind === 'composition'
           ? `In the desktop and mobile app, Aria resolves "${cleanTitle}" via MusicBrainz and Wikidata to fetch program context, key/form facts, and the full English Wikipedia article, cached locally in SQLite.`
           : `In the desktop and mobile app, Aria resolves "${cleanTitle}" via MusicBrainz and Wikipedia to display biographical context, dates, origin, and the full expandable Wikipedia article.`,
       sections: isAi
-        ? []
+        ? aiDepth === 'concise'
+          ? []
+          : [
+              {
+                title:
+                  aiDepth === 'in_depth'
+                    ? 'Movement-by-Movement Analysis'
+                    : 'Movement-by-Movement Guide',
+                level: 2,
+                content:
+                  'Preview section — in Detailed and In-Depth modes, Gemini adds structured analytical sections covering each movement or formal span.',
+                subsections: [],
+              },
+              {
+                title:
+                  aiDepth === 'in_depth'
+                    ? 'Harmonic Language & Tonal Architecture'
+                    : 'Orchestration & Texture',
+                level: 2,
+                content:
+                  'Preview section — explores key relationships, harmonic color, instrumentation, and contrapuntal writing tailored to the work.',
+                subsections: [],
+              },
+            ]
         : request.kind === 'composition'
           ? [
               {
@@ -1040,9 +1081,12 @@ export async function fetchContextNotes(
       thumbnailUrl: null,
       facts:
         request.kind === 'composition'
-          ? [{ label: 'Source', value: isAi ? 'Gemini Preview' : 'Preview Mode' }]
+          ? [
+              { label: 'Source', value: isAi ? 'Gemini Preview' : 'Preview Mode' },
+              ...(isAi ? [{ label: 'Depth', value: depthLabel }] : []),
+            ]
           : [{ label: 'Role', value: request.kind }],
-      sourceLabel: isAi ? 'Gemini (Preview)' : 'Wikipedia + MusicBrainz (Preview)',
+      sourceLabel: isAi ? aiSourceParts.join(' • ') : 'Wikipedia + MusicBrainz (Preview)',
       links: isAi
         ? []
         : [
@@ -1350,17 +1394,42 @@ export async function updatePlaybackPreferences(
   const normalizedPlayback = normalizePlaybackPreferencesPayload(playback);
 
   if (!isTauriRuntime) {
+    const previousDeviceId = previewBootstrap.playback.outputDevice.id;
+    const previousPlayback = previewBootstrap.settings.playback;
+    const nextOutputDevice =
+      previewOutputDevices.find((device) => device.id === normalizedPlayback.outputDeviceId) ??
+      previewOutputDevices[0];
+    const nextDeviceVolumes: Record<string, number> = {
+      ...normalizedPlayback.deviceVolumes,
+      ...previousPlayback.deviceVolumes,
+    };
+    let nextVolume = normalizedPlayback.volume;
+
+    if (previousDeviceId !== nextOutputDevice.id) {
+      nextDeviceVolumes[previousDeviceId] = clampPlaybackVolume(previousPlayback.volume);
+      if (typeof nextDeviceVolumes[nextOutputDevice.id] === 'number') {
+        nextVolume = clampPlaybackVolume(nextDeviceVolumes[nextOutputDevice.id]);
+      } else {
+        nextVolume = clampPlaybackVolume(previousPlayback.volume);
+        nextDeviceVolumes[nextOutputDevice.id] = nextVolume;
+      }
+    } else {
+      nextDeviceVolumes[nextOutputDevice.id] = nextVolume;
+    }
+
     previewBootstrap = {
       ...previewBootstrap,
       settings: {
         ...previewBootstrap.settings,
-        playback: normalizedPlayback,
+        playback: {
+          ...normalizedPlayback,
+          volume: nextVolume,
+          deviceVolumes: nextDeviceVolumes,
+        },
       },
       playback: {
         ...previewBootstrap.playback,
-        outputDevice:
-          previewOutputDevices.find((device) => device.id === normalizedPlayback.outputDeviceId) ??
-          previewOutputDevices[0],
+        outputDevice: nextOutputDevice,
       },
     };
     return previewBootstrap.settings;
@@ -1800,9 +1869,18 @@ function normalizeTrackTableSettingsPayload(
 function normalizePlaybackPreferencesPayload(
   playback: PlaybackPreferences,
 ): PlaybackPreferences {
+  const normalizedDeviceVolumes: Record<string, number> = {};
+  for (const [deviceId, volume] of Object.entries(playback.deviceVolumes ?? {})) {
+    const trimmed = deviceId.trim();
+    if (trimmed) {
+      normalizedDeviceVolumes[trimmed] = clampPlaybackVolume(volume);
+    }
+  }
+
   return {
     ...playback,
     volume: clampPlaybackVolume(playback.volume),
+    deviceVolumes: normalizedDeviceVolumes,
   };
 }
 

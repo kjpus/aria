@@ -51,7 +51,9 @@ export function PlaybackSettingsPanel({
             const nextOutputDeviceId = event.target.value || null;
             const nextDevice =
               outputDevices.find((device) => device.id === nextOutputDeviceId) ??
-              (nextOutputDeviceId ? null : currentOutputDevice);
+              (nextOutputDeviceId
+                ? null
+                : (outputDevices.find((device) => device.isDefault) ?? currentOutputDevice));
 
             onChange({
               ...playback,
@@ -81,6 +83,10 @@ export function PlaybackSettingsPanel({
         </div>
         <small>{currentOutputDevice.backend}</small>
       </div>
+
+      <p className="dialog-section__note">
+        Aria remembers its in-app volume level separately for each output device without changing system volume.
+      </p>
 
       <label className="checkbox-row" htmlFor="exclusive-mode-checkbox">
         <input
@@ -116,7 +122,7 @@ export function PlaybackSettingsPanel({
             <span>Scroll long track titles in Android Auto</span>
           </label>
           <p className="dialog-section__note">
-            Slowly scrolls long titles across Row 1 on Android Auto (showing Movement/Part on Row 1, Work on Row 2, and Composer / Conductor / Soloist / Ensemble on Row 3). Turn off to keep Row 1 static.
+            Slowly scrolls long text across Row 1 on Android Auto (showing whichever of Movement/Title or Work is longer on Row 1, the shorter one on Row 2, and Composer / Conductor / Soloist / Ensemble on Row 3). Turn off to keep Row 1 static.
           </p>
         </>
       ) : null}
