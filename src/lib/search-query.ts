@@ -1,5 +1,36 @@
 export const SEARCH_SYNTAX_HINT =
-  'Search tips: use "quotes" or \'quotes\' for multi-word phrases, AND / OR / NOT (default AND), parentheses ( ), and wildcards * (any characters) or ? (single character). Example: beethoven karajan NOT live';
+  'Search tips: accent-insensitive (e.g. faure matches Fauré); use "quotes" or \'quotes\' for multi-word phrases, AND / OR / NOT (default AND), parentheses ( ), and wildcards * (any characters) or ? (single character). Example: beethoven karajan NOT live';
+
+const NON_ASCII_RE = /[^\x00-\x7F]/;
+const LATIN_COMBINING_MARKS_RE = /[\u0300-\u036f\u1ab0-\u1aff\u1dc0-\u1dff\ufe20-\ufe2f]/g;
+const LATIN_FOLD_MAP: Record<string, string> = {
+  ß: 'ss',
+  æ: 'ae',
+  œ: 'oe',
+  ø: 'o',
+  ł: 'l',
+  đ: 'd',
+  ð: 'd',
+  þ: 'th',
+  ı: 'i',
+  ĳ: 'ij',
+  ŉ: 'n',
+  ſ: 's',
+};
+const LATIN_FOLD_RE = /[ßæœøłđðþıĳŉſ]/g;
+
+export function normalizeSearchText(text: string): string {
+  if (!NON_ASCII_RE.test(text)) {
+    return text.toLowerCase();
+  }
+
+  return text
+    .normalize('NFD')
+    .replace(LATIN_COMBINING_MARKS_RE, '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(LATIN_FOLD_RE, (ch) => LATIN_FOLD_MAP[ch] ?? ch);
+}
 
 type PatternAtom =
   | { kind: 'lit'; ch: string }
@@ -27,13 +58,15 @@ type Expr =
 export type CompiledSearchQuery = {
   readonly isEmpty: boolean;
   matchesFields(fields: readonly string[]): boolean;
-  matchesLowercasedFields(lowercasedFields: readonly string[]): boolean;
+  matchesNormalizedFields(normalizedFields: readonly string[]): boolean;
+  matchesLowercasedFields(normalizedFields: readonly string[]): boolean;
   matchesText(text: string): boolean;
 };
 
 const EMPTY_COMPILED_QUERY: CompiledSearchQuery = {
   isEmpty: true,
   matchesFields: () => true,
+  matchesNormalizedFields: () => true,
   matchesLowercasedFields: () => true,
   matchesText: () => true,
 };
@@ -57,14 +90,17 @@ export function compileSearchQuery(rawQuery: string): CompiledSearchQuery {
   return {
     isEmpty: false,
     matchesFields(fields: readonly string[]): boolean {
-      const lowercased = fields.map((field) => field.toLowerCase());
-      return evaluateExpr(expr, lowercased);
+      const normalized = fields.map((field) => normalizeSearchText(field));
+      return evaluateExpr(expr, normalized);
     },
-    matchesLowercasedFields(lowercasedFields: readonly string[]): boolean {
-      return evaluateExpr(expr, lowercasedFields);
+    matchesNormalizedFields(normalizedFields: readonly string[]): boolean {
+      return evaluateExpr(expr, normalizedFields);
+    },
+    matchesLowercasedFields(normalizedFields: readonly string[]): boolean {
+      return evaluateExpr(expr, normalizedFields);
     },
     matchesText(text: string): boolean {
-      return evaluateExpr(expr, [text.toLowerCase()]);
+      return evaluateExpr(expr, [normalizeSearchText(text)]);
     },
   };
 }
@@ -76,13 +112,16 @@ export function matchesSearchQuery(
   return compileSearchQuery(rawQuery).matchesFields(fields);
 }
 
-function pushLowercasedLiterals(atoms: PatternAtom[], ch: string): void {
-  const lowered = ch.toLowerCase();
-  if (lowered.length === 1) {
-    atoms.push({ kind: 'lit', ch: lowered });
+function pushNormalizedLiterals(atoms: PatternAtom[], ch: string): void {
+  const normalized = normalizeSearchText(ch);
+  if (!normalized) {
     return;
   }
-  for (const unit of Array.from(lowered)) {
+  if (normalized.length === 1) {
+    atoms.push({ kind: 'lit', ch: normalized });
+    return;
+  }
+  for (const unit of Array.from(normalized)) {
     atoms.push({ kind: 'lit', ch: unit });
   }
 }
@@ -120,7 +159,7 @@ function buildTermMatcher(atoms: PatternAtom[]): TermMatcher {
 }
 
 function buildPlainTermMatcher(text: string): TermMatcher {
-  return { kind: 'plain', needle: text.toLowerCase() };
+  return { kind: 'plain', needle: normalizeSearchText(text) };
 }
 
 function isWhitespace(ch: string): boolean {
@@ -166,7 +205,7 @@ function tokenize(input: string): Token[] {
         if (current === '\\' && i + 1 < chars.length) {
           const next = chars[i + 1];
           if (next === quote || next === '*' || next === '?') {
-            pushLowercasedLiterals(atoms, next);
+            pushNormalizedLiterals(atoms, next);
             i += 2;
             continue;
           }
@@ -181,7 +220,7 @@ function tokenize(input: string): Token[] {
           i += 1;
           continue;
         }
-        pushLowercasedLiterals(atoms, current);
+        pushNormalizedLiterals(atoms, current);
         i += 1;
       }
 
@@ -205,7 +244,7 @@ function tokenize(input: string): Token[] {
         const next = chars[i + 1];
         if (next === '*' || next === '?') {
           hasEscape = true;
-          pushLowercasedLiterals(atoms, next);
+          pushNormalizedLiterals(atoms, next);
           i += 2;
           continue;
         }
@@ -222,7 +261,7 @@ function tokenize(input: string): Token[] {
         i += 1;
         continue;
       }
-      pushLowercasedLiterals(atoms, current);
+      pushNormalizedLiterals(atoms, current);
       rawWord += current;
       i += 1;
     }

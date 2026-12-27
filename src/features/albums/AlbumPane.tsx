@@ -3,6 +3,7 @@ import type {
   PointerEvent as ReactPointerEvent,
 } from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { ContextMenu } from '../../components/ContextMenu';
 import { ExportFieldDialog } from '../../components/ExportFieldDialog';
 import { SectionCard } from '../../components/SectionCard';
 import { TrackRawTagsDialog } from '../../components/TrackRawTagsDialog';
@@ -29,7 +30,6 @@ import {
   columnWidthsEqual,
   getDefaultColumnWidth,
   resizeAdjacentColumns,
-  resolveContextMenuPosition,
   stringListsEqual,
 } from '../library/track-table-utils';
 import { HoverScrollText } from './HoverScrollText';
@@ -126,8 +126,6 @@ export function AlbumPane({
   onBackToLibrary,
   sessionExportTags,
 }: AlbumPaneProps) {
-  const albumDetailRef = useRef<HTMLDivElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const trackTableScrollRef = useRef<HTMLDivElement>(null);
   const resizeStateRef = useRef<ResizeState | null>(null);
   const visibleDropIndicatorRef = useRef<DropIndicator | null>(null);
@@ -324,35 +322,6 @@ export function AlbumPane({
   }, [draggedVisibleColumn]);
 
   useEffect(() => {
-    if (!albumContextMenu && !trackContextMenu) {
-      return undefined;
-    }
-
-    const closeMenu = (event?: Event) => {
-      if (event?.target instanceof Node && menuRef.current?.contains(event.target)) {
-        return;
-      }
-
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') {
-        return;
-      }
-
-      setAlbumContextMenu(null);
-      setTrackContextMenu(null);
-    };
-
-    window.addEventListener('pointerdown', closeMenu);
-    window.addEventListener('resize', closeMenu);
-    window.addEventListener('keydown', closeMenu);
-
-    return () => {
-      window.removeEventListener('pointerdown', closeMenu);
-      window.removeEventListener('resize', closeMenu);
-      window.removeEventListener('keydown', closeMenu);
-    };
-  }, [albumContextMenu, trackContextMenu]);
-
-  useEffect(() => {
     if (
       !isLayoutDialogOpen &&
       !isTagInspectorOpen &&
@@ -502,17 +471,10 @@ export function AlbumPane({
       setSelectionAnchorId(track.id);
     }
 
-    const placement = resolveContextMenuPosition(
-      trackTableScrollRef.current,
-      event.clientX,
-      event.clientY,
-      240,
-    );
-
     setAlbumContextMenu(null);
     setTrackContextMenu({
-      x: placement.x,
-      y: placement.y,
+      x: event.clientX,
+      y: event.clientY,
       trackIds: nextSelectedTrackIds,
       primaryTrackId: track.id,
     });
@@ -566,17 +528,11 @@ export function AlbumPane({
 
   function openContextMenu(event: ReactMouseEvent<HTMLDivElement>) {
     event.preventDefault();
-    const placement = resolveContextMenuPosition(
-      albumDetailRef.current,
-      event.clientX,
-      event.clientY,
-      240,
-    );
 
     setTrackContextMenu(null);
     setAlbumContextMenu({
-      x: placement.x,
-      y: placement.y,
+      x: event.clientX,
+      y: event.clientY,
     });
   }
 
@@ -695,7 +651,7 @@ export function AlbumPane({
   return (
     <div className="pane-stack">
       <SectionCard hideHeader>
-        <div className="album-detail" onContextMenu={openContextMenu} ref={albumDetailRef}>
+        <div className="album-detail" onContextMenu={openContextMenu}>
           <div className="album-detail__toolbar">
             {onBackToLibrary ? (
               <button
@@ -764,10 +720,10 @@ export function AlbumPane({
           </div>
 
           {albumContextMenu ? (
-            <div
-              className="album-context-menu album-context-menu--pane-bound"
-              ref={menuRef}
-              style={{ left: `${albumContextMenu.x}px`, top: `${albumContextMenu.y}px` }}
+            <ContextMenu
+              anchorX={albumContextMenu.x}
+              anchorY={albumContextMenu.y}
+              onClose={() => setAlbumContextMenu(null)}
             >
               <button onClick={() => void runContextAction(onAddAlbumToPlaylist)} type="button">
                 Add to playlist
@@ -807,7 +763,7 @@ export function AlbumPane({
               <button onClick={() => void runContextAction(onGoToDirectory)} type="button">
                 Go to directory
               </button>
-            </div>
+            </ContextMenu>
           ) : null}
         </div>
 
@@ -896,10 +852,10 @@ export function AlbumPane({
           </table>
 
           {trackContextMenu ? (
-            <div
-              className="album-context-menu album-context-menu--pane-bound"
-              ref={menuRef}
-              style={{ left: `${trackContextMenu.x}px`, top: `${trackContextMenu.y}px` }}
+            <ContextMenu
+              anchorX={trackContextMenu.x}
+              anchorY={trackContextMenu.y}
+              onClose={() => setTrackContextMenu(null)}
             >
               <button
                 onClick={() => void runTrackContextAction(onAddTracksToPlaylist)}
@@ -929,7 +885,7 @@ export function AlbumPane({
                   Show in Explorer
                 </button>
               ) : null}
-            </div>
+            </ContextMenu>
           ) : null}
         </div>
       </SectionCard>

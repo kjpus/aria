@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use aria_domain::{PlaybackSnapshot, PlayTrackRequest, QueueItem, ScannedTrack};
 use aria_library::manifest::album_id_for_track;
-use aria_search::compile_search_query;
+use aria_search::{compile_search_query, normalize_search_text};
 
 use crate::{AppCore, AppCoreError};
 
@@ -530,9 +530,9 @@ pub fn album_group_search_fields(grp: &AlbumGroup) -> Vec<String> {
         if trimmed.is_empty() {
             return;
         }
-        let lowered = trimmed.to_lowercase();
-        if !fields.contains(&lowered) {
-            fields.push(lowered);
+        let normalized = normalize_search_text(trimmed);
+        if !fields.contains(&normalized) {
+            fields.push(normalized);
         }
     };
 
@@ -559,9 +559,9 @@ pub fn track_search_fields(track: &ScannedTrack, title: &str, subtitle: &str) ->
         if trimmed.is_empty() {
             return;
         }
-        let lowered = trimmed.to_lowercase();
-        if !fields.contains(&lowered) {
-            fields.push(lowered);
+        let normalized = normalize_search_text(trimmed);
+        if !fields.contains(&normalized) {
+            fields.push(normalized);
         }
     };
 
@@ -1378,6 +1378,8 @@ mod tests {
             path: path.into(),
             file_name: format!("{id}.flac"),
             album_art_path: Some(format!("/art/{album}.jpg")),
+            file_size_bytes: None,
+            modified_unix_secs: None,
             audio: AudioPropertiesSnapshot {
                 format: "flac".into(),
                 duration_ms,
@@ -1563,6 +1565,24 @@ mod tests {
             .collect();
         assert_eq!(phrase_matching.len(), 1);
         assert!(phrase_matching[0].credit.contains("Karajan"));
+
+        let t_faure = make_test_track(
+            "t3",
+            "C:/music/faure/01.flac",
+            "Fauré: Requiem, Op. 48",
+            "I. Introït et Kyrie",
+            "Gabriel Fauré",
+            "André Cluytens",
+            1,
+            1,
+            390_000,
+        );
+        let faure_groups = group_library_albums(&[t_faure]);
+        let q_ascii = compile_search_query("faure introit cluytens");
+        assert!(
+            q_ascii.matches_normalized_fields(&album_group_search_fields(&faure_groups[0])),
+            "ASCII query should match accented classical metadata"
+        );
     }
 
     #[test]

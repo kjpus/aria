@@ -36,41 +36,6 @@ export function stringListsEqual(left: string[], right: string[]): boolean {
   return true;
 }
 
-export function resolveContextMenuPosition(
-  container: HTMLElement | null,
-  clientX: number,
-  clientY: number,
-  menuWidth: number,
-  menuHeight = 280,
-) {
-  if (!container) {
-    return {
-      x: Math.max(12, Math.min(clientX, window.innerWidth - menuWidth - 12)),
-      y: Math.max(12, Math.min(clientY, window.innerHeight - menuHeight - 12)),
-    };
-  }
-
-  const bounds = container.getBoundingClientRect();
-  const padding = 12;
-  const localX = clientX - bounds.left + container.scrollLeft;
-  const localY = clientY - bounds.top + container.scrollTop;
-  const minLeft = container.scrollLeft + padding;
-  const maxLeft = Math.max(
-    minLeft,
-    container.scrollLeft + container.clientWidth - menuWidth - padding,
-  );
-  const minTop = container.scrollTop + padding;
-  const maxTop = Math.max(
-    minTop,
-    container.scrollTop + container.clientHeight - menuHeight - padding,
-  );
-
-  return {
-    x: Math.max(minLeft, Math.min(localX, maxLeft)),
-    y: Math.max(minTop, Math.min(localY, maxTop)),
-  };
-}
-
 export function getColumnWidthBounds(key: string): { min: number; max: number } {
   const min = ['track_number', 'disk_number', 'year', 'format', 'duration'].includes(key)
     ? 76

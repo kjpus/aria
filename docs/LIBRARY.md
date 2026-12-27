@@ -13,17 +13,21 @@ Raw tags are preserved alongside mapped fields so users can adjust field priorit
 
 ## Scan Overview
 
-When scanning local roots, Aria runs the following pipeline:
+When scanning local roots, Aria runs an **incremental scan** by default (with an explicit **Full rescan** / **Full rescan all** option to force re-reading every file):
 
 1. Recursively discover supported audio files across configured `LocalScan` roots, skipping hidden/dot directories, `_aria_index`, and Windows system folders (`$RECYCLE.BIN`, `System Volume Information`), and deduplicating overlapping roots.
-2. Read audio properties and tags from each file via `lofty`, then merge format-specific raw tags (Vorbis comments for FLAC/OGG/OPUS/Speex and freeform `ilst` atoms for MP4/M4A).
-3. Apply per-format user-configurable field mappings (`DEFAULT` + format-specific profile).
-4. Apply composer-aware catalog fallback rules for `catalog` when dedicated catalog tags are empty.
-5. Resolve album art (embedded FLAC or MP4/M4A artwork first, then sidecar images).
-6. For `LocalScan` roots with `export_index` enabled (default on), write a portable directory index to `<root>/_aria_index/index.json.gz` and SHA-256 deduplicated artwork to `<root>/_aria_index/art/`.
-7. For `PortableIndex` roots (e.g., cloud-mounted folders such as Google Drive Desktop in streaming mode), read `<root>/_aria_index/index.json.gz` (or plain `index.json` fallback) directly without scanning audio files, mirror referenced artwork into Aria's local `album-art/portable/` cache, and apply local field mappings and catalog rules.
-8. Merge any existing remote (`remote://`) tracks so local scans do not discard synced remote libraries.
-9. Persist the updated `LibrarySnapshot` to SQLite.
+2. Compare each discovered file's `(file_size_bytes, modified_unix_secs)` against the stored track in SQLite (backfilling missing stats from `_aria_index/index.json.gz` when present, or baselining legacy rows via a metadata-only `stat()` call without re-reading audio tags):
+   - **Unchanged files** (matching size + mtime and intact artwork path) are reused directly without parsing tags.
+   - **New or modified files** (or all files during **Full rescan**) are read via `lofty`, merging format-specific raw tags (Vorbis comments for FLAC/OGG/OPUS/Speex and freeform `ilst` atoms for MP4/M4A), applying per-format field mappings and composer-aware catalog rules, and resolving album art (embedded FLAC or MP4/M4A artwork first, then sidecar images).
+   - **Deleted files** are automatically pruned from the root.
+3. For `LocalScan` roots with `export_index` enabled (default on), write or update `<root>/_aria_index/index.json.gz` and SHA-256 deduplicated artwork to `<root>/_aria_index/art/` whenever tracks in that root changed, the index is missing, or a full rescan was requested.
+4. For `PortableIndex` roots (e.g., cloud-mounted folders such as Google Drive Desktop in streaming mode), read `<root>/_aria_index/index.json.gz` (or plain `index.json` fallback) directly without scanning audio files, mirror referenced artwork into Aria's local `album-art/portable/` cache, and apply local field mappings and catalog rules.
+5. Merge any existing remote (`remote://`) tracks so local scans do not discard synced remote libraries.
+6. Persist the updated `LibrarySnapshot` to SQLite.
+
+### Importing a Single Subfolder (`Import folder`)
+
+In `Settings -> Library`, **Import folder** (`import_library_folder`) lets you pick a newly added or updated subfolder inside an existing `LocalScan` root and incrementally scan **only that subfolder**—without walking the rest of the root or adding a duplicate root entry. Parent roots with `export_index` enabled automatically refresh their `_aria_index/index.json.gz` when changes are detected. If you pick a folder outside all configured library roots, the desktop UI offers to add it as a new library directory instead.
 
 ## Portable Per-Directory Indexes (`_aria_index/`)
 
@@ -79,6 +83,7 @@ Each `ScannedTrack` stores:
 - `path`: local filesystem path or `remote://<target_id>/<relative_path>`
 - `file_name`
 - `album_art_path`: local cached embedded cover art path or sidecar cover path
+- `file_size_bytes`, `modified_unix_secs`: optional file stat metadata used by incremental scanning
 - `audio`: `format`, `duration_ms`, `sample_rate`, `bit_depth`, `channels`
 - `raw_tags`: `BTreeMap<String, Vec<String>>`
 - `mapped_fields`: `BTreeMap<String, Vec<String>>` (remote tracks also carry synthetic `album_path`)

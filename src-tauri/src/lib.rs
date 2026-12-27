@@ -120,6 +120,7 @@ pub fn run() {
             commands::library::clear_library,
             commands::library::start_library_scan,
             commands::library::refresh_library_root,
+            commands::library::import_library_folder,
             commands::library::export_library_root_index,
             commands::library::set_field_mappings,
             commands::library::set_catalog_rules,

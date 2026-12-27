@@ -26,6 +26,8 @@ async fn test_full_remote_album_upload_and_master_index_lifecycle() {
         path: "dummy_brahms_1.flac".to_string(),
         file_name: "brahms_1.flac".to_string(),
         album_art_path: None,
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             format: "FLAC".to_string(),
             duration_ms: 840_000,
@@ -166,6 +168,8 @@ async fn test_sync_remote_library_full_pipeline() {
         path: dummy_audio_file.to_string_lossy().to_string(),
         file_name: "track1.flac".to_string(),
         album_art_path: Some(dummy_cover_file.to_string_lossy().to_string()),
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             format: "FLAC".to_string(),
             duration_ms: 450_000,
@@ -378,6 +382,8 @@ async fn test_deduplication_and_skip_unchanged_tracks_and_playlists() {
         path: dummy_audio_file1.to_string_lossy().to_string(),
         file_name: "track1.flac".to_string(),
         album_art_path: Some(dummy_cover_file.to_string_lossy().to_string()),
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             format: "FLAC".to_string(),
             duration_ms: 600_000,
@@ -400,6 +406,8 @@ async fn test_deduplication_and_skip_unchanged_tracks_and_playlists() {
         path: dummy_audio_file2.to_string_lossy().to_string(),
         file_name: "track2.flac".to_string(),
         album_art_path: Some(dummy_cover_file.to_string_lossy().to_string()),
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             format: "FLAC".to_string(),
             duration_ms: 700_000,
@@ -591,6 +599,8 @@ async fn test_upload_album_continues_on_track_failure() {
         path: valid_track_path.to_string_lossy().to_string(),
         file_name: "01 - Valid.flac".to_string(),
         album_art_path: None,
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             duration_ms: 180_000,
             sample_rate: Some(44100),
@@ -607,6 +617,8 @@ async fn test_upload_album_continues_on_track_failure() {
         path: missing_track_path.to_string_lossy().to_string(),
         file_name: "02 - Missing.flac".to_string(),
         album_art_path: None,
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             duration_ms: 200_000,
             sample_rate: Some(44100),
@@ -705,6 +717,8 @@ async fn test_upload_album_with_library_roots_and_multi_disc() {
         path: t1_path.to_string_lossy().to_string(),
         file_name: "01.flac".to_string(),
         album_art_path: None,
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             duration_ms: 180_000,
             sample_rate: Some(44100),
@@ -728,6 +742,8 @@ async fn test_upload_album_with_library_roots_and_multi_disc() {
         path: t2_path.to_string_lossy().to_string(),
         file_name: "01.flac".to_string(),
         album_art_path: None,
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             duration_ms: 200_000,
             sample_rate: Some(44100),
@@ -911,6 +927,8 @@ async fn test_upload_album_does_not_wipe_master_index_on_transient_read_error() 
         path: t1_path.to_string_lossy().to_string(),
         file_name: "01.flac".into(),
         album_art_path: None,
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             duration_ms: 1000,
             sample_rate: Some(44100),
@@ -996,6 +1014,8 @@ async fn test_metadata_only_tag_edit_updates_manifest_and_index_without_reupload
             path: path.to_string_lossy().into_owned(),
             file_name: file_name.into(),
             album_art_path: None,
+            file_size_bytes: None,
+            modified_unix_secs: None,
             audio: AudioPropertiesSnapshot {
                 duration_ms: 120_000,
                 sample_rate: Some(44100),
@@ -1150,6 +1170,8 @@ async fn test_renamed_track_replaces_manifest_entry_and_deletes_old_remote_file(
             path: path.to_string_lossy().into_owned(),
             file_name: "01.flac".into(),
             album_art_path: None,
+            file_size_bytes: None,
+            modified_unix_secs: None,
             audio: AudioPropertiesSnapshot {
                 duration_ms,
                 sample_rate: Some(44100),
@@ -1267,6 +1289,8 @@ async fn test_sync_remote_library_falls_back_to_portable_directory_index() {
         path: p.to_string_lossy().into_owned(),
         file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
         album_art_path: art.map(|a| a.to_string_lossy().into_owned()),
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             format: "FLAC".into(),
             duration_ms: 200_000,
@@ -1547,6 +1571,8 @@ async fn test_upload_album_uses_artwork_checksum_and_fingerprint_precheck() {
         path: p.to_string_lossy().into_owned(),
         file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
         album_art_path: Some(art.to_string_lossy().into_owned()),
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             format: "FLAC".into(),
             duration_ms: 150_000,
@@ -1699,6 +1725,8 @@ async fn test_sync_remote_playlists_falls_back_to_portable_playlists_index() {
         path: p.to_string_lossy().into_owned(),
         file_name: p.file_name().unwrap().to_string_lossy().into_owned(),
         album_art_path: None,
+        file_size_bytes: None,
+        modified_unix_secs: None,
         audio: AudioPropertiesSnapshot {
             format: "FLAC".into(),
             duration_ms: 210_000,

@@ -9,9 +9,9 @@
 use std::time::Duration;
 
 use aria_domain::{
-    log_diagnostic, AiAnalysisDepth, AiModelOption, AiNotesSettings, ContextArticleSection,
-    ContextEntityKind, ContextFact, ContextLookupRequest, ContextNotesResponse, DiagnosticLogLevel,
-    DiagnosticSubsystem,
+    log_diagnostic, AiAnalysisDepth, AiModelOption, AiNotesSettings, AiNotesTransport,
+    ContextArticleSection, ContextEntityKind, ContextFact, ContextLookupRequest,
+    ContextNotesResponse, DiagnosticLogLevel, DiagnosticSubsystem,
 };
 use aria_storage::AppDatabase;
 use chrono::Utc;
@@ -19,6 +19,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::ai_cli;
 use crate::context::{clean_composition_title_with_composer, extract_surname, fold_key};
 
 const USER_AGENT: &str = "AriaClassicalPlayer/0.7.3 (https://github.com/aria-player/aria)";
@@ -146,6 +147,11 @@ pub fn sanitize_ai_notes_settings(settings: &mut AiNotesSettings) {
     }
 
     settings.custom_prompt = truncate_chars(settings.custom_prompt.trim(), MAX_CUSTOM_PROMPT_CHARS);
+    settings.cli_binary_path = settings.cli_binary_path.trim().to_string();
+    settings.cli_model = settings.cli_model.trim().to_string();
+    if !ai_cli::cli_supported() {
+        settings.transport = AiNotesTransport::Api;
+    }
 }
 
 pub fn hydrate_ai_notes_settings(database: &AppDatabase, settings: &mut AiNotesSettings) {
@@ -158,6 +164,22 @@ pub fn hydrate_ai_notes_settings(database: &AppDatabase, settings: &mut AiNotesS
         settings.env_var_name = None;
     }
     settings.has_stored_api_key = database.get_ai_notes_api_key().ok().flatten().is_some();
+
+    settings.cli_supported = ai_cli::cli_supported();
+    if settings.cli_supported {
+        if let Some(resolved) =
+            ai_cli::resolve_cli_binary_for(settings.cli_provider, &settings.cli_binary_path)
+        {
+            settings.cli_available = true;
+            settings.cli_resolved_path = Some(resolved.to_string_lossy().into_owned());
+        } else {
+            settings.cli_available = false;
+            settings.cli_resolved_path = None;
+        }
+    } else {
+        settings.cli_available = false;
+        settings.cli_resolved_path = None;
+    }
 }
 
 pub fn resolve_gemini_api_key(
@@ -257,8 +279,33 @@ fn build_ai_composition_cache_key(request: &ContextLookupRequest) -> String {
     )
 }
 
-fn format_ai_source_label(model: &str, depth: AiAnalysisDepth, has_custom_prompt: bool) -> String {
-    let mut parts = vec![format!("Gemini ({model})")];
+fn format_ai_source_label(
+    settings: &AiNotesSettings,
+    model_override: Option<&str>,
+    depth: AiAnalysisDepth,
+    has_custom_prompt: bool,
+) -> String {
+    let primary = match settings.transport {
+        AiNotesTransport::Api => {
+            let model = model_override
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&settings.model);
+            format!("Gemini ({model})")
+        }
+        AiNotesTransport::Cli => {
+            let cli_name = ai_cli::cli_provider_display_name(settings.cli_provider);
+            let model = model_override
+                .or(Some(settings.cli_model.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match model {
+                Some(m) => format!("{cli_name} ({m})"),
+                None => cli_name.to_string(),
+            }
+        }
+    };
+    let mut parts = vec![primary];
     if depth != AiAnalysisDepth::Concise {
         parts.push(depth_spec(depth, has_custom_prompt).label.to_string());
     }
@@ -266,6 +313,20 @@ fn format_ai_source_label(model: &str, depth: AiAnalysisDepth, has_custom_prompt
         parts.push("Custom prompt".to_string());
     }
     parts.join(" • ")
+}
+
+fn configured_model_id(settings: &AiNotesSettings) -> Option<String> {
+    match settings.transport {
+        AiNotesTransport::Api => Some(settings.model.clone()),
+        AiNotesTransport::Cli => {
+            let trimmed = settings.cli_model.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
 }
 
 pub async fn fetch_ai_composition_notes(
@@ -290,7 +351,8 @@ pub async fn fetch_ai_composition_notes(
     let effective_custom_prompt = resolve_effective_custom_prompt(request, &effective);
     let has_custom_prompt = !effective_custom_prompt.is_empty();
     let spec = depth_spec(effective_depth, has_custom_prompt);
-    let source_label = format_ai_source_label(&effective.model, effective_depth, has_custom_prompt);
+    let default_source_label =
+        format_ai_source_label(&effective, None, effective_depth, has_custom_prompt);
 
     let cache_key =
         build_ai_composition_cache_key_for(request, effective_depth, &effective_custom_prompt);
@@ -321,28 +383,15 @@ pub async fn fetch_ai_composition_notes(
             sections: Vec::new(),
             thumbnail_url: None,
             facts: Vec::new(),
-            source_label,
+            source_label: default_source_label,
             links: Vec::new(),
             fetched_at: Utc::now().to_rfc3339(),
             from_cache: false,
             is_ai_generated: true,
-            model_id: Some(effective.model),
+            model_id: configured_model_id(&effective),
             cache_version: 0,
         });
     }
-
-    let db_for_key = database.clone();
-    let Some((api_key, key_source)) =
-        tokio::task::spawn_blocking(move || resolve_gemini_api_key(&db_for_key, None))
-            .await
-            .ok()
-            .flatten()
-    else {
-        return Err(
-            "No Gemini API key configured. Set GEMINI_API_KEY (or ARIA_GEMINI_API_KEY) in your environment, or save a key in Settings → AI Composition Notes."
-                .to_string(),
-        );
-    };
 
     let composer_surname = request.composer.as_deref().and_then(extract_surname);
     let cleaned_work =
@@ -351,34 +400,90 @@ pub async fn fetch_ai_composition_notes(
     let user_prompt = build_composition_user_prompt(request, &cleaned_work, effective_depth);
     let system_prompt = build_composition_system_prompt(effective_depth, &effective_custom_prompt);
 
-    let requested_visible_tokens = effective
-        .max_output_tokens
-        .max(spec.min_visible_tokens)
-        .min(MAX_MAX_OUTPUT_TOKENS);
+    let (raw_text, resolved_model_id) = match effective.transport {
+        AiNotesTransport::Api => {
+            let db_for_key = database.clone();
+            let Some((api_key, key_source)) =
+                tokio::task::spawn_blocking(move || resolve_gemini_api_key(&db_for_key, None))
+                    .await
+                    .ok()
+                    .flatten()
+            else {
+                return Err(
+                    "No Gemini API key configured. Set GEMINI_API_KEY (or ARIA_GEMINI_API_KEY) in your environment, or save a key in Settings → AI Composition Notes."
+                        .to_string(),
+                );
+            };
 
-    log_diagnostic(
-        DiagnosticSubsystem::General,
-        DiagnosticLogLevel::Info,
-        format!(
-            "Generating {} AI composition notes for '{}' with model '{}' ({key_source}, visibleTokenTarget={requested_visible_tokens})",
-            spec.label, cleaned_work, effective.model
-        ),
-        None,
-    );
+            let requested_visible_tokens = effective
+                .max_output_tokens
+                .max(spec.min_visible_tokens)
+                .min(MAX_MAX_OUTPUT_TOKENS);
 
-    let raw_text = call_gemini_generate_content(
-        client,
+            log_diagnostic(
+                DiagnosticSubsystem::General,
+                DiagnosticLogLevel::Info,
+                format!(
+                    "Generating {} AI composition notes for '{}' with model '{}' ({key_source}, visibleTokenTarget={requested_visible_tokens})",
+                    spec.label, cleaned_work, effective.model
+                ),
+                None,
+            );
+
+            let text = call_gemini_generate_content(
+                client,
+                &effective,
+                &api_key,
+                &GeminiGenerateRequest {
+                    system_prompt: &system_prompt,
+                    user_prompt: &user_prompt,
+                    structured_json: true,
+                    include_sections: spec.include_sections,
+                    requested_visible_tokens,
+                },
+            )
+            .await?;
+            (text, Some(effective.model.clone()))
+        }
+        AiNotesTransport::Cli => {
+            let cli_name = ai_cli::cli_provider_display_name(effective.cli_provider);
+            log_diagnostic(
+                DiagnosticSubsystem::General,
+                DiagnosticLogLevel::Info,
+                format!(
+                    "Generating {} AI composition notes for '{}' via {cli_name} (model={})",
+                    spec.label,
+                    cleaned_work,
+                    if effective.cli_model.is_empty() {
+                        "CLI default"
+                    } else {
+                        effective.cli_model.as_str()
+                    }
+                ),
+                None,
+            );
+
+            let cli_resp = ai_cli::generate_via_cli(
+                &effective,
+                &system_prompt,
+                &user_prompt,
+                true,
+                spec.include_sections,
+            )
+            .await?;
+            let model_id = cli_resp
+                .reported_model
+                .or_else(|| configured_model_id(&effective));
+            (cli_resp.text, model_id)
+        }
+    };
+
+    let source_label = format_ai_source_label(
         &effective,
-        &api_key,
-        &GeminiGenerateRequest {
-            system_prompt: &system_prompt,
-            user_prompt: &user_prompt,
-            structured_json: true,
-            include_sections: spec.include_sections,
-            requested_visible_tokens,
-        },
-    )
-    .await?;
+        resolved_model_id.as_deref(),
+        effective_depth,
+        has_custom_prompt,
+    );
 
     let parsed = parse_structured_composition_note(&raw_text, &cleaned_work, spec)?;
 
@@ -419,7 +524,7 @@ pub async fn fetch_ai_composition_notes(
         fetched_at: Utc::now().to_rfc3339(),
         from_cache: false,
         is_ai_generated: true,
-        model_id: Some(effective.model),
+        model_id: resolved_model_id,
         cache_version: 0,
     };
 
@@ -462,6 +567,10 @@ pub async fn list_gemini_models(
     let mut effective = ai_settings.clone();
     sanitize_ai_notes_settings(&mut effective);
 
+    if effective.transport == AiNotesTransport::Cli {
+        return ai_cli::list_cli_models(&effective).await;
+    }
+
     let Some((api_key, _)) = resolve_gemini_api_key(database, override_api_key) else {
         return Err(
             "No Gemini API key available. Set GEMINI_API_KEY in your environment or enter an API key first."
@@ -500,6 +609,11 @@ pub async fn test_gemini_connection(
 ) -> Result<String, String> {
     let mut effective = ai_settings.clone();
     sanitize_ai_notes_settings(&mut effective);
+
+    if effective.transport == AiNotesTransport::Cli {
+        return ai_cli::test_cli_connection(&effective).await;
+    }
+
     effective.max_output_tokens = 128;
 
     let Some((api_key, key_source)) = resolve_gemini_api_key(database, override_api_key) else {
@@ -1139,8 +1253,17 @@ fn parse_structured_composition_note(
     spec: DepthSpec,
 ) -> Result<ParsedCompositionNote, String> {
     let cleaned = strip_code_fences(raw_text);
-    let parsed: RawAiCompositionJson = serde_json::from_str(&cleaned)
-        .map_err(|e| format!("Could not parse AI structured notes JSON: {e}"))?;
+    let parsed: RawAiCompositionJson = match serde_json::from_str(&cleaned) {
+        Ok(val) => val,
+        Err(first_err) => {
+            if let Some(extracted) = ai_cli::extract_outermost_json_object(&cleaned) {
+                serde_json::from_str(extracted)
+                    .map_err(|e| format!("Could not parse AI structured notes JSON: {e}"))?
+            } else {
+                return Err(format!("Could not parse AI structured notes JSON: {first_err}"));
+            }
+        }
+    };
 
     let title = parsed
         .title
@@ -1732,5 +1855,126 @@ mod tests {
             extract_gemini_response_text(&raw).expect("extract"),
             "{\"title\":\"Symphony No. 1\"}"
         );
+    }
+
+    #[test]
+    fn legacy_ai_notes_settings_json_defaults_to_api_and_antigravity_cli() {
+        let legacy = json!({
+            "mode": "prefer_ai",
+            "trigger": "auto",
+            "provider": "gemini",
+            "model": "gemini-2.5-flash",
+            "apiBaseUrl": "https://generativelanguage.googleapis.com/v1beta",
+            "detailLevel": "detailed",
+            "maxOutputTokens": 1800,
+            "temperature": 0.3,
+            "disableThinking": true,
+            "customPrompt": ""
+        });
+        let settings: AiNotesSettings = serde_json::from_value(legacy).expect("deserialize legacy");
+        assert_eq!(settings.transport, AiNotesTransport::Api);
+        assert_eq!(settings.cli_provider, aria_domain::AiCliProvider::Antigravity);
+        assert!(settings.cli_binary_path.is_empty());
+        assert!(settings.cli_model.is_empty());
+    }
+
+    #[test]
+    fn format_ai_source_label_reflects_transport_and_cli_model() {
+        let mut settings = AiNotesSettings {
+            transport: AiNotesTransport::Cli,
+            cli_model: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_ai_source_label(&settings, None, AiAnalysisDepth::Concise, false),
+            "Antigravity CLI"
+        );
+        settings.cli_model = "gemini-4-hydrogen-low".to_string();
+        assert_eq!(
+            format_ai_source_label(&settings, None, AiAnalysisDepth::Detailed, true),
+            "Antigravity CLI (gemini-4-hydrogen-low) • Detailed • Custom prompt"
+        );
+    }
+
+    #[test]
+    fn parse_structured_composition_note_extracts_json_from_surrounding_prose() {
+        let wrapped = r#"Here are the requested notes:
+{"title":"Nocturne in E-flat major, Op. 9 No. 2","formAndTonality":"Rounded binary form in E-flat major.","themes":"Bel canto cantabile melody over waltz-like accompaniment.","historicalBackground":"Composed by Chopin around 1830–1832."}
+Hope this helps!"#;
+        let note = parse_structured_composition_note(
+            wrapped,
+            "Fallback",
+            depth_spec(AiAnalysisDepth::Concise, false),
+        )
+        .expect("parse wrapped json");
+        assert_eq!(note.title, "Nocturne in E-flat major, Op. 9 No. 2");
+        assert!(note.form_and_tonality.contains("E-flat major"));
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires locally installed and authenticated Antigravity CLI (agy)"]
+    async fn live_antigravity_cli_smoke_test() {
+        let resolved = ai_cli::resolve_cli_binary_for(aria_domain::AiCliProvider::Antigravity, "");
+        assert!(
+            resolved.is_some(),
+            "Expected Antigravity CLI (agy) to be auto-detected"
+        );
+
+        let settings = AiNotesSettings {
+            mode: aria_domain::AiNotesMode::PreferAi,
+            transport: AiNotesTransport::Cli,
+            cli_provider: aria_domain::AiCliProvider::Antigravity,
+            cli_model: "gemini-4-hydrogen-low".to_string(),
+            detail_level: AiAnalysisDepth::Concise,
+            ..Default::default()
+        };
+
+        let models = ai_cli::list_cli_models(&settings)
+            .await
+            .expect("list_cli_models via agy");
+        assert!(!models.is_empty(), "Expected non-empty agy models list");
+
+        let conn_msg = ai_cli::test_cli_connection(&settings)
+            .await
+            .expect("test_cli_connection via agy");
+        assert!(conn_msg.contains("Connected via Antigravity CLI"));
+
+        let db_path = std::env::temp_dir().join(format!(
+            "aria-agy-smoke-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let db = AppDatabase::at(&db_path).expect("temp db");
+        let client = Client::new();
+        let req = ContextLookupRequest {
+            kind: ContextEntityKind::Composition,
+            title: "Symphony No. 5 in C minor".to_string(),
+            composer: Some("Ludwig van Beethoven".to_string()),
+            catalog: Some("Op. 67".to_string()),
+            movement: Some("I. Allegro con brio".to_string()),
+            album: None,
+            musicbrainz_id: None,
+            force_refresh: true,
+            source_mode: ContextSourceMode::Ai,
+            cache_only: false,
+            ai_depth: Some(AiAnalysisDepth::Concise),
+            ai_custom_prompt: None,
+        };
+
+        let note = fetch_ai_composition_notes(&client, &db, &settings, &req)
+            .await
+            .expect("fetch_ai_composition_notes via agy");
+        assert!(note.found, "Expected structured note to be found");
+        assert!(note.is_ai_generated);
+        assert!(note.source_label.starts_with("Antigravity CLI"));
+        assert!(
+            note.summary
+                .as_deref()
+                .is_some_and(|s| s.contains("Form & Tonality:") && s.contains("Themes:")),
+            "Unexpected summary: {:?}",
+            note.summary
+        );
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

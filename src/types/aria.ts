@@ -81,6 +81,16 @@ export type PlaylistImportPreview = {
   tracks: PreviewTrack[];
 };
 
+export type FolderImportResult = {
+  snapshot: LibrarySnapshot;
+  folderPath: string;
+  importedTracks: number;
+  updatedTracks: number;
+  unchangedTracks: number;
+  removedTracks: number;
+  failedFiles: number;
+};
+
 export type ScanProgress = {
   phase: string;
   processedFiles: number;
@@ -136,6 +146,8 @@ export type ScannedTrack = {
   path: string;
   fileName: string;
   albumArtPath: string | null;
+  fileSizeBytes?: number | null;
+  modifiedUnixSecs?: number | null;
   audio: AudioPropertiesSnapshot;
   rawTags: Record<string, string[]>;
   mappedFields: Record<string, string[]>;
@@ -205,6 +217,8 @@ export type ContextNotesResponse = {
 };
 
 export type AiNotesProvider = 'gemini';
+export type AiNotesTransport = 'api' | 'cli';
+export type AiCliProvider = 'antigravity';
 export type AiNotesMode = 'off' | 'fallback' | 'prefer_ai';
 export type AiNotesTrigger = 'on_demand' | 'auto';
 export type AiAnalysisDepth = 'concise' | 'detailed' | 'in_depth';
@@ -212,9 +226,13 @@ export type AiAnalysisDepth = 'concise' | 'detailed' | 'in_depth';
 export type AiNotesSettings = {
   mode: AiNotesMode;
   trigger: AiNotesTrigger;
+  transport: AiNotesTransport;
   provider: AiNotesProvider;
   model: string;
   apiBaseUrl: string;
+  cliProvider: AiCliProvider;
+  cliBinaryPath: string;
+  cliModel: string;
   detailLevel: AiAnalysisDepth;
   maxOutputTokens: number;
   temperature: number;
@@ -223,6 +241,9 @@ export type AiNotesSettings = {
   hasStoredApiKey: boolean;
   hasEnvApiKey: boolean;
   envVarName?: string | null;
+  cliSupported: boolean;
+  cliAvailable: boolean;
+  cliResolvedPath?: string | null;
 };
 
 export type AiNotesSettingsUpdate = {

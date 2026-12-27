@@ -157,6 +157,21 @@ pub enum AiNotesProvider {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum AiNotesTransport {
+    #[default]
+    Api,
+    Cli,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AiCliProvider {
+    #[default]
+    Antigravity,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum AiNotesMode {
     #[default]
     Off,
@@ -189,11 +204,19 @@ pub struct AiNotesSettings {
     #[serde(default)]
     pub trigger: AiNotesTrigger,
     #[serde(default)]
+    pub transport: AiNotesTransport,
+    #[serde(default)]
     pub provider: AiNotesProvider,
     #[serde(default = "default_ai_model")]
     pub model: String,
     #[serde(default = "default_ai_api_base_url")]
     pub api_base_url: String,
+    #[serde(default)]
+    pub cli_provider: AiCliProvider,
+    #[serde(default)]
+    pub cli_binary_path: String,
+    #[serde(default)]
+    pub cli_model: String,
     #[serde(default)]
     pub detail_level: AiAnalysisDepth,
     #[serde(default = "default_ai_max_output_tokens")]
@@ -210,6 +233,12 @@ pub struct AiNotesSettings {
     pub has_env_api_key: bool,
     #[serde(default)]
     pub env_var_name: Option<String>,
+    #[serde(default)]
+    pub cli_supported: bool,
+    #[serde(default)]
+    pub cli_available: bool,
+    #[serde(default)]
+    pub cli_resolved_path: Option<String>,
 }
 
 impl Default for AiNotesSettings {
@@ -217,9 +246,13 @@ impl Default for AiNotesSettings {
         Self {
             mode: AiNotesMode::Off,
             trigger: AiNotesTrigger::OnDemand,
+            transport: AiNotesTransport::Api,
             provider: AiNotesProvider::Gemini,
             model: default_ai_model(),
             api_base_url: default_ai_api_base_url(),
+            cli_provider: AiCliProvider::Antigravity,
+            cli_binary_path: String::new(),
+            cli_model: String::new(),
             detail_level: AiAnalysisDepth::Concise,
             max_output_tokens: default_ai_max_output_tokens(),
             temperature: default_ai_temperature(),
@@ -228,6 +261,9 @@ impl Default for AiNotesSettings {
             has_stored_api_key: false,
             has_env_api_key: false,
             env_var_name: None,
+            cli_supported: !cfg!(target_os = "android"),
+            cli_available: false,
+            cli_resolved_path: None,
         }
     }
 }

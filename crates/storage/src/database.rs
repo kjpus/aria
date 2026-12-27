@@ -211,8 +211,8 @@ impl AppDatabase {
         {
             let mut statement = tx.prepare(
                 "insert or replace into scanned_tracks (
-                   id, path, file_name, album_art_path, audio_json, raw_tags_json, mapped_fields_json
-                 ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                   id, path, file_name, album_art_path, file_size_bytes, modified_unix_secs, audio_json, raw_tags_json, mapped_fields_json
+                 ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for track in &snapshot.tracks {
                 statement.execute(params![
@@ -220,6 +220,10 @@ impl AppDatabase {
                     track.path,
                     track.file_name,
                     track.album_art_path.as_deref(),
+                    track
+                        .file_size_bytes
+                        .map(|size| i64::try_from(size).unwrap_or(i64::MAX)),
+                    track.modified_unix_secs,
                     serde_json::to_string(&track.audio)?,
                     serde_json::to_string(&track.raw_tags)?,
                     serde_json::to_string(&track.mapped_fields)?
@@ -241,6 +245,38 @@ impl AppDatabase {
         connection.execute_batch(include_str!("../migrations/0003_context_cache.sql"))?;
         self.ensure_field_mapping_format_column(&connection)?;
         self.ensure_library_roots_portable_index_columns(&connection)?;
+        self.ensure_scanned_tracks_stat_columns(&connection)?;
+        Ok(())
+    }
+
+    fn ensure_scanned_tracks_stat_columns(
+        &self,
+        connection: &Connection,
+    ) -> Result<(), StorageError> {
+        let has_file_size: i64 = connection.query_row(
+            "select count(*) from pragma_table_info('scanned_tracks') where name = 'file_size_bytes'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_file_size == 0 {
+            connection.execute(
+                "alter table scanned_tracks add column file_size_bytes integer",
+                [],
+            )?;
+        }
+
+        let has_modified: i64 = connection.query_row(
+            "select count(*) from pragma_table_info('scanned_tracks') where name = 'modified_unix_secs'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_modified == 0 {
+            connection.execute(
+                "alter table scanned_tracks add column modified_unix_secs integer",
+                [],
+            )?;
+        }
+
         Ok(())
     }
 
@@ -489,23 +525,27 @@ impl AppDatabase {
         connection: &Connection,
     ) -> Result<Vec<ScannedTrack>, StorageError> {
         let mut statement = connection.prepare(
-            "select id, path, file_name, album_art_path, audio_json, raw_tags_json, mapped_fields_json
+            "select id, path, file_name, album_art_path, file_size_bytes, modified_unix_secs, audio_json, raw_tags_json, mapped_fields_json
              from scanned_tracks
              order by path asc",
         )?;
         let rows = statement.query_map([], |row| {
-            let audio_json: String = row.get(4)?;
-            let raw_tags_json: String = row.get(5)?;
-            let mapped_fields_json: String = row.get(6)?;
+            let file_size_bytes: Option<i64> = row.get(4)?;
+            let modified_unix_secs: Option<i64> = row.get(5)?;
+            let audio_json: String = row.get(6)?;
+            let raw_tags_json: String = row.get(7)?;
+            let mapped_fields_json: String = row.get(8)?;
 
             Ok(ScannedTrack {
                 id: row.get(0)?,
                 path: row.get(1)?,
                 file_name: row.get(2)?,
                 album_art_path: row.get(3)?,
-                audio: from_json_column(4, &audio_json)?,
-                raw_tags: from_json_column(5, &raw_tags_json)?,
-                mapped_fields: from_json_column(6, &mapped_fields_json)?,
+                file_size_bytes: file_size_bytes.and_then(|v| u64::try_from(v).ok()),
+                modified_unix_secs,
+                audio: from_json_column(6, &audio_json)?,
+                raw_tags: from_json_column(7, &raw_tags_json)?,
+                mapped_fields: from_json_column(8, &mapped_fields_json)?,
             })
         })?;
 
@@ -1363,6 +1403,8 @@ mod tests {
             path: r"C:\Music\Test\disc1\track1.flac".into(),
             file_name: "track1.flac".into(),
             album_art_path: Some(r"C:\Music\Test\cover.jpg".into()),
+            file_size_bytes: Some(12_345_678),
+            modified_unix_secs: Some(1_744_000_000),
             audio: aria_domain::AudioPropertiesSnapshot {
                 format: "FLAC".into(),
                 duration_ms: 123_456,

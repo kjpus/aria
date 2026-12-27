@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
+import { ContextMenu } from '../../components/ContextMenu';
 import { SectionCard } from '../../components/SectionCard';
 import { HoverScrollText } from '../albums/HoverScrollText';
 import type { PlaybackSnapshot, ScannedTrack } from '../../types/aria';
@@ -48,7 +49,6 @@ export function QueuePane({
     [tracks],
   );
   const currentTrackRef = useRef<HTMLLIElement | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const [contextMenu, setContextMenu] = useState<QueueContextMenuState | null>(null);
   const [isRandomPlayPending, setIsRandomPlayPending] = useState(false);
 
@@ -75,39 +75,6 @@ export function QueuePane({
       inline: 'nearest',
     });
   }, [playback.currentQueueIndex, playback.currentTrack?.id]);
-
-  useEffect(() => {
-    if (!contextMenu) {
-      return undefined;
-    }
-
-    const closeMenu = (event?: Event) => {
-      if (
-        event instanceof MouseEvent &&
-        menuRef.current?.contains(event.target as Node)
-      ) {
-        return;
-      }
-
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') {
-        return;
-      }
-
-      setContextMenu(null);
-    };
-
-    window.addEventListener('pointerdown', closeMenu);
-    window.addEventListener('resize', closeMenu);
-    window.addEventListener('keydown', closeMenu);
-    window.addEventListener('scroll', closeMenu, true);
-
-    return () => {
-      window.removeEventListener('pointerdown', closeMenu);
-      window.removeEventListener('resize', closeMenu);
-      window.removeEventListener('keydown', closeMenu);
-      window.removeEventListener('scroll', closeMenu, true);
-    };
-  }, [contextMenu]);
 
   return (
     <div className="pane-stack queue-pane">
@@ -179,8 +146,8 @@ export function QueuePane({
                     trackId,
                     albumId,
                     index,
-                    x: Math.min(event.clientX, window.innerWidth - 240),
-                    y: Math.min(event.clientY, window.innerHeight - 140),
+                    x: event.clientX,
+                    y: event.clientY,
                   });
                 }}
               />
@@ -189,10 +156,10 @@ export function QueuePane({
         </ol>
 
         {contextMenu ? (
-          <div
-            className="album-context-menu"
-            ref={menuRef}
-            style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          <ContextMenu
+            anchorX={contextMenu.x}
+            anchorY={contextMenu.y}
+            onClose={() => setContextMenu(null)}
           >
             <button
               onClick={() => {
@@ -224,7 +191,7 @@ export function QueuePane({
             >
               Go to album
             </button>
-          </div>
+          </ContextMenu>
         ) : null}
       </SectionCard>
     </div>

@@ -1,4 +1,5 @@
 import {
+  useDeferredValue,
   useEffect,
   useMemo,
   useRef,
@@ -6,6 +7,8 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
+import { ClearableInput } from '../../components/ClearableInput';
+import { ContextMenu } from '../../components/ContextMenu';
 import {
   GridLargeIcon,
   GridMediumIcon,
@@ -15,35 +18,35 @@ import {
 import { stringListsEqual } from '../library/track-table-utils';
 import { SectionCard } from '../../components/SectionCard';
 import { toLocalImageSrc } from '../../lib/runtime';
+import {
+  compileSearchQuery,
+  normalizeSearchText,
+  SEARCH_SYNTAX_HINT,
+} from '../../lib/search-query';
 import type { AlbumGridSize } from '../../lib/ui-preferences';
 import type {
   Playlist,
   ScannedTrack,
+  TrackSortDirection,
   TrackTableSettings,
 } from '../../types/aria';
 import {
   albumIdForTrack,
-  albumTitleForTrack,
-  firstField,
-  formatDuration,
-  joinField,
   tracksForPlaylist,
   trackTitleForTrack,
 } from '../library/view-models';
 import { HoverScrollText } from '../albums/HoverScrollText';
-
-type PlaylistColumnKey =
-  | 'playlist_order'
-  | 'album'
-  | 'title'
-  | 'composer'
-  | 'artists'
-  | 'duration';
-
-type PlaylistColumn = {
-  key: PlaylistColumnKey;
-  label: string;
-};
+import {
+  PLAYLIST_COLUMNS,
+  buildPlaylistTrackSearchFields,
+  getPlaylistColumnValue,
+  nextPlaylistSortState,
+  normalizePlaylistSort,
+  shuffleItems,
+  sortPlaylistRows,
+  type PlaylistColumn,
+  type PlaylistColumnKey,
+} from './playlist-table-utils';
 
 type PlaylistPaneProps = {
   playlists: Playlist[];
@@ -59,9 +62,11 @@ type PlaylistPaneProps = {
   onRegeneratePlaylistIcon: (playlistId: string) => void | Promise<void>;
   onExportPlaylist: (playlistId: string) => void | Promise<void>;
   onAddPlaylistToQueue: (playlistId: string) => void | Promise<void>;
+  onAddTracksToQueue?: (tracks: ScannedTrack[]) => void | Promise<void>;
   onPlayPlaylist: (playlistId: string) => void | Promise<void>;
   onShufflePlayPlaylist: (playlistId: string) => void | Promise<void>;
   onPlayTracks: (tracks: ScannedTrack[]) => void | Promise<void>;
+  onReplaceQueueAndPlayTracks?: (tracks: ScannedTrack[]) => void | Promise<void>;
   onRemoveTracks: (playlistId: string, trackIds: string[]) => void | Promise<void>;
   onReorderTracks: (playlistId: string, trackIds: string[]) => void | Promise<void>;
   onReorderPlaylists?: (playlistIds: string[]) => void | Promise<void>;
@@ -105,16 +110,17 @@ export function PlaylistPane({
   onRegeneratePlaylistIcon,
   onExportPlaylist,
   onAddPlaylistToQueue,
+  onAddTracksToQueue,
   onPlayPlaylist,
   onShufflePlayPlaylist,
   onPlayTracks,
+  onReplaceQueueAndPlayTracks,
   onRemoveTracks,
   onReorderTracks,
   onReorderPlaylists,
   onImportPlaylist,
   onUploadPlaylist,
 }: PlaylistPaneProps) {
-  const menuRef = useRef<HTMLDivElement>(null);
   const resizeStateRef = useRef<ResizeState | null>(null);
   const [contextMenu, setContextMenu] = useState<PlaylistContextMenuState | null>(null);
   const [trackContextMenu, setTrackContextMenu] =
@@ -165,17 +171,15 @@ export function PlaylistPane({
   const [columnWidths, setColumnWidths] = useState<Record<string, number>>({});
   const [resizingColumn, setResizingColumn] = useState<string | null>(null);
   const [hasHydrated, setHasHydrated] = useState(false);
-  const columns = useMemo<PlaylistColumn[]>(
-    () => [
-      { key: 'playlist_order', label: '#' },
-      { key: 'album', label: 'Album' },
-      { key: 'title', label: 'Title' },
-      { key: 'composer', label: 'Composer' },
-      { key: 'artists', label: 'Artists' },
-      { key: 'duration', label: 'Duration' },
-    ],
-    [],
-  );
+  const [playlistFilter, setPlaylistFilter] = useState('');
+  const deferredPlaylistFilter = useDeferredValue(playlistFilter);
+  const [trackFilter, setTrackFilter] = useState('');
+  const deferredTrackFilter = useDeferredValue(trackFilter);
+  const [sortKey, setSortKey] = useState<PlaylistColumnKey>('playlist_order');
+  const [sortDirection, setSortDirection] = useState<TrackSortDirection>('asc');
+  const [isSavingOrder, setIsSavingOrder] = useState(false);
+
+  const columns = PLAYLIST_COLUMNS;
   const visibleColumns = useMemo<PlaylistColumnKey[]>(
     () => columns.map((column) => column.key),
     [columns],
@@ -184,12 +188,34 @@ export function PlaylistPane({
     () => normalizeColumnWidths(settings, columns),
     [columns, settings],
   );
+  const normalizedSort = useMemo(
+    () => normalizePlaylistSort(settings),
+    [settings.sortDirection, settings.sortKey],
+  );
   const columnLookup = useMemo(
     () => new Map(columns.map((column) => [column.key, column])),
     [columns],
   );
+  const compiledPlaylistQuery = useMemo(
+    () => compileSearchQuery(deferredPlaylistFilter),
+    [deferredPlaylistFilter],
+  );
+  const isPlaylistFiltered = !compiledPlaylistQuery.isEmpty;
+  const filteredPlaylists = useMemo(() => {
+    if (compiledPlaylistQuery.isEmpty) {
+      return playlists;
+    }
+    return playlists.filter((playlist) =>
+      compiledPlaylistQuery.matchesLowercasedFields([
+        normalizeSearchText(playlist.name),
+      ]),
+    );
+  }, [compiledPlaylistQuery, playlists]);
   const selectedPlaylist =
-    playlists.find((playlist) => playlist.id === selectedPlaylistId) ?? playlists[0] ?? null;
+    playlists.find((playlist) => playlist.id === selectedPlaylistId) ??
+    filteredPlaylists[0] ??
+    playlists[0] ??
+    null;
   const playlistTracks = useMemo(
     () => (selectedPlaylist ? tracksForPlaylist(tracks, selectedPlaylist) : []),
     [tracks, selectedPlaylist],
@@ -198,9 +224,45 @@ export function PlaylistPane({
     () => playlistTracks.map((track, index) => ({ track, order: index + 1 })),
     [playlistTracks],
   );
-  const playlistTrackIdsKey = useMemo(
-    () => playlistTracks.map((track) => track.id).join('\u0001'),
+  const trackSearchFieldsLookup = useMemo(
+    () =>
+      new Map(
+        playlistTracks.map((track) => [
+          track.id,
+          buildPlaylistTrackSearchFields(track),
+        ]),
+      ),
     [playlistTracks],
+  );
+  const compiledTrackQuery = useMemo(
+    () => compileSearchQuery(deferredTrackFilter),
+    [deferredTrackFilter],
+  );
+  const isTrackFiltered = !compiledTrackQuery.isEmpty;
+  const isCustomSorted =
+    sortKey !== 'playlist_order' || sortDirection !== 'asc';
+  const canManualReorder = !isCustomSorted && !isTrackFiltered;
+  const sortedAllRows = useMemo(
+    () => sortPlaylistRows(playlistRows, sortKey, sortDirection),
+    [playlistRows, sortDirection, sortKey],
+  );
+  const displayedRows = useMemo(() => {
+    if (compiledTrackQuery.isEmpty) {
+      return sortedAllRows;
+    }
+    return sortedAllRows.filter(({ track }) =>
+      compiledTrackQuery.matchesLowercasedFields(
+        trackSearchFieldsLookup.get(track.id) ?? [],
+      ),
+    );
+  }, [compiledTrackQuery, sortedAllRows, trackSearchFieldsLookup]);
+  const displayedTracks = useMemo(
+    () => displayedRows.map((row) => row.track),
+    [displayedRows],
+  );
+  const displayedTrackIdsKey = useMemo(
+    () => displayedTracks.map((track) => track.id).join('\u0001'),
+    [displayedTracks],
   );
   const selectedTrackSet = useMemo(
     () => new Set(selectedTrackIds),
@@ -211,8 +273,10 @@ export function PlaylistPane({
 
   useEffect(() => {
     setColumnWidths(normalizedColumnWidths);
+    setSortKey(normalizedSort.sortKey);
+    setSortDirection(normalizedSort.sortDirection);
     setHasHydrated(true);
-  }, [normalizedColumnWidths]);
+  }, [normalizedColumnWidths, normalizedSort.sortDirection, normalizedSort.sortKey]);
 
   useEffect(() => {
     if (!resizingColumn) {
@@ -267,7 +331,9 @@ export function PlaylistPane({
 
     if (
       columnWidthsEqual(columnWidths, normalizedColumnWidths) &&
-      stringListsEqual(settings.visibleColumns, visibleColumns)
+      stringListsEqual(settings.visibleColumns, visibleColumns) &&
+      sortKey === normalizedSort.sortKey &&
+      sortDirection === normalizedSort.sortDirection
     ) {
       return undefined;
     }
@@ -277,6 +343,8 @@ export function PlaylistPane({
         ...settings,
         visibleColumns,
         columnWidths,
+        sortKey,
+        sortDirection,
       });
     }, 200);
 
@@ -285,43 +353,13 @@ export function PlaylistPane({
     columnWidths,
     hasHydrated,
     normalizedColumnWidths,
+    normalizedSort.sortDirection,
+    normalizedSort.sortKey,
     settings,
+    sortDirection,
+    sortKey,
     visibleColumns,
   ]);
-
-  useEffect(() => {
-    if (!contextMenu && !trackContextMenu) {
-      return undefined;
-    }
-
-    const closeMenu = (event?: Event) => {
-      if (
-        event instanceof MouseEvent &&
-        menuRef.current?.contains(event.target as Node)
-      ) {
-        return;
-      }
-
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') {
-        return;
-      }
-
-      setContextMenu(null);
-      setTrackContextMenu(null);
-    };
-
-    window.addEventListener('pointerdown', closeMenu);
-    window.addEventListener('resize', closeMenu);
-    window.addEventListener('keydown', closeMenu);
-    window.addEventListener('scroll', closeMenu, true);
-
-    return () => {
-      window.removeEventListener('pointerdown', closeMenu);
-      window.removeEventListener('resize', closeMenu);
-      window.removeEventListener('keydown', closeMenu);
-      window.removeEventListener('scroll', closeMenu, true);
-    };
-  }, [contextMenu, trackContextMenu]);
 
   useEffect(() => {
     if (!renameTarget) {
@@ -339,15 +377,20 @@ export function PlaylistPane({
   }, [renameTarget]);
 
   useEffect(() => {
+    setTrackFilter('');
+  }, [selectedPlaylist?.id]);
+
+  useEffect(() => {
     setSelectedTrackIds((current) => {
-      const available = new Set(playlistTracks.map((track) => track.id));
-      return current.filter((trackId) => available.has(trackId));
+      const available = new Set(displayedTracks.map((track) => track.id));
+      const next = current.filter((trackId) => available.has(trackId));
+      return stringListsEqual(current, next) ? current : next;
     });
     setSelectionAnchorId((current) =>
-      current && playlistTracks.some((track) => track.id === current) ? current : null,
+      current && displayedTracks.some((track) => track.id === current) ? current : null,
     );
     setTrackContextMenu(null);
-  }, [selectedPlaylist?.id, playlistTrackIdsKey]);
+  }, [selectedPlaylist?.id, displayedTrackIdsKey]);
 
   function openContextMenu(
     event: ReactMouseEvent<HTMLButtonElement>,
@@ -358,8 +401,8 @@ export function PlaylistPane({
     setTrackContextMenu(null);
     setContextMenu({
       playlistId,
-      x: Math.min(event.clientX, window.innerWidth - 240),
-      y: Math.min(event.clientY, window.innerHeight - 220),
+      x: event.clientX,
+      y: event.clientY,
     });
   }
 
@@ -413,6 +456,66 @@ export function PlaylistPane({
     await onDeletePlaylist(targetId);
   }
 
+  function handleColumnSortClick(key: PlaylistColumnKey) {
+    const next = nextPlaylistSortState({ sortKey, sortDirection }, key);
+    setSortKey(next.sortKey);
+    setSortDirection(next.sortDirection);
+  }
+
+  function handleResetSort() {
+    setSortKey('playlist_order');
+    setSortDirection('asc');
+  }
+
+  async function handleSaveSortedOrder() {
+    if (!selectedPlaylist || !isCustomSorted || isSavingOrder || sortedAllRows.length < 2) {
+      return;
+    }
+
+    setIsSavingOrder(true);
+    try {
+      const nextTrackIds = sortedAllRows.map((row) => row.track.id);
+      await onReorderTracks(selectedPlaylist.id, nextTrackIds);
+      setSortKey('playlist_order');
+      setSortDirection('asc');
+    } finally {
+      setIsSavingOrder(false);
+    }
+  }
+
+  async function handlePlayDisplayed() {
+    if (!selectedPlaylist || displayedTracks.length === 0) {
+      return;
+    }
+    if ((isTrackFiltered || isCustomSorted) && onReplaceQueueAndPlayTracks) {
+      await onReplaceQueueAndPlayTracks(displayedTracks);
+      return;
+    }
+    await onPlayPlaylist(selectedPlaylist.id);
+  }
+
+  async function handleShufflePlayDisplayed() {
+    if (!selectedPlaylist || displayedTracks.length === 0) {
+      return;
+    }
+    if (isTrackFiltered && onReplaceQueueAndPlayTracks) {
+      await onReplaceQueueAndPlayTracks(shuffleItems(displayedTracks));
+      return;
+    }
+    await onShufflePlayPlaylist(selectedPlaylist.id);
+  }
+
+  async function handleAddDisplayedToQueue() {
+    if (!selectedPlaylist || displayedTracks.length === 0) {
+      return;
+    }
+    if ((isTrackFiltered || isCustomSorted) && onAddTracksToQueue) {
+      await onAddTracksToQueue(displayedTracks);
+      return;
+    }
+    await onAddPlaylistToQueue(selectedPlaylist.id);
+  }
+
   function handleTrackClick(
     event: ReactMouseEvent<HTMLTableRowElement>,
     trackId: string,
@@ -421,7 +524,7 @@ export function PlaylistPane({
       return;
     }
 
-    const orderedIds = playlistTracks.map((track) => track.id);
+    const orderedIds = displayedTracks.map((track) => track.id);
 
     if (event.shiftKey && selectionAnchorId) {
       const anchorIndex = orderedIds.indexOf(selectionAnchorId);
@@ -461,7 +564,7 @@ export function PlaylistPane({
     event.stopPropagation();
 
     const nextSelectedTrackIds = selectedTrackSet.has(track.id)
-      ? selectTrackIdsInOrder(playlistTracks, selectedTrackIds)
+      ? selectTrackIdsInOrder(displayedTracks, selectedTrackIds)
       : [track.id];
 
     if (!selectedTrackSet.has(track.id)) {
@@ -471,8 +574,8 @@ export function PlaylistPane({
 
     setContextMenu(null);
     setTrackContextMenu({
-      x: Math.min(event.clientX, window.innerWidth - 240),
-      y: Math.min(event.clientY, window.innerHeight - 140),
+      x: event.clientX,
+      y: event.clientY,
       trackIds: nextSelectedTrackIds,
       primaryTrackId: track.id,
     });
@@ -508,7 +611,7 @@ export function PlaylistPane({
       return;
     }
 
-    const nextTrackIds = selectTrackIdsInOrder(playlistTracks, trackContextMenu.trackIds);
+    const nextTrackIds = selectTrackIdsInOrder(displayedTracks, trackContextMenu.trackIds);
     if (nextTrackIds.length === 0) {
       setTrackContextMenu(null);
       return;
@@ -528,7 +631,7 @@ export function PlaylistPane({
   }
 
   useEffect(() => {
-    if (!selectedPlaylist || selectedTrackIds.length === 0) {
+    if (!selectedPlaylist || selectedTrackIds.length === 0 || !canManualReorder) {
       return undefined;
     }
 
@@ -552,7 +655,7 @@ export function PlaylistPane({
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onReorderTracks, selectedPlaylist, selectedTrackIds]);
+  }, [canManualReorder, onReorderTracks, selectedPlaylist, selectedTrackIds]);
 
   const isSelectionAtTop = useMemo(() => {
     if (!selectedPlaylist || !trackContextMenu) return true;
@@ -753,7 +856,7 @@ export function PlaylistPane({
     playlist: Playlist,
   ) {
     if (event.button !== 0) return;
-    if (!onReorderPlaylists) return;
+    if (!onReorderPlaylists || isPlaylistFiltered) return;
     if ((event.target as HTMLElement).closest('button:not(.playlist-card), input, select, textarea, a')) {
       return;
     }
@@ -777,13 +880,13 @@ export function PlaylistPane({
     track: ScannedTrack,
   ) {
     if (event.button !== 0) return;
-    if (resizingColumn) return;
+    if (resizingColumn || !canManualReorder) return;
     if ((event.target as HTMLElement).closest('button, input, select, textarea, a, .track-table__resize-handle')) {
       return;
     }
 
     const idsToDrag = selectedTrackSet.has(track.id)
-      ? selectTrackIdsInOrder(playlistTracks, selectedTrackIds)
+      ? selectTrackIdsInOrder(displayedTracks, selectedTrackIds)
       : [track.id];
 
     const title = trackTitleForTrack(track);
@@ -860,15 +963,28 @@ export function PlaylistPane({
         ) : (
           <>
             <div className="library-toolbar" style={{ marginBottom: '1rem' }}>
-              <button
-                className="ghost-button"
-                onClick={() => void onImportPlaylist()}
-                type="button"
-              >
-                Import Playlist
-              </button>
+              <div className="library-toolbar__search">
+                <ClearableInput
+                  aria-label="Filter playlists"
+                  className="library-toolbar__input"
+                  id="playlist-filter"
+                  onChange={(event) => setPlaylistFilter(event.target.value)}
+                  onClear={() => setPlaylistFilter('')}
+                  placeholder="Filter playlists..."
+                  title={SEARCH_SYNTAX_HINT}
+                  value={playlistFilter}
+                />
+              </div>
 
               <div className="library-toolbar__controls">
+                <button
+                  className="ghost-button library-toolbar__button"
+                  onClick={() => void onImportPlaylist()}
+                  type="button"
+                >
+                  Import Playlist
+                </button>
+
                 {onGridSizeChange ? (
                   <div aria-label="Playlist cover size" className="segmented-control segmented-control--compact">
                     <button
@@ -904,12 +1020,21 @@ export function PlaylistPane({
                   </div>
                 ) : null}
 
-                <span className="pane-chip">{playlists.length} playlists</span>
+                <span className="pane-chip">
+                  {isPlaylistFiltered
+                    ? `${filteredPlaylists.length} / ${playlists.length} playlists`
+                    : `${playlists.length} playlists`}
+                </span>
               </div>
             </div>
 
-            <div className={`playlist-grid playlist-grid--${gridSize} playlist-carousel`}>
-              {playlists.map((playlist) => {
+            {filteredPlaylists.length === 0 ? (
+              <div className="empty-state-card">
+                <p className="empty-state">No playlists match the current filter.</p>
+              </div>
+            ) : (
+              <div className={`playlist-grid playlist-grid--${gridSize} playlist-carousel`}>
+                {filteredPlaylists.map((playlist) => {
                 const cardData = playlistCardData.get(playlist.id);
                 const playlistTracks = cardData?.tracks ?? [];
                 const collageArts = cardData?.collageArts ?? [];
@@ -981,7 +1106,8 @@ export function PlaylistPane({
                   </button>
                 );
               })}
-            </div>
+              </div>
+            )}
 
             {selectedPlaylist ? (
               <div className="pane-stack">
@@ -990,7 +1116,11 @@ export function PlaylistPane({
                     <h2>{selectedPlaylist.name}</h2>
                   </div>
                   <div className="inline-actions">
-                    <span className="pane-chip">{playlistTracks.length} tracks</span>
+                    <span className="pane-chip">
+                      {isTrackFiltered
+                        ? `${displayedRows.length} / ${playlistTracks.length} tracks`
+                        : `${playlistTracks.length} tracks`}
+                    </span>
                     {onUploadPlaylist && selectedPlaylist ? (
                       <button
                         className="ghost-button"
@@ -1002,22 +1132,67 @@ export function PlaylistPane({
                     ) : null}
                     <button
                       className="ghost-button"
-                      onClick={() => void onAddPlaylistToQueue(selectedPlaylist.id)}
+                      disabled={displayedTracks.length === 0}
+                      onClick={() => void handleAddDisplayedToQueue()}
                       type="button"
                     >
                       Add to queue
                     </button>
                     <button
                       className="ghost-button"
-                      onClick={() => void onShufflePlayPlaylist(selectedPlaylist.id)}
+                      disabled={displayedTracks.length === 0}
+                      onClick={() => void handleShufflePlayDisplayed()}
                       type="button"
                     >
                       Shuffle play
                     </button>
-                    <button onClick={() => void onPlayPlaylist(selectedPlaylist.id)} type="button">
+                    <button
+                      disabled={displayedTracks.length === 0}
+                      onClick={() => void handlePlayDisplayed()}
+                      type="button"
+                    >
                       Play
                     </button>
                   </div>
+                </div>
+
+                <div className="playlist-detail__toolbar">
+                  <div className="playlist-detail__search">
+                    <ClearableInput
+                      aria-label={`Filter tracks in ${selectedPlaylist.name}`}
+                      className="playlist-detail__search-input"
+                      onChange={(event) => setTrackFilter(event.target.value)}
+                      onClear={() => setTrackFilter('')}
+                      placeholder='Filter tracks in playlist (e.g. beethoven karajan, "no. 9", NOT live, *?...)'
+                      title={SEARCH_SYNTAX_HINT}
+                      value={trackFilter}
+                    />
+                  </div>
+                  {isCustomSorted ? (
+                    <div className="playlist-detail__sort-actions">
+                      <span className="playlist-detail__sort-status">
+                        Sorted by {columnLookup.get(sortKey)?.label ?? sortKey} (
+                        {sortDirection === 'asc' ? 'ascending' : 'descending'})
+                      </span>
+                      <button
+                        className="ghost-button playlist-detail__toolbar-button"
+                        disabled={isSavingOrder || sortedAllRows.length < 2}
+                        onClick={() => void handleSaveSortedOrder()}
+                        title="Save this sorted order as the playlist's permanent track order"
+                        type="button"
+                      >
+                        {isSavingOrder ? 'Saving…' : 'Save order'}
+                      </button>
+                      <button
+                        className="ghost-button playlist-detail__toolbar-button"
+                        onClick={handleResetSort}
+                        title="Return to saved playlist order (#)"
+                        type="button"
+                      >
+                        Reset order
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
 
                 <div className="track-table-shell track-table-shell--clamped">
@@ -1036,37 +1211,81 @@ export function PlaylistPane({
                       <tr>
                         {visibleColumns.map((key, index) => {
                           const partnerKey = visibleColumns[index + 1] ?? null;
+                          const label = columnLookup.get(key)?.label ?? key;
+                          const isSorted = sortKey === key;
+                          const ariaSort = isSorted
+                            ? sortDirection === 'asc'
+                              ? 'ascending'
+                              : 'descending'
+                            : 'none';
+                          const sortTitle = isSorted
+                            ? key === 'playlist_order'
+                              ? `Sorted by playlist order (${sortDirection === 'asc' ? 'ascending' : 'descending'}). Click to reverse.`
+                              : sortDirection === 'asc'
+                                ? `Sorted by ${label} (ascending). Click for descending.`
+                                : `Sorted by ${label} (descending). Click to return to playlist order.`
+                            : `Click to sort by ${label}`;
 
                           return (
-                          <th className="track-table__header" key={key}>
-                            <div className="track-table__header-inner">
-                              <span title={columnLookup.get(key)?.label ?? key}>
-                                {columnLookup.get(key)?.label ?? key}
-                              </span>
-                              {partnerKey ? (
-                                <div
-                                  className="track-table__resize-handle"
-                                  onPointerDown={(event) =>
-                                    handleResizeStart(event, key, partnerKey)
-                                  }
-                                  role="presentation"
-                                />
-                              ) : null}
-                            </div>
-                          </th>
+                            <th
+                              aria-sort={ariaSort}
+                              className={[
+                                'track-table__header',
+                                'track-table__header--sortable',
+                                isSorted ? 'track-table__header--sorted' : '',
+                                key === 'duration' ? 'track-table__header--duration' : '',
+                              ]
+                                .filter(Boolean)
+                                .join(' ')}
+                              key={key}
+                            >
+                              <div className="track-table__header-inner">
+                                <button
+                                  aria-label={sortTitle}
+                                  className="track-table__sort-button"
+                                  onClick={() => handleColumnSortClick(key)}
+                                  title={sortTitle}
+                                  type="button"
+                                >
+                                  <span className="track-table__sort-label">{label}</span>
+                                  <span
+                                    aria-hidden="true"
+                                    className="track-table__sort-indicator"
+                                  >
+                                    {isSorted
+                                      ? sortDirection === 'asc'
+                                        ? '▲'
+                                        : '▼'
+                                      : '⇅'}
+                                  </span>
+                                </button>
+                                {partnerKey ? (
+                                  <div
+                                    className="track-table__resize-handle"
+                                    onClick={(event) => event.stopPropagation()}
+                                    onPointerDown={(event) =>
+                                      handleResizeStart(event, key, partnerKey)
+                                    }
+                                    role="presentation"
+                                  />
+                                ) : null}
+                              </div>
+                            </th>
                           );
                         })}
                       </tr>
                     </thead>
                     <tbody>
-                      {playlistRows.length === 0 ? (
+                      {displayedRows.length === 0 ? (
                         <tr>
                           <td className="empty-state" colSpan={Math.max(visibleColumns.length, 1)}>
-                            This playlist does not have any available tracks in the current library.
+                            {playlistRows.length === 0
+                              ? 'This playlist does not have any available tracks in the current library.'
+                              : 'No tracks match the current search.'}
                           </td>
                         </tr>
                       ) : (
-                        playlistRows.map(({ track, order }) => {
+                        displayedRows.map(({ track, order }) => {
                           const isTrackBeingDragged =
                             activeDrag?.type === 'track' && activeDrag.draggedIds.includes(track.id);
                           const isDropTargetBefore =
@@ -1121,8 +1340,17 @@ export function PlaylistPane({
                               >
                                 {key === 'playlist_order' ? (
                                   <div
-                                    className="track-table__drag-handle"
-                                    title="Drag to reorder"
+                                    className={[
+                                      'track-table__drag-handle',
+                                      !canManualReorder ? 'track-table__drag-handle--disabled' : '',
+                                    ]
+                                      .filter(Boolean)
+                                      .join(' ')}
+                                    title={
+                                      canManualReorder
+                                        ? 'Drag to reorder'
+                                        : 'Clear search and return to default # order to drag tracks'
+                                    }
                                   >
                                     <GripVerticalIcon
                                       className="track-table__grip-icon"
@@ -1156,10 +1384,10 @@ export function PlaylistPane({
             ) : null}
 
             {contextMenu ? (
-              <div
-                className="album-context-menu"
-                ref={menuRef}
-                style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+              <ContextMenu
+                anchorX={contextMenu.x}
+                anchorY={contextMenu.y}
+                onClose={() => setContextMenu(null)}
               >
                 {contextMenu.playlistId !== 'favorites' && (
                   <>
@@ -1191,19 +1419,19 @@ export function PlaylistPane({
                     Upload to remote...
                   </button>
                 ) : null}
-              </div>
+              </ContextMenu>
             ) : null}
 
             {trackContextMenu ? (
-              <div
-                className="album-context-menu"
-                ref={menuRef}
-                style={{ left: `${trackContextMenu.x}px`, top: `${trackContextMenu.y}px` }}
+              <ContextMenu
+                anchorX={trackContextMenu.x}
+                anchorY={trackContextMenu.y}
+                onClose={() => setTrackContextMenu(null)}
               >
                 <button
-                  disabled={isSelectionAtTop}
+                  disabled={!canManualReorder || isSelectionAtTop}
                   onClick={() => {
-                    if (!selectedPlaylist) return;
+                    if (!selectedPlaylist || !canManualReorder) return;
                     const next = moveTrackIds(
                       selectedPlaylist.trackIds,
                       trackContextMenu.trackIds,
@@ -1212,14 +1440,19 @@ export function PlaylistPane({
                     setTrackContextMenu(null);
                     if (next) void onReorderTracks(selectedPlaylist.id, next);
                   }}
+                  title={
+                    canManualReorder
+                      ? undefined
+                      : 'Clear search and return to default # order to move tracks'
+                  }
                   type="button"
                 >
                   Move up
                 </button>
                 <button
-                  disabled={isSelectionAtBottom}
+                  disabled={!canManualReorder || isSelectionAtBottom}
                   onClick={() => {
-                    if (!selectedPlaylist) return;
+                    if (!selectedPlaylist || !canManualReorder) return;
                     const next = moveTrackIds(
                       selectedPlaylist.trackIds,
                       trackContextMenu.trackIds,
@@ -1228,6 +1461,11 @@ export function PlaylistPane({
                     setTrackContextMenu(null);
                     if (next) void onReorderTracks(selectedPlaylist.id, next);
                   }}
+                  title={
+                    canManualReorder
+                      ? undefined
+                      : 'Clear search and return to default # order to move tracks'
+                  }
                   type="button"
                 >
                   Move down
@@ -1238,7 +1476,7 @@ export function PlaylistPane({
                 >
                   Remove
                 </button>
-              </div>
+              </ContextMenu>
             ) : null}
           </>
         )}
@@ -1520,7 +1758,7 @@ function buildColumnWeight(
 
 function normalizeColumnWidths(
   settings: TrackTableSettings,
-  columns: PlaylistColumn[],
+  columns: readonly PlaylistColumn[],
 ): Record<string, number> {
   const nextWidths: Record<string, number> = {};
 
@@ -1648,37 +1886,4 @@ function getDefaultColumnWidth(key: PlaylistColumnKey): number {
     default:
       return 180;
   }
-}
-
-function getPlaylistColumnValue(
-  track: ScannedTrack,
-  key: PlaylistColumnKey,
-  order: number,
-): string {
-  switch (key) {
-    case 'playlist_order':
-      return String(order);
-    case 'album':
-      return albumTitleForTrack(track);
-    case 'title':
-      return trackTitleForTrack(track);
-    case 'composer':
-      return joinField(track, 'composer');
-    case 'artists':
-      return buildPlaylistArtists(track);
-    case 'duration':
-      return formatDuration(track.audio.durationMs);
-    default:
-      return '';
-  }
-}
-
-function buildPlaylistArtists(track: ScannedTrack): string {
-  const parts = [
-    firstField(track, 'conductor'),
-    firstField(track, 'ensemble'),
-    firstField(track, 'performer') || firstField(track, 'soloist'),
-  ].filter(Boolean);
-
-  return parts.join(' / ');
 }

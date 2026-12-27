@@ -13,6 +13,7 @@ import type {
   ContextLookupRequest,
   ContextNotesResponse,
   FieldExportRequest,
+  FolderImportResult,
   LibraryFieldMapping,
   LibraryRootMode,
   LibraryRootUpdate,
@@ -410,18 +411,41 @@ export async function removeLibraryRoot(path: string): Promise<LibrarySnapshot> 
   return invoke<LibrarySnapshot>('remove_library_root', { path });
 }
 
-export async function startLibraryScan(): Promise<void> {
+export async function startLibraryScan(options?: { forceFull?: boolean }): Promise<void> {
   if (!isTauriRuntime) {
     return;
   }
-  return invoke<void>('start_library_scan');
+  return invoke<void>('start_library_scan', {
+    forceFull: options?.forceFull ?? false,
+  });
 }
 
-export async function refreshLibraryRoot(path: string): Promise<void> {
+export async function refreshLibraryRoot(
+  path: string,
+  options?: { forceFull?: boolean },
+): Promise<void> {
   if (!isTauriRuntime) {
     return;
   }
-  return invoke<void>('refresh_library_root', { path });
+  return invoke<void>('refresh_library_root', {
+    path,
+    forceFull: options?.forceFull ?? false,
+  });
+}
+
+export async function importLibraryFolder(path: string): Promise<FolderImportResult> {
+  if (!isTauriRuntime) {
+    return {
+      snapshot: previewBootstrap.library,
+      folderPath: path,
+      importedTracks: 0,
+      updatedTracks: 0,
+      unchangedTracks: 0,
+      removedTracks: 0,
+      failedFiles: 0,
+    };
+  }
+  return invoke<FolderImportResult>('import_library_folder', { path });
 }
 
 export async function exportLibraryRootIndex(path: string): Promise<LibrarySnapshot> {
@@ -1133,6 +1157,15 @@ export async function listAiModels(
   apiKey?: string | null,
 ): Promise<AiModelOption[]> {
   if (!isTauriRuntime) {
+    if (settings.transport === 'cli') {
+      return [
+        { id: 'gemini-4-hydrogen-low', displayName: 'Gemini Hydrogen (Low) — Fast' },
+        { id: 'gemini-4-hydrogen-medium', displayName: 'Gemini Hydrogen (Medium)' },
+        { id: 'gemini-4-neon-medium', displayName: 'Gemini Neon (Medium)' },
+        { id: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)' },
+        { id: 'gemini-4-carbon-medium', displayName: 'Gemini Carbon (Medium)' },
+      ];
+    }
     return [
       { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', description: 'Fast, cost-efficient default' },
       { id: 'gemini-2.5-flash-lite', displayName: 'Gemini 2.5 Flash-Lite', description: 'Ultra-lightweight model' },
@@ -1152,6 +1185,10 @@ export async function testAiConnection(
   apiKey?: string | null,
 ): Promise<string> {
   if (!isTauriRuntime) {
+    if (settings.transport === 'cli') {
+      const target = settings.cliModel.trim() || 'CLI default';
+      return `Preview mode: would test Antigravity CLI (${target}).`;
+    }
     return `Preview mode: would test ${settings.model}.`;
   }
 

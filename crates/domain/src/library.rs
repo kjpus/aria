@@ -163,6 +163,18 @@ impl Default for LibrarySnapshot {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FolderImportResult {
+    pub snapshot: LibrarySnapshot,
+    pub folder_path: String,
+    pub imported_tracks: u64,
+    pub updated_tracks: u64,
+    pub unchanged_tracks: u64,
+    pub removed_tracks: u64,
+    pub failed_files: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScanProgress {
     pub phase: String,
     pub processed_files: u64,
@@ -237,6 +249,10 @@ pub struct ScannedTrack {
     pub path: String,
     pub file_name: String,
     pub album_art_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_unix_secs: Option<i64>,
     pub audio: AudioPropertiesSnapshot,
     pub raw_tags: BTreeMap<String, Vec<String>>,
     pub mapped_fields: BTreeMap<String, Vec<String>>,

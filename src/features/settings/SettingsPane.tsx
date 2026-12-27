@@ -92,13 +92,16 @@ type SettingsPaneProps = {
   onRemoteTargetsChange: (targets: import('../../types/aria').RemoteTarget[]) => void;
   exportingRootPath?: string | null;
   onAddDirectory: () => void;
+  onImportFolder: () => void;
   onClearLibrary: () => void;
   onRemoveRoot: (path: string) => void;
   onRefreshRoot: (path: string) => void;
+  onFullRescanRoot: (path: string) => void;
   onExportRootIndex: (path: string) => void;
   onUpdateRoot: (update: LibraryRootUpdate) => void;
   onSwitchRootMode: (path: string, mode: LibraryRootMode) => void;
   onRescanAll: () => void;
+  onFullRescanAll: () => void;
   onAddField: (format: FieldMappingFormat) => void;
   onAddCatalogRule: () => void;
   onRemoveField: (format: FieldMappingFormat, index: number) => void;
@@ -137,13 +140,16 @@ export function SettingsPane({
   onRemoteTargetsChange,
   exportingRootPath = null,
   onAddDirectory,
+  onImportFolder,
   onClearLibrary,
   onRemoveRoot,
   onRefreshRoot,
+  onFullRescanRoot,
   onExportRootIndex,
   onUpdateRoot,
   onSwitchRootMode,
   onRescanAll,
+  onFullRescanAll,
   onAddField,
   onAddCatalogRule,
   onRemoveField,
@@ -237,6 +243,9 @@ export function SettingsPane({
           onClearLibrary={onClearLibrary}
           onCollapsedChange={(isCollapsed) => setCardCollapsed('library', isCollapsed)}
           onExportRootIndex={onExportRootIndex}
+          onFullRescanAll={onFullRescanAll}
+          onFullRescanRoot={onFullRescanRoot}
+          onImportFolder={onImportFolder}
           onRefreshRoot={onRefreshRoot}
           onRemoveRoot={onRemoveRoot}
           onRescanAll={onRescanAll}

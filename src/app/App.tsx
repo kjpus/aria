@@ -43,6 +43,7 @@ import {
   exportLibraryRootIndex,
   exportPlaylistM3u,
   getPlaybackSnapshot,
+  importLibraryFolder,
   inspectLibraryRootIndex,
   listOutputDevices,
   refreshLibraryRoot,
@@ -257,6 +258,7 @@ export function App() {
   const [activeSyncProgress, setActiveSyncProgress] = useState<RemoteSyncProgressEvent | null>(null);
   const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(null);
   const [rescanningLabel, setRescanningLabel] = useState<string | null>(null);
+  const [importingFolderLabel, setImportingFolderLabel] = useState<string | null>(null);
   const [rescanStatusMessage, setRescanStatusMessage] = useState<string | null>(null);
   const [artRefreshVersion, setArtRefreshVersion] = useState(0);
   const [exportingRootPath, setExportingRootPath] = useState<string | null>(null);
@@ -711,6 +713,30 @@ export function App() {
     setError(null);
   }
 
+  async function addDirectoryWithProbe(selectedPath: string) {
+    if (!bootstrap) {
+      return;
+    }
+    if (bootstrap.library.roots.some((root) => libraryPathsEqual(root.path, selectedPath))) {
+      window.alert(`This directory is already in the library:\n\n${selectedPath}`);
+      return;
+    }
+
+    let probe: PortableIndexProbe | null = null;
+    try {
+      probe = await inspectLibraryRootIndex(selectedPath);
+    } catch (probeErr) {
+      setError(String(probeErr));
+    }
+
+    if (probe?.found) {
+      setPendingDirectoryIndexChoice({ path: selectedPath, probe });
+      return;
+    }
+
+    await commitAddDirectory(selectedPath, 'localScan');
+  }
+
   async function handleAddDirectory() {
     if (!bootstrap || bootstrap.library.isScanning) {
       return;
@@ -722,30 +748,105 @@ export function App() {
         return;
       }
 
-      if (bootstrap.library.roots.some((root) => libraryPathsEqual(root.path, selectedPath))) {
-        window.alert(`This directory is already in the library:\n\n${selectedPath}`);
-        return;
-      }
-
-      let probe: PortableIndexProbe | null = null;
-      try {
-        probe = await inspectLibraryRootIndex(selectedPath);
-      } catch (probeErr) {
-        setError(String(probeErr));
-      }
-
-      if (probe?.found) {
-        setPendingDirectoryIndexChoice({ path: selectedPath, probe });
-        return;
-      }
-
-      await commitAddDirectory(selectedPath, 'localScan');
+      await addDirectoryWithProbe(selectedPath);
     } catch (reason) {
       const message = String(reason);
       if (message.includes('already exists')) {
         window.alert('That directory is already cataloged in Aria.');
       }
       setError(message);
+    }
+  }
+
+  async function handleImportFolder() {
+    if (!bootstrap || bootstrap.library.isScanning || importingFolderLabel) {
+      return;
+    }
+
+    try {
+      const selectedPath = await pickDirectory();
+      if (!selectedPath) {
+        return;
+      }
+
+      const matchingLocalRoot = bootstrap.library.roots.find(
+        (root) => root.mode === 'localScan' && isFolderWithinRoot(root.path, selectedPath),
+      );
+      if (!matchingLocalRoot) {
+        const matchingIndexedRoot = bootstrap.library.roots.find(
+          (root) => root.mode === 'portableIndex' && isFolderWithinRoot(root.path, selectedPath),
+        );
+        if (matchingIndexedRoot) {
+          setError(
+            `This folder is inside a read-only portable index directory (${matchingIndexedRoot.path}). Refresh the index or switch that directory to Local Scan instead.`,
+          );
+          return;
+        }
+        const shouldAddAsRoot = window.confirm(
+          `This folder is outside your configured library directories:\n\n${selectedPath}\n\nAdd it as a new library directory instead?`,
+        );
+        if (shouldAddAsRoot) {
+          await addDirectoryWithProbe(selectedPath);
+        }
+        return;
+      }
+
+      const folderName = selectedPath.split(/[\\/]/).filter(Boolean).pop() ?? selectedPath;
+      if (rescanStatusTimerRef.current !== null) {
+        window.clearTimeout(rescanStatusTimerRef.current);
+        rescanStatusTimerRef.current = null;
+      }
+      setImportingFolderLabel(folderName);
+      setRescanStatusMessage(null);
+      setError(null);
+
+      try {
+        const result = await importLibraryFolder(selectedPath);
+        setBootstrap((current) =>
+          current ? { ...current, library: result.snapshot } : current,
+        );
+        setArtRefreshVersion((current) => current + 1);
+
+        const parts: string[] = [];
+        if (result.importedTracks > 0) {
+          parts.push(`${result.importedTracks} new`);
+        }
+        if (result.updatedTracks > 0) {
+          parts.push(`${result.updatedTracks} updated`);
+        }
+        if (result.removedTracks > 0) {
+          parts.push(`${result.removedTracks} removed`);
+        }
+        if (result.unchangedTracks > 0) {
+          parts.push(`${result.unchangedTracks} unchanged`);
+        }
+        if (result.failedFiles > 0) {
+          parts.push(`${result.failedFiles} failed`);
+        }
+
+        if (
+          result.importedTracks === 0 &&
+          result.updatedTracks === 0 &&
+          result.removedTracks === 0
+        ) {
+          setRescanStatusMessage(
+            result.unchangedTracks > 0
+              ? `Folder "${folderName}" is up to date (${result.unchangedTracks} unchanged).`
+              : `No supported audio files found in "${folderName}".`,
+          );
+        } else {
+          setRescanStatusMessage(`Imported "${folderName}": ${parts.join(', ')}.`);
+        }
+
+        rescanStatusTimerRef.current = window.setTimeout(() => {
+          setRescanStatusMessage(null);
+          rescanStatusTimerRef.current = null;
+        }, 6000);
+      } finally {
+        setImportingFolderLabel(null);
+      }
+    } catch (reason) {
+      setError(String(reason));
     }
   }
 
@@ -777,9 +878,9 @@ export function App() {
     }
   }
 
-  async function handleRefreshRoot(path: string) {
+  async function handleRefreshRoot(path: string, forceFull = false) {
     try {
-      await refreshLibraryRoot(path);
+      await refreshLibraryRoot(path, { forceFull });
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -844,9 +945,9 @@ export function App() {
     }
   }
 
-  async function handleRescanAll() {
+  async function handleRescanAll(forceFull = false) {
     try {
-      await startLibraryScan();
+      await startLibraryScan({ forceFull });
       setError(null);
     } catch (reason) {
       setError(String(reason));
@@ -2237,6 +2338,14 @@ export function App() {
                     })()}
                   </span>
                 </div>
+              ) : importingFolderLabel ? (
+                <div
+                  className="device-chip workspace__status-chip workspace__status-chip--active"
+                  title={`Importing folder ${importingFolderLabel}`}
+                >
+                  <RefreshIcon className="aria-spinning" />
+                  <span>Importing folder: {importingFolderLabel}...</span>
+                </div>
               ) : rescanningLabel ? (
                 <div
                   className="device-chip workspace__status-chip workspace__status-chip--active"
@@ -2386,6 +2495,7 @@ export function App() {
               <PlaylistPane
                 gridSize={uiPrefs.gridSize}
                 onAddPlaylistToQueue={handleAddPlaylistToQueue}
+                onAddTracksToQueue={handleAddTracksToQueue}
                 onDeletePlaylist={handleDeletePlaylist}
                 onExportPlaylist={handleExportPlaylist}
                 onGridSizeChange={(gridSize) => handleUiPrefsChange({ ...uiPrefs, gridSize })}
@@ -2398,6 +2508,7 @@ export function App() {
                 onReorderTracks={handleReorderPlaylistTracks}
                 onReorderPlaylists={handleReorderPlaylists}
                 onRenamePlaylist={handleRenamePlaylist}
+                onReplaceQueueAndPlayTracks={handleReplaceQueueAndPlayTracks}
                 onSelectPlaylist={setSelectedPlaylistId}
                 onShufflePlayPlaylist={handleShufflePlayPlaylist}
                 onTrackTableChange={handlePlaylistTrackTableChange}
@@ -2433,21 +2544,24 @@ export function App() {
                 library={visibleLibrary}
                 onAddCatalogRule={handleAddCatalogRule}
                 onAddDirectory={handleAddDirectory}
+                onImportFolder={handleImportFolder}
                 onAddField={handleAddField}
                 onClearLibrary={handleClearLibrary}
                 onExportRootIndex={handleExportRootIndex}
+                onFullRescanAll={() => void handleRescanAll(true)}
+                onFullRescanRoot={(path) => void handleRefreshRoot(path, true)}
                 onPlaybackPreferencesChange={handlePlaybackPreferencesChange}
                 onAutoSyncOnStartupChange={handleAutoSyncOnStartupChange}
                 remoteStorageOnly={remoteStorageOnly}
                 onRemoteStorageOnlyChange={handleRemoteStorageOnlyChange}
                 onAndroidAutoTitleScrollChange={handleAndroidAutoTitleScrollChange}
-                onRefreshRoot={handleRefreshRoot}
+                onRefreshRoot={(path) => void handleRefreshRoot(path, false)}
                 onRemoveCatalogRule={handleRemoveCatalogRule}
                 onRemoveField={handleRemoveField}
                 onRemoveRoot={handleRemoveRoot}
                 onRemoteTargetsChange={(targets) =>
                   setBootstrap((current) => (current ? { ...current, remoteTargets: targets } : current))}
-                onRescanAll={handleRescanAll}
+                onRescanAll={() => void handleRescanAll(false)}
                 onSaveCatalogRules={handleSaveCatalogRules}
                 onSaveMappings={handleSaveMappings}
                 onSelectMappingFormat={setSelectedMappingFormat}
@@ -2687,6 +2801,25 @@ function normalizeLibraryPath(path: string) {
 
 function libraryPathsEqual(left: string, right: string) {
   return normalizeLibraryPath(left) === normalizeLibraryPath(right);
+}
+
+function normalizeLibraryPathSegments(path: string): string[] {
+  return path
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .split('/')
+    .filter(Boolean)
+    .map((segment) => segment.toLowerCase());
+}
+
+function isFolderWithinRoot(rootPath: string, folderPath: string): boolean {
+  const rootSegments = normalizeLibraryPathSegments(rootPath);
+  const folderSegments = normalizeLibraryPathSegments(folderPath);
+  if (rootSegments.length === 0 || folderSegments.length < rootSegments.length) {
+    return false;
+  }
+  return rootSegments.every((segment, index) => folderSegments[index] === segment);
 }
 
 function buildAlbumRequestsForSelection(

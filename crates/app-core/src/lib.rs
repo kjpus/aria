@@ -10,11 +10,11 @@
 
 use aria_domain::{
     AiCacheStats, AiModelOption, AiNotesSettings, AiNotesSettingsUpdate, AppBootstrap, AppEvent,
-    CatalogRule, ContextLookupRequest, ContextNotesResponse, FieldExportRequest, LibraryEvent,
-    LibraryFieldMapping, LibraryRootMode, LibraryRootUpdate, LibrarySnapshot, OutputDeviceSnapshot,
-    PlayTrackRequest, PlaybackEvent, PlaybackPreferences, PlaybackSessionSnapshot,
-    PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistEvent, PlaylistImportPreview,
-    PlaylistSnapshot, PortableIndexProbe, PreviewTrack, RemoteBackendType,
+    CatalogRule, ContextLookupRequest, ContextNotesResponse, FieldExportRequest,
+    FolderImportResult, LibraryEvent, LibraryFieldMapping, LibraryRootMode, LibraryRootUpdate,
+    LibrarySnapshot, OutputDeviceSnapshot, PlayTrackRequest, PlaybackEvent, PlaybackPreferences,
+    PlaybackSessionSnapshot, PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistEvent,
+    PlaylistImportPreview, PlaylistSnapshot, PortableIndexProbe, PreviewTrack, RemoteBackendType,
     RemoteEvent, RemotePlaylistTrack, RemoteSyncCompletedEvent, RemoteSyncProgressEvent,
     RemoteSyncedItem, RemoteTarget, ScannedTrack, SettingsSnapshot, ThemePreference,
     TrackTableSettings, TrackTagEditRequest, UploadCompletedEvent, UploadFailedItem,
@@ -66,6 +66,7 @@ pub enum AppCoreError {
 
 pub mod automotive;
 pub use automotive::{AutoItem, AutoNowPlaying};
+mod ai_cli;
 mod ai_context;
 mod context;
 mod playlist_import;
@@ -611,13 +612,43 @@ impl AppCore {
     }
 
     pub async fn start_library_scan(&self) -> Result<(), AppCoreError> {
-        self.library.start_scan(self.events.clone()).await?;
+        self.start_library_scan_with_options(false).await
+    }
+
+    pub async fn start_library_scan_with_options(
+        &self,
+        force_full: bool,
+    ) -> Result<(), AppCoreError> {
+        self.library
+            .start_scan_with_options(self.events.clone(), force_full)
+            .await?;
         Ok(())
     }
 
     pub async fn refresh_library_root(&self, path: String) -> Result<(), AppCoreError> {
-        self.library.refresh_root(path, self.events.clone()).await?;
+        self.refresh_library_root_with_options(path, false).await
+    }
+
+    pub async fn refresh_library_root_with_options(
+        &self,
+        path: String,
+        force_full: bool,
+    ) -> Result<(), AppCoreError> {
+        self.library
+            .refresh_root_with_options(path, self.events.clone(), force_full)
+            .await?;
         Ok(())
+    }
+
+    pub async fn import_library_folder(
+        &self,
+        path: String,
+    ) -> Result<FolderImportResult, AppCoreError> {
+        let result = self
+            .library
+            .import_folder(path, Some(self.events.clone()))
+            .await?;
+        Ok(result)
     }
 
     pub async fn export_library_root_index(

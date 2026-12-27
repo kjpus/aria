@@ -3,14 +3,18 @@ import type {
   PointerEvent as ReactPointerEvent,
 } from 'react';
 import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { resolveContextMenuPosition } from '../library/track-table-utils';
 import { ClearableInput } from '../../components/ClearableInput';
+import { ContextMenu } from '../../components/ContextMenu';
 import { EditTrackTagsDialog } from '../../components/EditTrackTagsDialog';
 import { ExportFieldDialog } from '../../components/ExportFieldDialog';
 import { SectionCard } from '../../components/SectionCard';
 import { TrackRawTagsDialog } from '../../components/TrackRawTagsDialog';
 import { readTrackRawTags } from '../../lib/aria';
-import { compileSearchQuery, SEARCH_SYNTAX_HINT } from '../../lib/search-query';
+import {
+  compileSearchQuery,
+  normalizeSearchText,
+  SEARCH_SYNTAX_HINT,
+} from '../../lib/search-query';
 import type {
   LibraryFieldMapping,
   ScannedTrack,
@@ -164,7 +168,6 @@ function TrackPaneImpl({
   onClearHighlightTrack,
   settings,
 }: TrackPaneProps) {
-  const menuRef = useRef<HTMLDivElement>(null);
   const trackTableScrollRef = useRef<HTMLDivElement>(null);
   const [isLayoutDialogOpen, setIsLayoutDialogOpen] = useState(false);
   const [filter, setFilter] = useState('');
@@ -415,35 +418,6 @@ function TrackPaneImpl({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isEditTagsDialogOpen, isExportDialogOpen, isLayoutDialogOpen, isTagInspectorOpen]);
-
-  useEffect(() => {
-    if (!albumContextMenu && !trackContextMenu) {
-      return undefined;
-    }
-
-    const closeMenu = (event?: Event) => {
-      if (event?.target instanceof Node && menuRef.current?.contains(event.target)) {
-        return;
-      }
-
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') {
-        return;
-      }
-
-      setAlbumContextMenu(null);
-      setTrackContextMenu(null);
-    };
-
-    window.addEventListener('pointerdown', closeMenu);
-    window.addEventListener('resize', closeMenu);
-    window.addEventListener('keydown', closeMenu);
-
-    return () => {
-      window.removeEventListener('pointerdown', closeMenu);
-      window.removeEventListener('resize', closeMenu);
-      window.removeEventListener('keydown', closeMenu);
-    };
-  }, [albumContextMenu, trackContextMenu]);
 
   const trackSearchFieldsLookup = useMemo(
     () => new Map(tracks.map((track) => [track.id, buildTrackSearchFields(track)])),
@@ -760,17 +734,10 @@ function TrackPaneImpl({
       setSelectionAnchorId(track.id);
     }
 
-    const placement = resolveContextMenuPosition(
-      trackTableScrollRef.current,
-      event.clientX,
-      event.clientY,
-      240,
-    );
-
     setAlbumContextMenu(null);
     setTrackContextMenu({
-      x: placement.x,
-      y: placement.y,
+      x: event.clientX,
+      y: event.clientY,
       trackIds: nextSelectedTrackIds,
       primaryTrackId: track.id,
     });
@@ -782,18 +749,12 @@ function TrackPaneImpl({
   ) {
     event.preventDefault();
     event.stopPropagation();
-    const placement = resolveContextMenuPosition(
-      trackTableScrollRef.current,
-      event.clientX,
-      event.clientY,
-      240,
-    );
 
     setTrackContextMenu(null);
     setAlbumContextMenu({
       albumId,
-      x: placement.x,
-      y: placement.y,
+      x: event.clientX,
+      y: event.clientY,
     });
   }
 
@@ -1251,10 +1212,10 @@ function TrackPaneImpl({
               </table>
 
               {albumContextMenu ? (
-                <div
-                  className="album-context-menu album-context-menu--pane-bound"
-                  ref={menuRef}
-                  style={{ left: `${albumContextMenu.x}px`, top: `${albumContextMenu.y}px` }}
+                <ContextMenu
+                  anchorX={albumContextMenu.x}
+                  anchorY={albumContextMenu.y}
+                  onClose={() => setAlbumContextMenu(null)}
                 >
                   <button
                     onClick={() => void runAlbumContextAction(onAddAlbumToPlaylist)}
@@ -1297,14 +1258,14 @@ function TrackPaneImpl({
                   <button onClick={() => void runAlbumContextAction(onGoToDirectory)} type="button">
                     Go to directory
                   </button>
-                </div>
+                </ContextMenu>
               ) : null}
 
               {trackContextMenu ? (
-                <div
-                  className="album-context-menu album-context-menu--pane-bound"
-                  ref={menuRef}
-                  style={{ left: `${trackContextMenu.x}px`, top: `${trackContextMenu.y}px` }}
+                <ContextMenu
+                  anchorX={trackContextMenu.x}
+                  anchorY={trackContextMenu.y}
+                  onClose={() => setTrackContextMenu(null)}
                 >
                   <button
                     onClick={() => void runTrackContextAction(onAddToPlaylist)}
@@ -1334,7 +1295,7 @@ function TrackPaneImpl({
                       Show in Explorer
                     </button>
                   ) : null}
-                </div>
+                </ContextMenu>
               ) : null}
             </div>
           )}
@@ -1659,7 +1620,7 @@ function buildTrackSearchFields(track: ScannedTrack): string[] {
   function add(value: string) {
     const trimmed = value.trim();
     if (trimmed) {
-      fields.add(trimmed.toLowerCase());
+      fields.add(normalizeSearchText(trimmed));
     }
   }
 

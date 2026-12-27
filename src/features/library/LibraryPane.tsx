@@ -1,7 +1,7 @@
-import { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
-import { createPortal } from 'react-dom';
 import { ClearableInput } from '../../components/ClearableInput';
+import { ContextMenu } from '../../components/ContextMenu';
 import { RefreshIcon } from '../../components/RefreshIcon';
 import { SectionCard } from '../../components/SectionCard';
 import {
@@ -16,7 +16,11 @@ import {
   SortIcon,
 } from '../../components/Icons';
 import { toLocalImageSrc } from '../../lib/runtime';
-import { compileSearchQuery, SEARCH_SYNTAX_HINT } from '../../lib/search-query';
+import {
+  compileSearchQuery,
+  normalizeSearchText,
+  SEARCH_SYNTAX_HINT,
+} from '../../lib/search-query';
 import type { ScannedTrack } from '../../types/aria';
 import type { AlbumGridSize } from '../../lib/ui-preferences';
 import { HoverScrollText } from '../albums/HoverScrollText';
@@ -63,9 +67,6 @@ type AlbumContextMenuState = {
   albumIds: string[];
   anchorX: number;
   anchorY: number;
-  x: number;
-  y: number;
-  maxHeight: number;
 };
 
 export type AlbumSortOption = 'composer' | 'title' | 'year_desc' | 'year_asc' | 'tracks';
@@ -97,7 +98,6 @@ export function LibraryPane({
   gridSize = 'medium',
   onGridSizeChange,
 }: LibraryPaneProps) {
-  const menuRef = useRef<HTMLDivElement>(null);
   const deferredFilter = useDeferredValue(filter);
   const [contextMenu, setContextMenu] = useState<AlbumContextMenuState | null>(null);
   const [selectedAlbumIds, setSelectedAlbumIds] = useState<string[]>(
@@ -142,7 +142,7 @@ export function LibraryPane({
       const addField = (value: string) => {
         const trimmed = value.trim();
         if (trimmed) {
-          fields.add(trimmed.toLowerCase());
+          fields.add(normalizeSearchText(trimmed));
         }
       };
 
@@ -182,7 +182,7 @@ export function LibraryPane({
         set = new Set<string>();
         fieldSets.set(albumId, set);
       }
-      set.add(trimmed.toLowerCase());
+      set.add(normalizeSearchText(trimmed));
     }
 
     for (const album of albums) {
@@ -328,68 +328,6 @@ export function LibraryPane({
   }
 
   useEffect(() => {
-    if (!contextMenu) {
-      return undefined;
-    }
-
-    const closeMenu = (event?: Event) => {
-      if (
-        event instanceof MouseEvent &&
-        menuRef.current?.contains(event.target as Node)
-      ) {
-        return;
-      }
-
-      if (event instanceof KeyboardEvent && event.key !== 'Escape') {
-        return;
-      }
-
-      setContextMenu(null);
-    };
-
-    window.addEventListener('pointerdown', closeMenu);
-    window.addEventListener('resize', closeMenu);
-    window.addEventListener('keydown', closeMenu);
-    window.addEventListener('scroll', closeMenu, true);
-
-    return () => {
-      window.removeEventListener('pointerdown', closeMenu);
-      window.removeEventListener('resize', closeMenu);
-      window.removeEventListener('keydown', closeMenu);
-      window.removeEventListener('scroll', closeMenu, true);
-    };
-  }, [contextMenu]);
-
-  useEffect(() => {
-    if (!contextMenu || !menuRef.current) {
-      return;
-    }
-
-    const menuBounds = menuRef.current.getBoundingClientRect();
-    const nextPlacement = resolveContextMenuPlacement(
-      contextMenu.anchorX,
-      contextMenu.anchorY,
-      menuBounds.width,
-      menuBounds.height,
-    );
-
-    if (
-      nextPlacement.x !== contextMenu.x ||
-      nextPlacement.y !== contextMenu.y ||
-      nextPlacement.maxHeight !== contextMenu.maxHeight
-    ) {
-      setContextMenu((current) =>
-        current
-          ? {
-              ...current,
-              ...nextPlacement,
-            }
-          : current,
-      );
-    }
-  }, [contextMenu]);
-
-  useEffect(() => {
     if (!selectedAlbumId) {
       return;
     }
@@ -475,7 +413,6 @@ export function LibraryPane({
     }
     setContextMenu({
       albumIds,
-      ...resolveContextMenuPlacement(event.clientX, event.clientY, 240, 300),
       anchorX: event.clientX,
       anchorY: event.clientY,
     });
@@ -761,75 +698,68 @@ export function LibraryPane({
           )}
         </div>
 
-        {contextMenu
-          ? createPortal(
-              <div
-                className="album-context-menu"
-                ref={menuRef}
-                style={{
-                  left: `${contextMenu.x}px`,
-                  top: `${contextMenu.y}px`,
-                  maxHeight: `${contextMenu.maxHeight}px`,
-                }}
+        {contextMenu ? (
+          <ContextMenu
+            anchorX={contextMenu.anchorX}
+            anchorY={contextMenu.anchorY}
+            onClose={() => setContextMenu(null)}
+          >
+            <button
+              onClick={() => void runContextAction(onPlayAlbum)}
+              type="button"
+            >
+              Play album
+            </button>
+            <button onClick={() => void runContextAction(onAddToQueue)} type="button">
+              Add to queue
+            </button>
+            <button
+              onClick={() => void runContextAction(onReplaceQueue)}
+              type="button"
+            >
+              Replace queue
+            </button>
+            <button
+              onClick={() => void runContextAction(onAddToPlaylist)}
+              type="button"
+            >
+              Add to playlist...
+            </button>
+            {onRescanAlbums && rescanLocalAlbumCount > 0 ? (
+              <button
+                disabled={isRescanningAlbums}
+                onClick={() => void runContextAction(onRescanAlbums)}
+                type="button"
               >
-                <button
-                  onClick={() => void runContextAction(onPlayAlbum)}
-                  type="button"
-                >
-                  Play album
-                </button>
-                <button onClick={() => void runContextAction(onAddToQueue)} type="button">
-                  Add to queue
-                </button>
-                <button
-                  onClick={() => void runContextAction(onReplaceQueue)}
-                  type="button"
-                >
-                  Replace queue
-                </button>
-                <button
-                  onClick={() => void runContextAction(onAddToPlaylist)}
-                  type="button"
-                >
-                  Add to playlist...
-                </button>
-                {onRescanAlbums && rescanLocalAlbumCount > 0 ? (
-                  <button
-                    disabled={isRescanningAlbums}
-                    onClick={() => void runContextAction(onRescanAlbums)}
-                    type="button"
-                  >
-                    {isRescanningAlbums
-                      ? 'Rescanning tags...'
-                      : rescanLocalAlbumCount > 1
-                        ? `Rescan / import tags (${rescanLocalAlbumCount} albums)`
-                        : 'Rescan / import tags'}
-                  </button>
-                ) : null}
-                <button
-                  onClick={() => void runContextAction(onGoToDirectory)}
-                  type="button"
-                >
-                  Go to directory
-                </button>
-                {onUploadAlbum && contextMenu.albumIds.length === 1 ? (
-                  <button
-                    onClick={() => {
-                      const album = albums.find((a) => a.id === contextMenu.albumIds[0]);
-                      setContextMenu(null);
-                      if (album) {
-                        onUploadAlbum(album.title, album.id);
-                      }
-                    }}
-                    type="button"
-                  >
-                    Upload to remote...
-                  </button>
-                ) : null}
-              </div>,
-              document.body,
-            )
-          : null}
+                {isRescanningAlbums
+                  ? 'Rescanning tags...'
+                  : rescanLocalAlbumCount > 1
+                    ? `Rescan / import tags (${rescanLocalAlbumCount} albums)`
+                    : 'Rescan / import tags'}
+              </button>
+            ) : null}
+            <button
+              onClick={() => void runContextAction(onGoToDirectory)}
+              type="button"
+            >
+              Go to directory
+            </button>
+            {onUploadAlbum && contextMenu.albumIds.length === 1 ? (
+              <button
+                onClick={() => {
+                  const album = albums.find((a) => a.id === contextMenu.albumIds[0]);
+                  setContextMenu(null);
+                  if (album) {
+                    onUploadAlbum(album.title, album.id);
+                  }
+                }}
+                type="button"
+              >
+                Upload to remote...
+              </button>
+            ) : null}
+          </ContextMenu>
+        ) : null}
       </SectionCard>
     </div>
   );
@@ -868,32 +798,6 @@ function sortAlbumCards(
     default:
       return list;
   }
-}
-
-function resolveContextMenuPlacement(
-  anchorX: number,
-  anchorY: number,
-  menuWidth: number,
-  menuHeight: number,
-) {
-  const viewportWidth = window.innerWidth;
-  const viewportHeight = window.innerHeight;
-  const playerBar = document.querySelector('.player-bar');
-  const playerTop =
-    playerBar instanceof HTMLElement
-      ? playerBar.getBoundingClientRect().top
-      : viewportHeight;
-  const padding = 12;
-  const rightLimit = Math.max(padding, viewportWidth - menuWidth - padding);
-  const bottomLimit = Math.max(padding, playerTop - padding);
-  const left = Math.max(padding, Math.min(anchorX, rightLimit));
-  const top = Math.max(
-    padding,
-    Math.min(anchorY, Math.max(padding, bottomLimit - menuHeight)),
-  );
-  const maxHeight = Math.max(120, bottomLimit - top);
-
-  return { x: left, y: top, maxHeight };
 }
 
 function stringListsEqual(left: string[], right: string[]): boolean {

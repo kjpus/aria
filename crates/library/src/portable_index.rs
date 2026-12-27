@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::{
-    service::{compile_catalog_rules, map_fields, CompiledCatalogRule},
+    service::{canonical_path_dedupe_key, compile_catalog_rules, map_fields, CompiledCatalogRule},
     LibraryError,
 };
 
@@ -156,7 +156,9 @@ pub fn export_portable_index(
             None
         };
 
-        let (file_size_bytes, modified_unix_secs) = read_file_stat(Path::new(&track.path));
+        let (disk_size, disk_modified) = read_file_stat(Path::new(&track.path));
+        let file_size_bytes = disk_size.or(track.file_size_bytes);
+        let modified_unix_secs = disk_modified.or(track.modified_unix_secs);
 
         entries.push(PortableTrackEntry {
             relative_path,
@@ -297,6 +299,8 @@ pub(crate) fn import_portable_index_with_compiled_rules(
                     path: full_path_str,
                     file_name,
                     album_art_path,
+                    file_size_bytes: entry.file_size_bytes,
+                    modified_unix_secs: entry.modified_unix_secs,
                     audio: entry.audio,
                     raw_tags: entry.raw_tags,
                     mapped_fields,
@@ -883,7 +887,28 @@ fn hex_prefix(bytes: &[u8], byte_count: usize) -> String {
     out
 }
 
-fn read_file_stat(path: &Path) -> (Option<u64>, Option<i64>) {
+pub(crate) fn load_portable_index_stats(
+    root_path: &Path,
+) -> HashMap<String, (Option<u64>, Option<i64>)> {
+    let Ok(index) = read_portable_index(root_path) else {
+        return HashMap::new();
+    };
+    let mut stats = HashMap::with_capacity(index.tracks.len());
+    for entry in index.tracks {
+        if entry.file_size_bytes.is_none() || entry.modified_unix_secs.is_none() {
+            continue;
+        }
+        if let Ok(full_path) = rebase_relative_path(root_path, &entry.relative_path) {
+            stats.insert(
+                canonical_path_dedupe_key(&full_path),
+                (entry.file_size_bytes, entry.modified_unix_secs),
+            );
+        }
+    }
+    stats
+}
+
+pub(crate) fn read_file_stat(path: &Path) -> (Option<u64>, Option<i64>) {
     let Ok(meta) = fs::metadata(path) else {
         return (None, None);
     };
@@ -1041,6 +1066,8 @@ mod tests {
                 .unwrap_or_default()
                 .to_string(),
             album_art_path: art_path.map(|p| p.to_string_lossy().into_owned()),
+            file_size_bytes: None,
+            modified_unix_secs: None,
             audio: AudioPropertiesSnapshot {
                 format: "FLAC".into(),
                 duration_ms: 215_000,

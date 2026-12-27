@@ -776,6 +776,8 @@ mod tests {
             path: "local_path.flac".to_string(),
             file_name: "prelude.flac".to_string(),
             album_art_path: None,
+            file_size_bytes: None,
+            modified_unix_secs: None,
             audio: AudioPropertiesSnapshot {
                 format: "FLAC".to_string(),
                 duration_ms: 120_000,

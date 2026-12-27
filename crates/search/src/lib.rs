@@ -82,15 +82,22 @@ impl CompiledSearchQuery {
         let Some(expr) = &self.expr else {
             return true;
         };
-        let lowered: Vec<String> = fields.iter().map(|field| field.to_lowercase()).collect();
-        evaluate_expr(expr, &lowered)
+        let normalized: Vec<String> = fields
+            .iter()
+            .map(|field| normalize_search_text(field))
+            .collect();
+        evaluate_expr(expr, &normalized)
     }
 
-    pub fn matches_lowercased_fields(&self, lowercased_fields: &[String]) -> bool {
+    pub fn matches_normalized_fields(&self, normalized_fields: &[String]) -> bool {
         let Some(expr) = &self.expr else {
             return true;
         };
-        evaluate_expr(expr, lowercased_fields)
+        evaluate_expr(expr, normalized_fields)
+    }
+
+    pub fn matches_lowercased_fields(&self, normalized_fields: &[String]) -> bool {
+        self.matches_normalized_fields(normalized_fields)
     }
 
     pub fn matches_text(&self, text: &str) -> bool {
@@ -106,9 +113,76 @@ pub fn matches_search_query(raw_query: &str, fields: &[&str]) -> bool {
     CompiledSearchQuery::parse(raw_query).matches_fields(fields)
 }
 
-fn push_lowercased_literals(atoms: &mut Vec<PatternAtom>, ch: char) {
-    for lowered in ch.to_lowercase() {
-        atoms.push(PatternAtom::Lit(lowered));
+fn is_latin_combining_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+fn is_non_ascii_latin_letter(ch: char) -> bool {
+    ch.is_alphabetic()
+        && matches!(
+            ch,
+            '\u{00C0}'..='\u{024F}'
+                | '\u{1E00}'..='\u{1EFF}'
+                | '\u{2C60}'..='\u{2C7F}'
+                | '\u{A720}'..='\u{A7FF}'
+                | '\u{AB30}'..='\u{AB6F}'
+        )
+}
+
+/// Normalizes text for accent- and case-insensitive search while preserving non-Latin scripts.
+///
+/// Folds accented and extended Latin letters to their plain English-alphabet equivalents
+/// (e.g. `"Fauré"` -> `"faure"`, `"Dvořák"` -> `"dvorak"`, `"Lutosławski"` -> `"lutoslawski"`,
+/// `"Strauß"` -> `"strauss"`, `"Kœchlin"` -> `"koechlin"`).
+pub fn normalize_search_text(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        push_normalized_char(&mut out, ch);
+    }
+    out
+}
+
+fn push_normalized_char(out: &mut String, ch: char) {
+    if ch.is_ascii() {
+        out.push(ch.to_ascii_lowercase());
+    } else if is_latin_combining_mark(ch) {
+        // Strip NFD combining accents (e.g. 'e' + '\u{0301}' -> "e").
+    } else if is_non_ascii_latin_letter(ch) {
+        if let Some(folded) = deunicode::deunicode_char(ch) {
+            for c in folded.chars() {
+                out.push(c.to_ascii_lowercase());
+            }
+        } else {
+            for lowered in ch.to_lowercase() {
+                out.push(lowered);
+            }
+        }
+    } else {
+        for lowered in ch.to_lowercase() {
+            out.push(lowered);
+        }
+    }
+}
+
+fn push_normalized_literals(atoms: &mut Vec<PatternAtom>, ch: char) {
+    if ch.is_ascii() {
+        atoms.push(PatternAtom::Lit(ch.to_ascii_lowercase()));
+        return;
+    }
+    let mut buf = String::new();
+    push_normalized_char(&mut buf, ch);
+    for unit in buf.chars() {
+        atoms.push(PatternAtom::Lit(unit));
     }
 }
 
@@ -184,7 +258,7 @@ fn tokenize(input: &str) -> Vec<Token> {
                 if current == '\\' && i + 1 < chars.len() {
                     let next = chars[i + 1];
                     if next == quote || next == '*' || next == '?' {
-                        push_lowercased_literals(&mut atoms, next);
+                        push_normalized_literals(&mut atoms, next);
                         i += 2;
                         continue;
                     }
@@ -199,7 +273,7 @@ fn tokenize(input: &str) -> Vec<Token> {
                     i += 1;
                     continue;
                 }
-                push_lowercased_literals(&mut atoms, current);
+                push_normalized_literals(&mut atoms, current);
                 i += 1;
             }
 
@@ -223,7 +297,7 @@ fn tokenize(input: &str) -> Vec<Token> {
                 let next = chars[i + 1];
                 if next == '*' || next == '?' {
                     has_escape = true;
-                    push_lowercased_literals(&mut atoms, next);
+                    push_normalized_literals(&mut atoms, next);
                     i += 2;
                     continue;
                 }
@@ -240,7 +314,7 @@ fn tokenize(input: &str) -> Vec<Token> {
                 i += 1;
                 continue;
             }
-            push_lowercased_literals(&mut atoms, current);
+            push_normalized_literals(&mut atoms, current);
             raw_word.push(current);
             i += 1;
         }
@@ -627,5 +701,54 @@ mod tests {
         // Empty / whitespace queries match everything
         assert!(compile_search_query("   ").is_empty());
         assert!(matches_search_query("", &fields));
+    }
+
+    #[test]
+    fn english_alphabet_matches_accented_and_extended_latin() {
+        let classical_fields = [
+            "Gabriel Fauré",
+            "Antonín Dvořák",
+            "Leoš Janáček",
+            "Béla Bartók",
+            "Camille Saint-Saëns",
+            "Karl Böhm",
+            "Georg Friedrich Händel",
+            "Witold Lutosławski",
+            "Richard Strauß",
+            "Charles Kœchlin",
+            "Harald Sæverud",
+            "Bent Sørensen",
+            "Bohuslav Martinů",
+            "András Schiff",
+            "Henryk Górecki",
+            "Faure\u{0301} Requiem", // NFD decomposed é
+            "ベートーヴェン",
+        ];
+
+        assert!(matches_search_query("faure", &classical_fields));
+        assert!(matches_search_query("fauré", &["Gabriel Faure"]));
+        assert!(matches_search_query("dvorak", &classical_fields));
+        assert!(matches_search_query("janacek", &classical_fields));
+        assert!(matches_search_query("bartok", &classical_fields));
+        assert!(matches_search_query("saint-saens", &classical_fields));
+        assert!(matches_search_query("bohm", &classical_fields));
+        assert!(matches_search_query("handel", &classical_fields));
+        assert!(matches_search_query("lutoslawski", &classical_fields));
+        assert!(matches_search_query("strauss", &classical_fields));
+        assert!(matches_search_query("koechlin", &classical_fields));
+        assert!(matches_search_query("saeverud", &classical_fields));
+        assert!(matches_search_query("sorensen", &classical_fields));
+        assert!(matches_search_query("martinu", &classical_fields));
+        assert!(matches_search_query("andras schiff", &classical_fields));
+        assert!(matches_search_query("gorecki", &classical_fields));
+        assert!(matches_search_query("\"faure requiem\"", &classical_fields));
+
+        // Works with wildcards and boolean operators
+        assert!(matches_search_query("faur?", &["Gabriel Fauré"]));
+        assert!(matches_search_query("dvor*k NOT karajan", &classical_fields));
+
+        // Preserves non-Latin scripts
+        assert!(matches_search_query("ベートーヴェン", &classical_fields));
+        assert!(!matches_search_query("beethoven", &["ベートーヴェン"]));
     }
 }

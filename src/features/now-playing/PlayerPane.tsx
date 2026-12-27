@@ -300,12 +300,21 @@ function PlayerPaneImpl({
   }
 
   const aiEnabled = Boolean(aiNotesSettings && aiNotesSettings.mode !== 'off');
-  const aiKeyConfigured = Boolean(
-    aiNotesSettings?.hasEnvApiKey || aiNotesSettings?.hasStoredApiKey,
+  const isCliTransport = Boolean(
+    aiNotesSettings?.transport === 'cli' && aiNotesSettings?.cliSupported,
   );
+  const aiConfigured = isCliTransport
+    ? Boolean(aiNotesSettings?.cliAvailable)
+    : Boolean(aiNotesSettings?.hasEnvApiKey || aiNotesSettings?.hasStoredApiKey);
   const aiMode = aiNotesSettings?.mode ?? 'off';
   const aiTrigger = aiNotesSettings?.trigger ?? 'on_demand';
   const aiModel = aiNotesSettings?.model ?? 'gemini-2.5-flash';
+  const aiCliModel = aiNotesSettings?.cliModel?.trim() ?? '';
+  const aiTargetLabel = isCliTransport
+    ? aiCliModel
+      ? `Antigravity CLI (${aiCliModel})`
+      : 'Antigravity CLI'
+    : aiModel;
   const defaultAiDepth: AiAnalysisDepth = aiNotesSettings?.detailLevel ?? 'concise';
   const defaultAiCustomPrompt = aiNotesSettings?.customPrompt ?? '';
 
@@ -423,7 +432,7 @@ function PlayerPaneImpl({
           return;
         }
         setCompositionNotes(response);
-        if (aiTrigger === 'auto' && aiKeyConfigured) {
+        if (aiTrigger === 'auto' && aiConfigured) {
           scheduleAiAutoGeneration(requestId);
         }
         return;
@@ -431,7 +440,7 @@ function PlayerPaneImpl({
 
       setCompositionNotes(response);
 
-      if (source === 'ai' && cacheOnly && !response.found && aiTrigger === 'auto' && aiKeyConfigured) {
+      if (source === 'ai' && cacheOnly && !response.found && aiTrigger === 'auto' && aiConfigured) {
         scheduleAiAutoGeneration(requestId);
       }
     } catch (err) {
@@ -461,7 +470,7 @@ function PlayerPaneImpl({
         } catch {
           // Fall through to showing the wiki error with Generate AI Notes option
         }
-        if (aiTrigger === 'auto' && aiKeyConfigured) {
+        if (aiTrigger === 'auto' && aiConfigured) {
           scheduleAiAutoGeneration(requestId);
         }
       }
@@ -540,7 +549,8 @@ function PlayerPaneImpl({
     aiEnabled,
     aiMode,
     aiTrigger,
-    aiModel,
+    aiConfigured,
+    aiTargetLabel,
     defaultAiDepth,
     defaultAiCustomPrompt,
   ]);
@@ -836,8 +846,8 @@ function PlayerPaneImpl({
                       }}
                       title={
                         compositionSource === 'ai' && compositionNotes?.found
-                          ? `Regenerate ${selectedAiDepthOption.shortLabel.toLowerCase()} AI composition analysis with ${aiModel}`
-                          : `Generate ${selectedAiDepthOption.shortLabel.toLowerCase()} AI composition analysis with ${aiModel}`
+                          ? `Regenerate ${selectedAiDepthOption.shortLabel.toLowerCase()} AI composition analysis with ${aiTargetLabel}`
+                          : `Generate ${selectedAiDepthOption.shortLabel.toLowerCase()} AI composition analysis with ${aiTargetLabel}`
                       }
                       type="button"
                     >
@@ -1049,14 +1059,14 @@ function PlayerPaneImpl({
                 {compositionQueryTitle && compositionLoading && !compositionNotes?.found && (
                   <p className="player-pane__note-placeholder">
                     {compositionSource === 'ai'
-                      ? `Generating ${getAiDepthOption(loadingAiDepth).shortLabel.toLowerCase()} composition analysis with ${aiModel}…`
+                      ? `Generating ${getAiDepthOption(loadingAiDepth).shortLabel.toLowerCase()} composition analysis with ${aiTargetLabel}…`
                       : 'Looking up composition details on MusicBrainz and Wikipedia...'}
                   </p>
                 )}
                 {compositionError && (
                   <div className="player-pane__note-empty-actions">
                     <p className="player-pane__note-error">{compositionError}</p>
-                    {aiEnabled && aiKeyConfigured && !compositionLoading && (
+                    {aiEnabled && aiConfigured && !compositionLoading && (
                       <button
                         className="ghost-button player-pane__note-generate-btn"
                         onClick={() => {
@@ -1079,9 +1089,11 @@ function PlayerPaneImpl({
                             : 'Generate AI Notes Instead'}
                       </button>
                     )}
-                    {!aiEnabled && aiKeyConfigured && !compositionLoading && (
+                    {!aiEnabled && aiConfigured && !compositionLoading && (
                       <p className="player-pane__note-placeholder">
-                        Gemini API key detected, but AI Composition Mode is set to Off in Settings. You can tap AI Analysis above or switch to Fallback / Prefer AI in Settings.
+                        {isCliTransport
+                          ? 'Antigravity CLI detected, but AI Composition Mode is set to Off in Settings. You can tap AI Analysis above or switch to Fallback / Prefer AI in Settings.'
+                          : 'Gemini API key detected, but AI Composition Mode is set to Off in Settings. You can tap AI Analysis above or switch to Fallback / Prefer AI in Settings.'}
                       </p>
                     )}
                   </div>
@@ -1091,17 +1103,19 @@ function PlayerPaneImpl({
                     <p className="player-pane__note-placeholder">
                       {compositionSource === 'ai'
                         ? aiAutoPending
-                          ? `Preparing AI composition notes with ${aiModel}…`
-                          : !aiKeyConfigured
-                            ? 'No Gemini API key detected. Set GEMINI_API_KEY (or ARIA_GEMINI_API_KEY) in your environment or save a key in Settings → AI Composition Notes.'
+                          ? `Preparing AI composition notes with ${aiTargetLabel}…`
+                          : !aiConfigured
+                            ? isCliTransport
+                              ? 'Antigravity CLI (agy) was not found. Install it or set a custom executable path in Settings → AI Composition Notes.'
+                              : 'No Gemini API key detected. Set GEMINI_API_KEY (or ARIA_GEMINI_API_KEY) in your environment or save a key in Settings → AI Composition Notes.'
                             : 'AI program notes have not been generated for this composition yet.'
                         : aiAutoPending
-                          ? `No Wikipedia/MusicBrainz match found. Generating AI notes with ${aiModel} shortly…`
+                          ? `No Wikipedia/MusicBrainz match found. Generating AI notes with ${aiTargetLabel} shortly…`
                           : compositionNotes.links.length > 0
                             ? 'No Wikipedia article was found for this work. Reference links are available below.'
                             : 'No matching Wikipedia or MusicBrainz entry was found for this work.'}
                     </p>
-                    {aiEnabled && aiKeyConfigured && (
+                    {aiEnabled && aiConfigured && (
                       <button
                         className="ghost-button player-pane__note-generate-btn"
                         onClick={() => {

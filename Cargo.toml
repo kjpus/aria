@@ -38,7 +38,7 @@ sha2 = "0.10"
 tauri = { version = "2" }
 tauri-build = { version = "2" }
 thiserror = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 url = "2"
 walkdir = "2"

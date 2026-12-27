@@ -1,6 +1,6 @@
 use aria_domain::{
-    CatalogRule, FieldExportRequest, LibraryFieldMapping, LibraryRootMode, LibraryRootUpdate,
-    LibrarySnapshot, PortableIndexProbe, TrackTagEditRequest,
+    CatalogRule, FieldExportRequest, FolderImportResult, LibraryFieldMapping, LibraryRootMode,
+    LibraryRootUpdate, LibrarySnapshot, PortableIndexProbe, TrackTagEditRequest,
 };
 use std::collections::BTreeMap;
 use tauri::{AppHandle, Manager, State};
@@ -56,16 +56,38 @@ pub async fn clear_library(state: State<'_, AppState>) -> Result<LibrarySnapshot
 }
 
 #[tauri::command]
-pub async fn start_library_scan(state: State<'_, AppState>) -> Result<(), CommandError> {
-    Ok(state.core.start_library_scan().await?)
+pub async fn start_library_scan(
+    state: State<'_, AppState>,
+    force_full: Option<bool>,
+) -> Result<(), CommandError> {
+    Ok(state
+        .core
+        .start_library_scan_with_options(force_full.unwrap_or(false))
+        .await?)
 }
 
 #[tauri::command]
 pub async fn refresh_library_root(
     state: State<'_, AppState>,
     path: String,
+    force_full: Option<bool>,
 ) -> Result<(), CommandError> {
-    Ok(state.core.refresh_library_root(path).await?)
+    Ok(state
+        .core
+        .refresh_library_root_with_options(path, force_full.unwrap_or(false))
+        .await?)
+}
+
+#[tauri::command]
+pub async fn import_library_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<FolderImportResult, CommandError> {
+    let result = state.core.import_library_folder(path).await?;
+    let asset_scope = app.asset_protocol_scope();
+    let _ = asset_scope.allow_directory(&result.folder_path, true);
+    Ok(result)
 }
 
 #[tauri::command]

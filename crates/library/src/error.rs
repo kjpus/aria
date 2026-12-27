@@ -46,4 +46,8 @@ pub enum LibraryError {
     PortableIndexWriteFailure { path: String, message: String },
     #[error("this directory uses a read-only portable index ({path}); edit tags on the source library and refresh the index, or switch the directory to Local Scan")]
     PortableIndexReadOnly { path: String },
+    #[error("this folder is not inside any configured library directory ({path}); use 'Add directory' to add it as a new library root")]
+    FolderOutsideRoots { path: String },
+    #[error("the selected folder does not exist or is not a directory: {path}")]
+    InvalidFolderPath { path: String },
 }
