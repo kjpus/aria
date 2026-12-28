@@ -13,7 +13,8 @@ export const AI_DEPTH_OPTIONS: AiDepthOption[] = [
     value: 'concise',
     label: 'Concise (Default)',
     shortLabel: 'Concise',
-    description: '~200 words across Form & Tonality, Themes, and Historical Background.',
+    description:
+      '~200 words focused on the current movement across Form & Tonality, Themes, and Historical Background.',
     recommendedTokens: 500,
   },
   {
@@ -21,7 +22,7 @@ export const AI_DEPTH_OPTIONS: AiDepthOption[] = [
     label: 'Detailed',
     shortLabel: 'Detailed',
     description:
-      '~500–750 words plus structured Movement Guide, Orchestration & Texture, and Listening Highlights.',
+      '~500–750 words on the current movement plus Structural Walkthrough, Orchestration & Texture, and Listening Highlights.',
     recommendedTokens: 1800,
   },
   {
@@ -29,7 +30,7 @@ export const AI_DEPTH_OPTIONS: AiDepthOption[] = [
     label: 'In-Depth',
     shortLabel: 'In-Depth',
     description:
-      '~950–1,400 word musicological analysis covering movements, harmony, counterpoint, and performance practice.',
+      '~950–1,400 word musicological analysis of the current movement covering form, harmony, counterpoint, and performance practice.',
     recommendedTokens: 3600,
   },
 ];
@@ -42,21 +43,22 @@ export type AiPromptPreset = {
 
 export const AI_PROMPT_PRESETS: AiPromptPreset[] = [
   {
-    id: 'movements',
-    label: 'Movement guide',
-    guidance: "Break down each movement's tempo, form, key center, and dramatic arc.",
+    id: 'walkthrough',
+    label: 'Section walkthrough',
+    guidance:
+      'Walk through the current movement section by section from opening to coda, noting key shifts, pacing, and dramatic arc.',
   },
   {
     id: 'harmony',
     label: 'Harmony & form',
     guidance:
-      'Emphasize harmonic progressions, modulations, tonal architecture, and formal innovations.',
+      'Emphasize harmonic progressions, modulations, tonal architecture, and formal innovations in the current movement.',
   },
   {
     id: 'orchestration',
     label: 'Orchestration & texture',
     guidance:
-      'Highlight instrumentation, scoring choices, solo/ensemble interplay, and contrapuntal texture.',
+      'Highlight instrumentation, scoring choices, solo/ensemble interplay, and contrapuntal texture in this movement.',
   },
   {
     id: 'performance',
@@ -68,7 +70,13 @@ export const AI_PROMPT_PRESETS: AiPromptPreset[] = [
     id: 'listener',
     label: "Listener's guide",
     guidance:
-      'Point out vivid recurring motifs, structural turning points, and climaxes to listen for.',
+      'Point out vivid recurring motifs, structural turning points, and climaxes to listen for in this movement.',
+  },
+  {
+    id: 'whole_work',
+    label: 'Whole-work overview',
+    guidance:
+      'Include a broader overview of the full multi-movement work and how all movements relate to one another.',
   },
 ];
 

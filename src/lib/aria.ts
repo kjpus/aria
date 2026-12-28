@@ -1045,13 +1045,10 @@ export async function fetchContextNotes(
           ? []
           : [
               {
-                title:
-                  aiDepth === 'in_depth'
-                    ? 'Movement-by-Movement Analysis'
-                    : 'Movement-by-Movement Guide',
+                title: 'Structural Walkthrough',
                 level: 2,
                 content:
-                  'Preview section — in Detailed and In-Depth modes, Gemini adds structured analytical sections covering each movement or formal span.',
+                  'Preview section — in Detailed and In-Depth modes, AI walks through the currently playing movement section by section from opening to coda.',
                 subsections: [],
               },
               {
@@ -1061,7 +1058,7 @@ export async function fetchContextNotes(
                     : 'Orchestration & Texture',
                 level: 2,
                 content:
-                  'Preview section — explores key relationships, harmonic color, instrumentation, and contrapuntal writing tailored to the work.',
+                  'Preview section — explores key relationships, harmonic color, instrumentation, and contrapuntal writing in the current movement.',
                 subsections: [],
               },
             ]

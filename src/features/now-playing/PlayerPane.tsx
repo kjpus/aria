@@ -89,6 +89,9 @@ function PlayerPaneImpl({
   );
   const compositionRequestIdRef = useRef(0);
   const aiAutoTimerRef = useRef<number | null>(null);
+  const lastCompositionWorkKeyRef = useRef<string>('');
+  const compositionSourceRef = useRef<'wiki' | 'ai'>('wiki');
+  compositionSourceRef.current = compositionSource;
 
   const [selectedArtistKey, setSelectedArtistKey] = useState<string>('');
   const [artistNotes, setArtistNotes] = useState<ContextNotesResponse | null>(null);
@@ -329,7 +332,14 @@ function PlayerPaneImpl({
     setSelectedAiDepth(defaultAiDepth);
     setCustomPromptDraft(defaultAiCustomPrompt);
     setHasCustomPromptOverride(false);
-  }, [compositionQueryTitle, composer, catalog, defaultAiDepth, defaultAiCustomPrompt]);
+  }, [
+    compositionQueryTitle,
+    compositionMovement,
+    composer,
+    catalog,
+    defaultAiDepth,
+    defaultAiCustomPrompt,
+  ]);
 
   function clearAiAutoTimer() {
     if (aiAutoTimerRef.current !== null) {
@@ -532,17 +542,46 @@ function PlayerPaneImpl({
   }
 
   useEffect(() => {
+    const workIdentity = [
+      compositionQueryTitle,
+      composer,
+      catalog,
+      musicbrainzWorkId ?? '',
+      String(aiEnabled),
+      aiMode,
+      aiTrigger,
+      String(aiConfigured),
+      aiTargetLabel,
+      defaultAiDepth,
+      defaultAiCustomPrompt,
+    ].join('\u0000');
+    const isSameWorkAndConfig = lastCompositionWorkKeyRef.current === workIdentity;
+    lastCompositionWorkKeyRef.current = workIdentity;
+
     const initialSource: 'wiki' | 'ai' = aiEnabled && aiMode === 'prefer_ai' ? 'ai' : 'wiki';
-    setCompositionSource(initialSource);
-    void loadCompositionNotes(initialSource, {
+
+    // Wikipedia notes are work-level: when only the movement changes within the same work
+    // while viewing Wiki, keep the current article loaded without reloading or flickering.
+    if (isSameWorkAndConfig && initialSource === 'wiki' && compositionSourceRef.current === 'wiki') {
+      return;
+    }
+
+    // If the user switched to AI for this work and advanced to the next movement,
+    // stay on AI and check the cache for the new movement.
+    const nextSource: 'wiki' | 'ai' =
+      isSameWorkAndConfig && compositionSourceRef.current === 'ai' ? 'ai' : initialSource;
+
+    setCompositionSource(nextSource);
+    void loadCompositionNotes(nextSource, {
       forceRefresh: false,
-      cacheOnly: initialSource === 'ai',
+      cacheOnly: nextSource === 'ai',
       aiDepth: defaultAiDepth,
       aiCustomPrompt: null,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     compositionQueryTitle,
+    compositionMovement,
     composer,
     catalog,
     musicbrainzWorkId,
@@ -1115,7 +1154,7 @@ function PlayerPaneImpl({
                             ? 'No Wikipedia article was found for this work. Reference links are available below.'
                             : 'No matching Wikipedia or MusicBrainz entry was found for this work.'}
                     </p>
-                    {aiEnabled && aiConfigured && (
+                    {(aiEnabled || compositionSource === 'ai') && aiConfigured && (
                       <button
                         className="ghost-button player-pane__note-generate-btn"
                         onClick={() => {

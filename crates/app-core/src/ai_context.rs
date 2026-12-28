@@ -1,6 +1,6 @@
-//! Optional AI composition notes provider (Google Gemini) with structured JSON
-//! output, strict size caps, live model discovery, and permanent work-level
-//! SQLite caching.
+//! Optional AI composition notes provider (Google Gemini API or local AI CLI)
+//! with structured JSON output, movement-focused analysis, depth tiers, and
+//! permanent SQLite caching.
 //!
 //! API key resolution order:
 //! 1. Environment variable (`ARIA_GEMINI_API_KEY`, then `GEMINI_API_KEY`)
@@ -93,8 +93,7 @@ const DETAILED_SYSTEM_PROMPT: &str = "\
 You are a knowledgeable classical musicologist writing detailed concert program notes for a classical music player. \
 Cover four core pillars thoroughly: (1) musical form and structure, (2) key and tonality, \
 (3) principal themes and motivic development, and (4) historical background, plus structured analytical sections \
-covering a movement-by-movement guide (or structural walkthrough for single-movement works), orchestration and texture, \
-and notable listening highlights. \
+covering a structural walkthrough, orchestration and texture, and notable listening highlights. \
 Write in clear, engaging plain prose (no markdown formatting such as **, *, or # headings inside field values; \
 you may separate paragraphs within section content using blank lines). \
 Be strictly factual: if you are unsure of a specific year, premiere, key, catalog number, or movement marking, omit it rather than guessing. \
@@ -108,6 +107,14 @@ Write in clear, polished plain prose (no markdown formatting such as **, *, or #
 separate paragraphs within section content using blank lines). \
 Be strictly factual: never invent catalog numbers, premiere dates, keys, or movement markings—omit uncertain specifics rather than guessing. \
 Aim for roughly 950 to 1,400 words total across all fields and sections.";
+
+const MOVEMENT_FOCUS_DIRECTIVE: &str = "\
+Movement focus: The listener is currently playing a specific movement or section of a larger work. \
+Center your musical analysis squarely on THIS current movement/track—its own form, key and harmonic trajectory, \
+themes and motifs, structural progression, orchestration and texture, and listening highlights. \
+Include only brief, high-level context for the parent work (such as where this movement fits in the overall work \
+and the work's historical genesis), and do NOT give detailed descriptions, theme summaries, or walkthroughs of the other movements \
+unless directly needed to explain a genuine cyclic quotation or attacca link inside this movement.";
 
 pub fn detect_env_gemini_api_key() -> Option<(String, &'static str)> {
     for var_name in ["ARIA_GEMINI_API_KEY", "GEMINI_API_KEY"] {
@@ -239,8 +246,109 @@ fn fnv1a_prompt_hash(prompt: &str) -> u64 {
     hash
 }
 
-/// Work-level cache key so all movements of a symphony or suite share one cached AI note.
-/// Concise notes without a custom prompt preserve the legacy key format so existing caches stay valid.
+fn strip_trailing_edition_parens(input: &str) -> &str {
+    let trimmed = input.trim();
+    if let Some(open_idx) = trimmed.rfind('(') {
+        if trimmed.ends_with(')') && open_idx > 0 {
+            let inside = trimmed[open_idx + 1..trimmed.len() - 1].to_lowercase();
+            if ["version", "edition", "live", "remaster", "mono", "stereo"]
+                .iter()
+                .any(|kw| inside.contains(kw))
+            {
+                return trimmed[..open_idx].trim();
+            }
+        }
+    }
+    trimmed
+}
+
+fn find_case_insensitive_substr_end(haystack: &str, needle: &str) -> Option<usize> {
+    if let Some(pos) = haystack.find(needle) {
+        return Some(pos + needle.len());
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return None;
+    }
+    let hay_positions: Vec<(usize, char)> = haystack
+        .char_indices()
+        .flat_map(|(byte_idx, ch)| {
+            let char_len = ch.len_utf8();
+            ch.to_lowercase()
+                .map(move |lower_ch| (byte_idx + char_len, lower_ch))
+        })
+        .collect();
+    if needle_chars.len() > hay_positions.len() {
+        return None;
+    }
+    for window in hay_positions.windows(needle_chars.len()) {
+        if window
+            .iter()
+            .zip(needle_chars.iter())
+            .all(|((_, hc), nc)| hc == nc)
+        {
+            return Some(window[window.len() - 1].0);
+        }
+    }
+    None
+}
+
+fn extract_movement_after_work(raw: &str, cleaned_work: &str) -> Option<String> {
+    let raw_trimmed = raw.trim();
+    let work_trimmed = cleaned_work.trim();
+    if raw_trimmed.is_empty() || work_trimmed.is_empty() {
+        return None;
+    }
+
+    let end_idx = find_case_insensitive_substr_end(raw_trimmed, work_trimmed)?;
+    let after_trimmed = raw_trimmed[end_idx..].trim();
+    let rest = after_trimmed
+        .strip_prefix(':')
+        .or_else(|| after_trimmed.strip_prefix('-'))
+        .or_else(|| after_trimmed.strip_prefix('–'))
+        .or_else(|| after_trimmed.strip_prefix('—'))
+        .or_else(|| after_trimmed.strip_prefix('/'))?;
+
+    let cleaned_mvt = strip_trailing_edition_parens(rest.trim());
+    if cleaned_mvt.is_empty() || fold_key(cleaned_mvt) == fold_key(work_trimmed) {
+        return None;
+    }
+    Some(cleaned_mvt.to_string())
+}
+
+/// Resolves the specific movement or section currently playing, when distinct from the parent work.
+pub fn extract_current_movement(
+    request: &ContextLookupRequest,
+    cleaned_work: &str,
+) -> Option<String> {
+    let composer_surname = request.composer.as_deref().and_then(extract_surname);
+    let work_folded = fold_key(cleaned_work);
+
+    if let Some(raw_mvt) = request
+        .movement
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(extracted) = extract_movement_after_work(raw_mvt, cleaned_work) {
+            return Some(extracted);
+        }
+        let cleaned_mvt = strip_trailing_edition_parens(raw_mvt);
+        let cleaned_mvt_as_work =
+            clean_composition_title_with_composer(cleaned_mvt, composer_surname.as_deref());
+        if !cleaned_mvt.is_empty()
+            && fold_key(cleaned_mvt) != work_folded
+            && fold_key(&cleaned_mvt_as_work) != work_folded
+        {
+            return Some(cleaned_mvt.to_string());
+        }
+    }
+
+    extract_movement_after_work(&request.title, cleaned_work)
+}
+
+/// Movement-aware cache key when a specific movement is playing, falling back to a work-level
+/// cache key for single-movement works (preserving the legacy concise key format).
 pub fn build_ai_composition_cache_key_for(
     request: &ContextLookupRequest,
     depth: AiAnalysisDepth,
@@ -251,22 +359,31 @@ pub fn build_ai_composition_cache_key_for(
     let cleaned =
         clean_composition_title_with_composer(&request.title, composer_surname.as_deref());
     let catalog = request.catalog.as_deref().unwrap_or_default();
-    let base = format!(
+    let current_movement = extract_current_movement(request, &cleaned);
+    let base_work = format!(
         "{}:{}:{}",
         fold_key(composer),
         fold_key(catalog),
         fold_key(&cleaned)
     );
+    let scope_key = match current_movement
+        .as_deref()
+        .map(fold_key)
+        .filter(|k| !k.is_empty())
+    {
+        Some(mvt_key) => format!("{base_work}:mvt:{mvt_key}"),
+        None => base_work,
+    };
     let prompt_trimmed = custom_prompt.trim();
     if depth == AiAnalysisDepth::Concise && prompt_trimmed.is_empty() {
-        return format!("ai:composition:{base}");
+        return format!("ai:composition:{scope_key}");
     }
     let slug = depth_spec(depth, !prompt_trimmed.is_empty()).slug;
     if prompt_trimmed.is_empty() {
-        format!("ai:composition:{slug}:{base}")
+        format!("ai:composition:{slug}:{scope_key}")
     } else {
         let prompt_hash = fnv1a_prompt_hash(prompt_trimmed) & 0xffff_ffff_ffff;
-        format!("ai:composition:{slug}:p{prompt_hash:012x}:{base}")
+        format!("ai:composition:{slug}:p{prompt_hash:012x}:{scope_key}")
     }
 }
 
@@ -369,15 +486,21 @@ pub async fn fetch_ai_composition_notes(
         }
     }
 
+    let composer_surname = request.composer.as_deref().and_then(extract_surname);
+    let cleaned_work =
+        clean_composition_title_with_composer(&request.title, composer_surname.as_deref());
+    let current_movement = extract_current_movement(request, &cleaned_work);
+    let fallback_display_title = match current_movement.as_deref() {
+        Some(mvt) => format!("{cleaned_work} — {mvt}"),
+        None => cleaned_work.clone(),
+    };
+
     if request.cache_only {
-        let composer_surname = request.composer.as_deref().and_then(extract_surname);
-        let cleaned =
-            clean_composition_title_with_composer(&request.title, composer_surname.as_deref());
         return Ok(ContextNotesResponse {
             cache_key,
             kind: ContextEntityKind::Composition,
             found: false,
-            title: cleaned,
+            title: fallback_display_title,
             subtitle: None,
             summary: None,
             sections: Vec::new(),
@@ -393,12 +516,17 @@ pub async fn fetch_ai_composition_notes(
         });
     }
 
-    let composer_surname = request.composer.as_deref().and_then(extract_surname);
-    let cleaned_work =
-        clean_composition_title_with_composer(&request.title, composer_surname.as_deref());
-
-    let user_prompt = build_composition_user_prompt(request, &cleaned_work, effective_depth);
-    let system_prompt = build_composition_system_prompt(effective_depth, &effective_custom_prompt);
+    let user_prompt = build_composition_user_prompt(
+        request,
+        &cleaned_work,
+        current_movement.as_deref(),
+        effective_depth,
+    );
+    let system_prompt = build_composition_system_prompt(
+        effective_depth,
+        current_movement.is_some(),
+        &effective_custom_prompt,
+    );
 
     let (raw_text, resolved_model_id) = match effective.transport {
         AiNotesTransport::Api => {
@@ -486,7 +614,7 @@ pub async fn fetch_ai_composition_notes(
         has_custom_prompt,
     );
 
-    let parsed = parse_structured_composition_note(&raw_text, &cleaned_work, spec)?;
+    let parsed = parse_structured_composition_note(&raw_text, &fallback_display_title, spec)?;
 
     let mut summary_parts = Vec::new();
     if !parsed.form_and_tonality.is_empty() {
@@ -914,32 +1042,47 @@ async fn post_gemini_json(
     Ok((status, text))
 }
 
-fn build_composition_system_prompt(depth: AiAnalysisDepth, custom_prompt: &str) -> String {
+fn build_composition_system_prompt(
+    depth: AiAnalysisDepth,
+    has_current_movement: bool,
+    custom_prompt: &str,
+) -> String {
     let base = match depth {
         AiAnalysisDepth::Concise => CONCISE_SYSTEM_PROMPT,
         AiAnalysisDepth::Detailed => DETAILED_SYSTEM_PROMPT,
         AiAnalysisDepth::InDepth => IN_DEPTH_SYSTEM_PROMPT,
     };
-    let custom = custom_prompt.trim();
-    if custom.is_empty() {
-        base.to_string()
-    } else if depth == AiAnalysisDepth::Concise {
-        format!(
-            "{base}\nAdditional user instructions (follow closely while staying strictly factual and concise): {custom}"
-        )
-    } else {
-        format!(
-            "{base}\nAdditional user instructions (follow these closely—prioritize any requested topics, analytical angles, or comparisons, and feel free to add dedicated entries in 'sections' for them while staying strictly factual and conforming to the JSON schema): {custom}"
-        )
+    let mut prompt = String::from(base);
+    if has_current_movement {
+        prompt.push('\n');
+        prompt.push_str(MOVEMENT_FOCUS_DIRECTIVE);
     }
+    let custom = custom_prompt.trim();
+    if !custom.is_empty() {
+        prompt.push('\n');
+        if depth == AiAnalysisDepth::Concise {
+            prompt.push_str(&format!(
+                "Additional user instructions (follow closely while staying strictly factual and concise): {custom}"
+            ));
+        } else {
+            prompt.push_str(&format!(
+                "Additional user instructions (follow these closely—prioritize any requested topics, analytical angles, or comparisons, and feel free to add dedicated entries in 'sections' for them while staying strictly factual and conforming to the JSON schema): {custom}"
+            ));
+        }
+    }
+    prompt
 }
 
 fn build_composition_user_prompt(
     request: &ContextLookupRequest,
     cleaned_work: &str,
+    current_movement: Option<&str>,
     depth: AiAnalysisDepth,
 ) -> String {
-    let mut lines = vec![format!("Composition: {cleaned_work}")];
+    let mut lines = vec![format!("Parent composition: {cleaned_work}")];
+    if let Some(movement) = current_movement {
+        lines.push(format!("Current movement / track (PRIMARY FOCUS): {movement}"));
+    }
     if let Some(composer) = request
         .composer
         .as_deref()
@@ -956,14 +1099,6 @@ fn build_composition_user_prompt(
     {
         lines.push(format!("Catalog / Opus: {catalog}"));
     }
-    if let Some(movement) = request
-        .movement
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(cleaned_work))
-    {
-        lines.push(format!("Current track / movement: {movement}"));
-    }
     if let Some(album) = request
         .album
         .as_deref()
@@ -974,29 +1109,58 @@ fn build_composition_user_prompt(
     }
 
     lines.push(String::new());
-    let instruction = match depth {
-        AiAnalysisDepth::Concise => {
+    let instruction = match (current_movement.is_some(), depth) {
+        (true, AiAnalysisDepth::Concise) => {
+            "Focus your analysis on the CURRENT MOVEMENT / TRACK listed above, with only brief high-level framing of the parent work (do not summarize the other movements). \
+Return JSON with: title (canonical work title with this movement, e.g. 'Symphony No. 40 in G minor, K. 550 — II. Andante'), \
+subtitle (one short line naming this movement's role/key and the parent work's genre and composition year), \
+facts (up to 5 concise {label, value} pairs prioritizing Movement Key, Form, Tempo / Meter, Composed, and Instrumentation — omit any uncertain item), \
+formAndTonality (55-75 words focused on THIS movement's form, key, and harmonic trajectory, with at most a brief phrase situating it in the parent work), \
+themes (55-75 words focused exclusively on THIS movement's main melodic themes or motifs, their character and contrast, and how they develop or return), \
+and historicalBackground (55-75 words giving a brief high-level background of the parent work—when and why composed, premiere or significance—plus any notable history specific to this movement)."
+        }
+        (true, AiAnalysisDepth::Detailed) => {
+            "Focus your analysis on the CURRENT MOVEMENT / TRACK listed above, keeping parent-work remarks brief and high-level (do NOT walk through or summarize the other movements). \
+Return JSON with: title (canonical work title with this movement, e.g. 'Symphony No. 40 in G minor, K. 550 — II. Andante'), \
+subtitle (one concise line naming this movement's role/key and the parent work's genre and composition year), \
+facts (up to 8 concise {label, value} pairs prioritizing Movement Key, Form, Tempo / Meter, Parent Work Key, Composed, Instrumentation, Premiere, and Edition / Version — omit any uncertain item), \
+formAndTonality (90-130 words focused on THIS movement's formal structure, home key, tonal plan, and notable harmonic shifts, with at most one brief sentence placing it in the overall work), \
+themes (90-130 words examining THIS movement's principal themes, secondary ideas, accompanying figures, contrast, and developmental transformations), \
+historicalBackground (90-130 words giving a high-level historical overview of the parent work—genesis, context, premiere, significance—plus any notable historical detail about this movement), \
+and sections (an array of 2 to 4 structured {title, content} sections dedicated to THIS movement—such as 'Structural Walkthrough' tracing this movement from opening to close, 'Orchestration & Texture' examining how instruments and counterpoint operate in this movement, and 'Listening Highlights' noting key moments inside this movement—with roughly 80-130 words per section)."
+        }
+        (true, AiAnalysisDepth::InDepth) => {
+            "Focus your analysis squarely on the CURRENT MOVEMENT / TRACK listed above, keeping parent-work context brief and high-level (do NOT write a movement-by-movement survey of the other movements). \
+Return JSON with: title (canonical work title with this movement, e.g. 'Symphony No. 40 in G minor, K. 550 — II. Andante'), \
+subtitle (one concise line naming this movement's role/key and the parent work's genre and composition year), \
+facts (up to 10 concise {label, value} pairs covering Movement Key, Form, Tempo / Meter, Parent Work Key, Composed, Instrumentation, Premiere, Dedication, Edition / Revisions, and Musical Period — omit any uncertain item), \
+formAndTonality (140-200 words analyzing THIS movement's formal architecture, phrase/section proportions, tonal plan, and key relationships, with only brief framing of its place in the parent work), \
+themes (140-200 words analyzing THIS movement's principal themes, contrapuntal or motivic cells, thematic contrast, and developmental craft), \
+historicalBackground (140-200 words giving high-level genesis, biographical and stylistic context, premiere, reception, and legacy of the parent work, highlighting anything specific to this movement), \
+and sections (an array of 3 to 6 detailed {title, content} analytical sections dedicated to THIS movement—such as 'Structural Walkthrough' tracing this movement from opening bars to coda, 'Harmonic Language & Tonal Architecture' within this movement, 'Orchestration, Counterpoint & Texture' in this movement, and 'Performance Practice & Interpretive Notes' for this movement and work—with roughly 130-220 words per section)."
+        }
+        (false, AiAnalysisDepth::Concise) => {
             "Return JSON with: title (canonical work title), subtitle (one short line naming genre, key/tonality, and composition year), \
 facts (up to 5 concise {label, value} pairs prioritizing Form, Key / Tonality, Composed, Instrumentation, and Premiere — omit any uncertain item), \
-formAndTonality (55-75 words detailing the overall form and movement structure, home key, tonal plan across sections or movements, and notable harmonic shifts), \
+formAndTonality (55-75 words detailing the overall form and structure, home key, tonal plan, and notable harmonic shifts), \
 themes (55-75 words identifying the main melodic themes or motifs, their character and contrast, and how they develop or return), \
 and historicalBackground (55-75 words on when and why the work was composed, biographical or cultural context, premiere or dedication, and significance)."
         }
-        AiAnalysisDepth::Detailed => {
+        (false, AiAnalysisDepth::Detailed) => {
             "Return JSON with: title (canonical work title), subtitle (one concise line naming genre, key/tonality, and composition year), \
-facts (up to 8 concise {label, value} pairs prioritizing Form, Key / Tonality, Composed, Instrumentation, Premiere, Dedication, Movements / Scale, and Edition / Version — omit any uncertain item), \
-formAndTonality (90-130 words detailing the overall form, movement layout, home key, tonal plan across sections or movements, and notable harmonic shifts), \
+facts (up to 8 concise {label, value} pairs prioritizing Form, Key / Tonality, Composed, Instrumentation, Premiere, Dedication, Structure / Scale, and Edition / Version — omit any uncertain item), \
+formAndTonality (90-130 words detailing the overall form, structural layout, home key, tonal plan, and notable harmonic shifts), \
 themes (90-130 words examining the principal melodic themes or motifs, their expressive character and contrast, and how they develop or return), \
 historicalBackground (90-130 words on genesis, biographical and cultural context, premiere, reception, and historical significance), \
-and sections (an array of 2 to 4 structured {title, content} sections such as 'Movement-by-Movement Guide' or 'Structural Walkthrough', 'Orchestration & Texture', and 'Listening Highlights', with roughly 80-130 words per section)."
+and sections (an array of 2 to 4 structured {title, content} sections such as 'Structural Walkthrough', 'Orchestration & Texture', and 'Listening Highlights', with roughly 80-130 words per section)."
         }
-        AiAnalysisDepth::InDepth => {
+        (false, AiAnalysisDepth::InDepth) => {
             "Return JSON with: title (canonical work title), subtitle (one concise line naming genre, key/tonality, and composition year), \
-facts (up to 10 concise {label, value} pairs covering Form, Key / Tonality, Composed, Instrumentation, Premiere, Dedication, Movements / Scale, Typical Duration, Edition / Revisions, and Musical Period — omit any uncertain item), \
-formAndTonality (140-200 words analyzing the large-scale formal architecture, movement proportions, home key, tonal plan, and structural key relationships), \
-themes (140-200 words analyzing principal themes, contrapuntal or motivic cells, cyclical links, and developmental techniques), \
+facts (up to 10 concise {label, value} pairs covering Form, Key / Tonality, Composed, Instrumentation, Premiere, Dedication, Structure / Scale, Typical Duration, Edition / Revisions, and Musical Period — omit any uncertain item), \
+formAndTonality (140-200 words analyzing the large-scale formal architecture, proportions, home key, tonal plan, and structural key relationships), \
+themes (140-200 words analyzing principal themes, contrapuntal or motivic cells, and developmental techniques), \
 historicalBackground (140-200 words detailing compositional genesis, biographical and stylistic context, premiere, reception history, and legacy), \
-and sections (an array of 3 to 6 detailed {title, content} analytical sections such as 'Movement-by-Movement Analysis', 'Harmonic Language & Tonal Architecture', 'Orchestration, Counterpoint & Texture', and 'Performance Practice & Interpretive Notes', with roughly 130-220 words per section)."
+and sections (an array of 3 to 6 detailed {title, content} analytical sections such as 'Structural Walkthrough', 'Harmonic Language & Tonal Architecture', 'Orchestration, Counterpoint & Texture', and 'Performance Practice & Interpretive Notes', with roughly 130-220 words per section)."
         }
     };
     lines.push(instruction.to_string());
@@ -1569,7 +1733,53 @@ mod tests {
     use aria_domain::ContextSourceMode;
 
     #[test]
-    fn ai_composition_cache_key_is_work_level_across_movements() {
+    fn extract_current_movement_handles_separate_and_combined_titles() {
+        let combined = ContextLookupRequest {
+            kind: ContextEntityKind::Composition,
+            title: "Symphony No. 40 in G minor, K. 550: II. Andante".to_string(),
+            composer: Some("Wolfgang Amadeus Mozart".to_string()),
+            catalog: Some("K. 550".to_string()),
+            movement: Some("Symphony No. 40 in G minor, K. 550: II. Andante".to_string()),
+            album: None,
+            musicbrainz_id: None,
+            force_refresh: false,
+            source_mode: ContextSourceMode::Ai,
+            cache_only: false,
+            ai_depth: None,
+            ai_custom_prompt: None,
+        };
+        let cleaned = clean_composition_title_with_composer(&combined.title, Some("Mozart"));
+        assert_eq!(cleaned, "Symphony No. 40 in G minor, K. 550");
+        assert_eq!(
+            extract_current_movement(&combined, &cleaned).as_deref(),
+            Some("II. Andante")
+        );
+
+        let separate = ContextLookupRequest {
+            title: "Symphony No. 40 in G minor, K. 550".to_string(),
+            movement: Some("II. Andante".to_string()),
+            ..combined.clone()
+        };
+        assert_eq!(
+            extract_current_movement(&separate, &cleaned).as_deref(),
+            Some("II. Andante")
+        );
+
+        let single_mvt = ContextLookupRequest {
+            title: "Wagner: Siegfried Idyll (1870 Live)".to_string(),
+            composer: Some("Richard Wagner".to_string()),
+            catalog: Some("WWV 103".to_string()),
+            movement: Some("Wagner: Siegfried Idyll (1870 Live)".to_string()),
+            ..combined
+        };
+        let cleaned_single =
+            clean_composition_title_with_composer(&single_mvt.title, Some("Wagner"));
+        assert_eq!(cleaned_single, "Siegfried Idyll");
+        assert_eq!(extract_current_movement(&single_mvt, &cleaned_single), None);
+    }
+
+    #[test]
+    fn ai_composition_cache_key_is_movement_scoped_and_preserves_single_movement_legacy_key() {
         let mvt1 = ContextLookupRequest {
             kind: ContextEntityKind::Composition,
             title: "Bruckner: Symphonies Nos. 1 - 9 - Symphony No. 1 in C Minor: I. Allegro (1877 Linz Version)".to_string(),
@@ -1584,17 +1794,42 @@ mod tests {
             ai_depth: None,
             ai_custom_prompt: None,
         };
+        let mvt1_combined_only = ContextLookupRequest {
+            movement: Some(mvt1.title.clone()),
+            ..mvt1.clone()
+        };
         let mvt2 = ContextLookupRequest {
             title: "Bruckner: Symphonies Nos. 1 - 9 - Symphony No. 1 in C Minor: II. Adagio (1877 Linz Version)".to_string(),
             movement: Some("II. Adagio".to_string()),
             ..mvt1.clone()
         };
 
-        let concise_key = build_ai_composition_cache_key(&mvt1);
-        assert_eq!(concise_key, build_ai_composition_cache_key(&mvt2));
-        assert!(concise_key.starts_with("ai:composition:"));
-        assert!(!concise_key.contains(":detailed:"));
-        assert!(!concise_key.contains(":in_depth:"));
+        let mvt1_key = build_ai_composition_cache_key(&mvt1);
+        let mvt1_combined_key = build_ai_composition_cache_key(&mvt1_combined_only);
+        let mvt2_key = build_ai_composition_cache_key(&mvt2);
+
+        // Separate WORK+MOVEMENT tags and combined TITLE produce the same movement cache key.
+        assert_eq!(mvt1_key, mvt1_combined_key);
+        // Different movements cache independently so each movement gets its own focused analysis.
+        assert_ne!(mvt1_key, mvt2_key);
+        assert!(mvt1_key.ends_with(":mvt:i-allegro"));
+        assert!(mvt2_key.ends_with(":mvt:ii-adagio"));
+        assert!(mvt1_key.starts_with("ai:composition:"));
+        assert!(!mvt1_key.contains(":detailed:"));
+        assert!(!mvt1_key.contains(":in_depth:"));
+
+        // Single-movement work keeps the legacy key without `:mvt:`.
+        let single = ContextLookupRequest {
+            title: "Siegfried Idyll".to_string(),
+            composer: Some("Richard Wagner".to_string()),
+            catalog: Some("WWV 103".to_string()),
+            movement: Some("Siegfried Idyll".to_string()),
+            ..mvt1.clone()
+        };
+        assert_eq!(
+            build_ai_composition_cache_key(&single),
+            "ai:composition:richard-wagner:wwv-103:siegfried-idyll"
+        );
 
         let detailed_key =
             build_ai_composition_cache_key_for(&mvt1, AiAnalysisDepth::Detailed, "");
@@ -1610,12 +1845,46 @@ mod tests {
             "  compare   1877 linz and 1891 vienna revisions ",
         );
 
-        assert_ne!(concise_key, detailed_key);
+        assert_ne!(mvt1_key, detailed_key);
         assert_ne!(detailed_key, in_depth_key);
         assert_ne!(detailed_key, custom_key);
         assert_eq!(custom_key, custom_key_whitespace);
         assert!(detailed_key.starts_with("ai:composition:detailed:"));
         assert!(in_depth_key.starts_with("ai:composition:in_depth:"));
+    }
+
+    #[test]
+    fn movement_prompts_focus_on_current_movement_not_other_movements() {
+        let req = ContextLookupRequest {
+            kind: ContextEntityKind::Composition,
+            title: "Symphony No. 40 in G minor, K. 550: II. Andante".to_string(),
+            composer: Some("Wolfgang Amadeus Mozart".to_string()),
+            catalog: Some("K. 550".to_string()),
+            movement: Some("II. Andante".to_string()),
+            album: None,
+            musicbrainz_id: None,
+            force_refresh: false,
+            source_mode: ContextSourceMode::Ai,
+            cache_only: false,
+            ai_depth: Some(AiAnalysisDepth::Detailed),
+            ai_custom_prompt: None,
+        };
+        let sys = build_composition_system_prompt(AiAnalysisDepth::Detailed, true, "");
+        assert!(sys.contains("Center your musical analysis squarely on THIS current movement/track"));
+        assert!(sys.contains("do NOT give detailed descriptions"));
+
+        let usr = build_composition_user_prompt(
+            &req,
+            "Symphony No. 40 in G minor, K. 550",
+            Some("II. Andante"),
+            AiAnalysisDepth::Detailed,
+        );
+        assert!(usr.contains("Current movement / track (PRIMARY FOCUS): II. Andante"));
+        assert!(usr.contains("Structural Walkthrough"));
+        assert!(!usr.contains("Movement-by-Movement Guide"));
+
+        let sys_whole = build_composition_system_prompt(AiAnalysisDepth::Detailed, false, "");
+        assert!(!sys_whole.contains("Movement focus:"));
     }
 
     #[test]
