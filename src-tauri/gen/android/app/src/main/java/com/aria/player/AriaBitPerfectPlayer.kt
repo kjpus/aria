@@ -8,6 +8,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioMixerAttributes
+import android.media.AudioRouting
 import android.media.AudioTrack
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -104,6 +105,7 @@ class AriaBitPerfectPlayer {
     private var lastReportedPositionMs: Long = 0L
     private var lastUnderrunCount: Int = 0
     private var appContext: Context? = null
+    private var routingGuard: AudioRoutingGuard = AudioRoutingGuard()
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var currentTitle: String = "Aria"
@@ -267,6 +269,8 @@ class AriaBitPerfectPlayer {
             // 1. Explicit deviceId if provided (> 0) and not an SCO voice profile
             // 2. USB device fallback (external DAC)
             // 3. Bluetooth A2DP device fallback (HD audio headphones/earbuds)
+            // 4. Wired headset/headphones/line-out fallback
+            // 5. Built-in speaker fallback
             val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
             val usbDevice = devices.find {
                 it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET
@@ -274,19 +278,21 @@ class AriaBitPerfectPlayer {
             val a2dpDevice = devices.find {
                 AriaBluetoothAudioHelper.isBluetoothDevice(it) && !isScoDevice(it)
             }
-            val defaultDevice = devices.find {
+            val wiredDevice = devices.find {
                 it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                     it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                    it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
                     it.type == AudioDeviceInfo.TYPE_LINE_ANALOG ||
                     it.type == AudioDeviceInfo.TYPE_LINE_DIGITAL
+            }
+            val defaultDevice = devices.find {
+                it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
             } ?: devices.firstOrNull()
 
             val device = if (deviceId > 0) {
                 devices.find { it.id == deviceId && !isScoDevice(it) }
             } else {
                 null
-            } ?: usbDevice ?: a2dpDevice ?: defaultDevice
+            } ?: usbDevice ?: a2dpDevice ?: wiredDevice ?: defaultDevice
 
             if (device == null) {
                 Log.w(TAG, "No suitable audio output device found for high-res routing")
@@ -462,10 +468,10 @@ class AriaBitPerfectPlayer {
                 .setTransferMode(AudioTrack.MODE_STREAM)
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                if (isBluetooth || isCarMode) {
-                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
-                } else {
+                if (isUsbDac) {
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                } else {
+                    builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
                 }
             }
 
@@ -506,22 +512,33 @@ class AriaBitPerfectPlayer {
             this.drainFinished = false
             this.isPaused = isPrewarm
             this.lastReportedPositionMs = 0L
+            val guard = AudioRoutingGuard(
+                initialTargetDeviceType = device.type,
+                initialCarMode = isCarMode
+            )
+            this.routingGuard = guard
             if (!isPrewarm) {
                 activeInstance = this
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                track.addOnRoutingChangedListener(AudioTrack.OnRoutingChangedListener { router ->
-                    val routed = (router as? AudioTrack)?.routedDevice
-                    if (routed != null) {
-                        val isSpeaker = routed.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
-                                        routed.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE
-                        val context = appContext
-                        if (isSpeaker && context != null && !isCarModeActive(context) && !AriaPlaybackService.hasExternalAudioOutput(context)) {
-                            Log.i(TAG, "AudioTrack routed to built-in speaker with no external devices -> stopping playback immediately")
+                track.addOnRoutingChangedListener(AudioRouting.OnRoutingChangedListener { router ->
+                    val routed = router?.routedDevice
+                    val ctx = appContext
+                    if (routed != null && ctx != null) {
+                        val shouldStop = guard.onRouteChanged(
+                            routedDeviceType = routed.type,
+                            isCarMode = isCarModeActive(ctx),
+                            hasExternalOutputConnected = AriaPlaybackService.hasExternalAudioOutput(ctx),
+                            isActivelyPlaying = activeInstance === this && !isPaused
+                        )
+                        if (shouldStop) {
+                            Log.i(TAG, "AudioTrack rerouted from external output to built-in speaker -> stopping playback immediately")
                             try {
-                                router.pause()
-                                router.flush()
+                                (router as? AudioTrack)?.let { activeTrack ->
+                                    activeTrack.pause()
+                                    activeTrack.flush()
+                                }
                             } catch (_: Exception) {}
                             AriaPlaybackService.onAudioReroutedToSpeaker()
                         }
@@ -697,6 +714,12 @@ class AriaBitPerfectPlayer {
         return try {
             activeInstance = this
             isPaused = false
+            appContext?.let { ctx ->
+                routingGuard.onPlaybackStarted(
+                    hasExternalOutputConnected = AriaPlaybackService.hasExternalAudioOutput(ctx),
+                    isCarMode = isCarModeActive(ctx)
+                )
+            }
             val now = SystemClock.elapsedRealtime()
             lastDrainPollTimestamp = now
             lastHeadAdvanceTimestamp = now

@@ -354,6 +354,9 @@ impl PlaybackService {
                 .as_ref()
                 .is_some_and(|device_id| !device_exists(devices, device_id));
 
+            let exclusive_no_longer_supported = backend.preferences.exclusive_mode
+                && !exclusive_capable_for_devices(&backend.preferences, devices);
+
             #[cfg(target_os = "android")]
             let usb_newly_available = backend.preferences.output_device_id.is_none()
                 && devices.iter().any(|device| device.is_usb)
@@ -376,13 +379,15 @@ impl PlaybackService {
                 || (backend.active.is_some() && !active_device_available)
                 || usb_newly_available
                 || system_default_changed
+                || exclusive_no_longer_supported
             {
                 let mut fallback_preferences = backend.preferences.clone();
                 if selected_device_missing {
                     fallback_preferences.output_device_id = None;
                 }
                 if fallback_preferences.exclusive_mode
-                    && !exclusive_capable_for_preferences(&fallback_preferences)
+                    && (!exclusive_capable_for_preferences(&fallback_preferences)
+                        || !exclusive_capable_for_devices(&fallback_preferences, devices))
                 {
                     fallback_preferences.exclusive_mode = false;
                 }
@@ -1051,6 +1056,11 @@ fn start_request(
     if should_use_exclusive {
         #[cfg(target_os = "android")]
         {
+            if backend.preferences.exclusive_mode
+                && !exclusive_capable_for_preferences(&backend.preferences)
+            {
+                backend.preferences.exclusive_mode = false;
+            }
             match resolve_output_snapshot(&backend.preferences, false).and_then(|snapshot| {
                 ExclusivePlayer::open(
                     &snapshot.id,
@@ -1710,6 +1720,7 @@ fn rebind_output(
 
     #[cfg(target_os = "android")]
     let was_external = backend.output_device.is_usb
+        || backend.output_device.is_bluetooth
         || backend.output_device.name.to_lowercase().contains("bluetooth")
         || backend.output_device.name.to_lowercase().contains("headset")
         || backend.output_device.name.to_lowercase().contains("buds")
@@ -1723,7 +1734,9 @@ fn rebind_output(
         &resolved_snapshot,
     );
     #[cfg(target_os = "android")]
-    let now_speaker = resolved_snapshot.is_default && !resolved_snapshot.is_usb;
+    let now_speaker = resolved_snapshot.is_default
+        && !resolved_snapshot.is_usb
+        && !resolved_snapshot.is_bluetooth;
 
     if let Some(stale) = backend.prewarmed.take() {
         std::thread::spawn(move || drop(stale));
@@ -2257,6 +2270,25 @@ fn preferred_output_device_name(description: &DeviceDescription) -> String {
 
 fn same_label(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
+}
+
+fn exclusive_capable_for_devices(
+    preferences: &PlaybackPreferences,
+    devices: &[OutputDeviceSnapshot],
+) -> bool {
+    if !preferences.exclusive_mode || devices.is_empty() {
+        return true;
+    }
+
+    let target = match preferences.output_device_id.as_deref() {
+        Some(device_id) => devices.iter().find(|device| device.id == device_id),
+        None => devices
+            .iter()
+            .find(|device| device.is_default)
+            .or_else(|| devices.first()),
+    };
+
+    target.is_some_and(|device| device.exclusive_capable)
 }
 
 fn exclusive_capable_for_preferences(preferences: &PlaybackPreferences) -> bool {
@@ -3140,5 +3172,77 @@ mod tests {
         assert!((update.preferences.device_volumes[&speaker_key] - 0.65).abs() < f32::EPSILON);
         assert!((update.preferences.device_volumes[&dac_key] - 1.0).abs() < f32::EPSILON);
         assert_eq!(service.preferences(), update.preferences);
+    }
+
+    #[test]
+    fn test_exclusive_capable_for_devices_rejects_non_exclusive_speaker_only_list() {
+        let speaker = OutputDeviceSnapshot {
+            id: "2".into(),
+            name: "Built-in Speaker".into(),
+            backend: "rodio / AAudio shared".into(),
+            is_default: true,
+            exclusive_capable: false,
+            is_usb: false,
+            is_bluetooth: false,
+        };
+        let earbuds = OutputDeviceSnapshot {
+            id: "8".into(),
+            name: "Bluetooth Earbuds".into(),
+            backend: "Android Bluetooth HD".into(),
+            is_default: true,
+            exclusive_capable: true,
+            is_usb: false,
+            is_bluetooth: true,
+        };
+
+        let exclusive_default_prefs = PlaybackPreferences {
+            output_device_id: None,
+            exclusive_mode: true,
+            volume: 1.0,
+            device_volumes: std::collections::BTreeMap::new(),
+        };
+
+        assert!(!exclusive_capable_for_devices(
+            &exclusive_default_prefs,
+            std::slice::from_ref(&speaker)
+        ));
+        assert!(exclusive_capable_for_devices(
+            &exclusive_default_prefs,
+            &[earbuds, speaker]
+        ));
+        assert!(exclusive_capable_for_devices(&exclusive_default_prefs, &[]));
+    }
+
+    #[tokio::test]
+    async fn test_handle_output_device_change_clears_stale_exclusive_mode_for_speaker_only() {
+        let service = PlaybackService::new();
+        let speaker = OutputDeviceSnapshot {
+            id: "2".into(),
+            name: "Built-in Speaker".into(),
+            backend: "rodio / AAudio shared".into(),
+            is_default: true,
+            exclusive_capable: false,
+            is_usb: false,
+            is_bluetooth: false,
+        };
+
+        {
+            let mut backend = service.backend.lock().unwrap();
+            backend.preferences.output_device_id = None;
+            backend.preferences.exclusive_mode = true;
+            backend.output_device = speaker.clone();
+        }
+
+        let refresh = service
+            .handle_output_device_change(std::slice::from_ref(&speaker))
+            .await
+            .expect("clearing stale exclusive mode should succeed")
+            .expect("expected output device refresh when exclusive mode becomes unsupported");
+
+        assert_eq!(
+            refresh.updated_preferences.map(|prefs| prefs.exclusive_mode),
+            Some(false)
+        );
+        assert!(!service.preferences().exclusive_mode);
     }
 }

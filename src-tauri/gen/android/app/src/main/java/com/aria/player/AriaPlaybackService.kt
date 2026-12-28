@@ -205,31 +205,16 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         external fun nativeAutoGetNowPlaying(): String?
 
         @JvmStatic
+        fun isExternalAudioOutputDevice(device: AudioDeviceInfo): Boolean {
+            return device.isSink && AudioRoutingGuard.isExternalAudioOutputType(device.type)
+        }
+
+        @JvmStatic
         fun hasExternalAudioOutput(context: Context): Boolean {
             if (AriaBitPerfectPlayer.isCarModeActive(context)) return true
             val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
             val devices = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            return devices.any { d ->
-                when (d.type) {
-                    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                    AudioDeviceInfo.TYPE_BLE_HEADSET,
-                    AudioDeviceInfo.TYPE_BLE_SPEAKER,
-                    AudioDeviceInfo.TYPE_BLE_BROADCAST,
-                    AudioDeviceInfo.TYPE_USB_DEVICE,
-                    AudioDeviceInfo.TYPE_USB_HEADSET,
-                    AudioDeviceInfo.TYPE_USB_ACCESSORY,
-                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                    AudioDeviceInfo.TYPE_HEARING_AID,
-                    AudioDeviceInfo.TYPE_LINE_ANALOG,
-                    AudioDeviceInfo.TYPE_LINE_DIGITAL,
-                    AudioDeviceInfo.TYPE_AUX_LINE,
-                    AudioDeviceInfo.TYPE_REMOTE_SUBMIX,
-                    AudioDeviceInfo.TYPE_BUS -> true
-                    else -> false
-                }
-            }
+            return devices.any { isExternalAudioOutputDevice(it) }
         }
 
         @JvmStatic
@@ -1335,7 +1320,7 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
             val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
             val callback = object : AudioDeviceCallback() {
                 override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-                    checkAndStopIfOnlySpeakerRemaining()
+                    checkAndStopIfOnlySpeakerRemaining(removedDevices)
                 }
             }
             audioManager.registerAudioDeviceCallback(callback, null)
@@ -1351,8 +1336,18 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         }
     }
 
-    fun checkAndStopIfOnlySpeakerRemaining() {
-        if (isPlaying && !hasExternalAudioOutput(this)) {
+    fun checkAndStopIfOnlySpeakerRemaining(removedDevices: Array<out AudioDeviceInfo>? = null) {
+        val removedSinkTypes = removedDevices
+            ?.filter { it.isSink }
+            ?.map { it.type }
+            ?: emptyList()
+        val shouldStop = AudioRoutingGuard.shouldStopAfterDevicesRemoved(
+            removedSinkDeviceTypes = removedSinkTypes,
+            isPlaying = isPlaying,
+            isCarMode = AriaBitPerfectPlayer.isCarModeActive(this),
+            hasExternalOutputConnected = hasExternalAudioOutput(this)
+        )
+        if (shouldStop) {
             Log.i(TAG, "External audio device disconnected and only speaker remains -> stopping playback")
             handleAudioBecomingNoisy()
         }

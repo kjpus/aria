@@ -145,7 +145,7 @@ class MainActivity : TauriActivity() {
 
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
           notifyAudioDevicesChanged()
-          AriaPlaybackService.instance?.checkAndStopIfOnlySpeakerRemaining()
+          AriaPlaybackService.instance?.checkAndStopIfOnlySpeakerRemaining(removedDevices)
         }
       }
       audioManager.registerAudioDeviceCallback(callback, null)
