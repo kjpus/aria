@@ -1680,7 +1680,10 @@ fn scan_library_incremental(
                     None => true,
                 };
 
-                if art_ok {
+                let needs_mp4_duration_heal = prev.audio.duration_ms == 0
+                    && matches!(prev.audio.format.to_ascii_uppercase().as_str(), "M4A" | "MP4");
+
+                if art_ok && !needs_mp4_duration_heal {
                     let disk_stat = read_file_stat(path);
                     let baseline = if prev.file_size_bytes.is_some()
                         && prev.modified_unix_secs.is_some()
@@ -1957,6 +1960,17 @@ fn scan_single_track_with_options(
     let properties = tagged_file.properties();
     let mut duration_ms = properties.duration().as_millis() as u64;
     if duration_ms == 0 {
+        let is_mp4 = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("m4a") || ext.eq_ignore_ascii_case("mp4"));
+        if is_mp4 {
+            if let Some(mp4_ms) = probe_mp4_container_duration_ms(path) {
+                duration_ms = mp4_ms;
+            }
+        }
+    }
+    if duration_ms == 0 {
         if let Some(probed_ms) = probe_duration_ms_with_symphonia(path) {
             duration_ms = probed_ms;
         }
@@ -1989,6 +2003,116 @@ fn scan_single_track_with_options(
         raw_tags,
         mapped_fields,
     })
+}
+
+/// Lightweight ISO BMFF (`moov` -> `trak`/`mdia`/`mdhd` or `mvhd`) duration reader.
+/// Handles ALAC and AAC `.m4a`/`.mp4` files (32-bit and 64-bit box sizes, v0 and v1
+/// duration headers) in microseconds without scanning audio packets.
+fn probe_mp4_container_duration_ms(path: &Path) -> Option<u64> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    fn parse_mvhd_or_mdhd_ms(data: &[u8]) -> Option<u64> {
+        let version = *data.first()?;
+        let (timescale, duration): (u32, u64) = match version {
+            0 => {
+                if data.len() < 20 {
+                    return None;
+                }
+                let ts = u32::from_be_bytes([data[12], data[13], data[14], data[15]]);
+                let dur = u32::from_be_bytes([data[16], data[17], data[18], data[19]]) as u64;
+                (ts, dur)
+            }
+            1 => {
+                if data.len() < 32 {
+                    return None;
+                }
+                let ts = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+                let dur = u64::from_be_bytes([
+                    data[24], data[25], data[26], data[27], data[28], data[29], data[30], data[31],
+                ]);
+                (ts, dur)
+            }
+            _ => return None,
+        };
+        if timescale == 0 || duration == 0 || duration == u64::MAX {
+            return None;
+        }
+        let ms = ((duration as u128).saturating_mul(1000) + (timescale as u128 / 2))
+            / (timescale as u128);
+        u64::try_from(ms).ok().filter(|&v| v > 0)
+    }
+
+    fn walk_boxes(
+        file: &mut StdFile,
+        start: u64,
+        end: u64,
+        depth: u8,
+        mvhd_ms: &mut Option<u64>,
+        mdhd_ms: &mut Option<u64>,
+    ) {
+        if depth > 6 {
+            return;
+        }
+        let mut pos = start;
+        let mut hdr = [0u8; 8];
+        while pos.saturating_add(8) <= end {
+            if file.seek(SeekFrom::Start(pos)).is_err() || file.read_exact(&mut hdr).is_err() {
+                break;
+            }
+            let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+            let atom_type = &hdr[4..8];
+            let (box_size, header_len) = if size32 == 1 {
+                let mut ext = [0u8; 8];
+                if file.read_exact(&mut ext).is_err() {
+                    break;
+                }
+                (u64::from_be_bytes(ext), 16u64)
+            } else if size32 == 0 {
+                (end.saturating_sub(pos), 8u64)
+            } else {
+                (size32, 8u64)
+            };
+
+            if box_size < header_len || pos.saturating_add(box_size) > end {
+                break;
+            }
+
+            let payload_start = pos + header_len;
+            let payload_end = pos + box_size;
+
+            match atom_type {
+                b"moov" | b"trak" | b"mdia" => {
+                    walk_boxes(file, payload_start, payload_end, depth + 1, mvhd_ms, mdhd_ms);
+                }
+                b"mvhd" if mvhd_ms.is_none() => {
+                    let read_len = (payload_end - payload_start).min(36) as usize;
+                    let mut buf = vec![0u8; read_len];
+                    if file.read_exact(&mut buf).is_ok() {
+                        *mvhd_ms = parse_mvhd_or_mdhd_ms(&buf);
+                    }
+                }
+                b"mdhd" => {
+                    let read_len = (payload_end - payload_start).min(36) as usize;
+                    let mut buf = vec![0u8; read_len];
+                    if file.read_exact(&mut buf).is_ok() {
+                        if let Some(ms) = parse_mvhd_or_mdhd_ms(&buf) {
+                            *mdhd_ms = Some(mdhd_ms.map_or(ms, |prev| prev.max(ms)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            pos = payload_end;
+        }
+    }
+
+    let mut file = StdFile::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut mvhd_ms = None;
+    let mut mdhd_ms = None;
+    walk_boxes(&mut file, 0, file_len, 0, &mut mvhd_ms, &mut mdhd_ms);
+    mdhd_ms.or(mvhd_ms)
 }
 
 fn probe_duration_ms_with_symphonia(path: &Path) -> Option<u64> {
@@ -5288,5 +5412,62 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&test_base);
         let _ = std::fs::remove_dir_all(&cache_root);
+    }
+
+    #[test]
+    fn probe_mp4_container_duration_reads_v0_mvhd_and_v1_mdhd() {
+        fn box_bytes(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let total = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(total as usize);
+            out.extend_from_slice(&total.to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // Build a synthetic MP4 with v0 mvhd (10.0s) and v1 mdhd (245.5s at 44100 Hz)
+        let mut mvhd_payload = vec![0u8; 20];
+        mvhd_payload[0] = 0; // version 0
+        mvhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mvhd_payload[16..20].copy_from_slice(&10_000u32.to_be_bytes());
+        let mvhd = box_bytes(b"mvhd", &mvhd_payload);
+
+        let mut mdhd_payload = vec![0u8; 32];
+        mdhd_payload[0] = 1; // version 1
+        mdhd_payload[20..24].copy_from_slice(&44100u32.to_be_bytes());
+        mdhd_payload[24..32].copy_from_slice(&(44100u64 * 245 + 22050).to_be_bytes());
+        let mdhd = box_bytes(b"mdhd", &mdhd_payload);
+        let mdia = box_bytes(b"mdia", &mdhd);
+        let trak = box_bytes(b"trak", &mdia);
+
+        let mut moov_inner = Vec::new();
+        moov_inner.extend_from_slice(&mvhd);
+        moov_inner.extend_from_slice(&trak);
+        let moov = box_bytes(b"moov", &moov_inner);
+        let ftyp = box_bytes(b"ftyp", b"M4A \0\0\0\0M4A mp42");
+
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&ftyp);
+        file_bytes.extend_from_slice(&moov);
+
+        let path = std::env::temp_dir().join(format!(
+            "aria-mp4-dur-test-{}.m4a",
+            std::process::id()
+        ));
+        std::fs::write(&path, &file_bytes).expect("write synthetic m4a");
+
+        // Should prefer mdhd (245_500 ms) over mvhd (10_000 ms)
+        let probed = super::probe_mp4_container_duration_ms(&path);
+        assert_eq!(probed, Some(245_500));
+
+        // Now test mvhd-only fallback
+        let moov_mvhd_only = box_bytes(b"moov", &mvhd);
+        let mut file_bytes_2 = Vec::new();
+        file_bytes_2.extend_from_slice(&ftyp);
+        file_bytes_2.extend_from_slice(&moov_mvhd_only);
+        std::fs::write(&path, &file_bytes_2).expect("write mvhd-only m4a");
+        assert_eq!(super::probe_mp4_container_duration_ms(&path), Some(10_000));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

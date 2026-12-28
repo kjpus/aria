@@ -1,9 +1,8 @@
 //! Provider-agnostic desktop AI CLI runner and adapters.
 //!
-//! Each supported CLI tool implements [`AiCliAdapter`]. Phase 1 ships
-//! [`AntigravityCliAdapter`] (`agy`) running strictly without a project in an
-//! isolated empty scratch directory; additional CLIs (Gemini CLI, Codex,
-//! Claude Code, Copilot CLI) can plug into the same trait and runner.
+//! Each supported CLI tool implements [`AiCliAdapter`]. Supports
+//! [`AntigravityCliAdapter`] (`agy`) and [`GeminiCliAdapter`] (`gemini`),
+//! running strictly project-free inside an isolated temporary directory.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -36,6 +35,7 @@ pub struct AiCliRequest<'a> {
     pub user_prompt: &'a str,
     pub structured_json: bool,
     pub include_sections: bool,
+    pub custom_schema: Option<Value>,
     pub model: Option<&'a str>,
     pub timeout_secs: u64,
 }
@@ -123,6 +123,21 @@ trait AiCliAdapter: Send + Sync {
 fn adapter_for(provider: AiCliProvider) -> &'static dyn AiCliAdapter {
     match provider {
         AiCliProvider::Antigravity => &ANTIGRAVITY_CLI_ADAPTER,
+        AiCliProvider::Gemini => &GEMINI_CLI_ADAPTER,
+    }
+}
+
+/// Returns `(max_catalog_chars, max_catalog_tracks)` appropriate for the active
+/// AI transport/CLI provider so large libraries are cleanly pre-filtered
+/// without overflowing OS command-line limits (e.g. Windows 32 KB `CreateProcessW`
+/// limit for `--print` arguments) or context budgets.
+pub fn recommended_catalog_prompt_budget(settings: &AiNotesSettings) -> (usize, usize) {
+    match settings.transport {
+        aria_domain::AiNotesTransport::Api => (96_000, 2_200),
+        aria_domain::AiNotesTransport::Cli => match settings.cli_provider {
+            AiCliProvider::Antigravity => (20_000, 400),
+            AiCliProvider::Gemini => (96_000, 2_200),
+        },
     }
 }
 
@@ -172,6 +187,7 @@ pub async fn generate_via_cli(
         user_prompt,
         structured_json,
         include_sections,
+        custom_schema: None,
         model,
         timeout_secs: DEFAULT_CLI_TIMEOUT_SECS,
     };
@@ -181,6 +197,48 @@ pub async fn generate_via_cli(
         DiagnosticLogLevel::Info,
         format!(
             "Running {} at '{}' (model={}, structured={structured_json})",
+            adapter.display_name(),
+            binary.display(),
+            model.unwrap_or("default")
+        ),
+        None,
+    );
+
+    run_adapter_request(adapter, &binary, &request).await
+}
+
+pub async fn generate_via_cli_with_schema(
+    settings: &AiNotesSettings,
+    system_prompt: &str,
+    user_prompt: &str,
+    schema: Option<Value>,
+    timeout_secs: u64,
+) -> Result<AiCliResponse, String> {
+    if !cli_supported() {
+        return Err("Local CLI AI providers are only supported on desktop.".to_string());
+    }
+
+    let adapter = adapter_for(settings.cli_provider);
+    let binary = resolve_cli_binary_for(settings.cli_provider, &settings.cli_binary_path)
+        .ok_or_else(|| missing_cli_error(adapter, &settings.cli_binary_path))?;
+
+    let model = trimmed_non_empty(&settings.cli_model);
+    let structured_json = schema.is_some();
+    let request = AiCliRequest {
+        system_prompt,
+        user_prompt,
+        structured_json,
+        include_sections: false,
+        custom_schema: schema,
+        model,
+        timeout_secs,
+    };
+
+    log_diagnostic(
+        DiagnosticSubsystem::General,
+        DiagnosticLogLevel::Info,
+        format!(
+            "Running {} for library task at '{}' (model={}, structured={structured_json})",
             adapter.display_name(),
             binary.display(),
             model.unwrap_or("default")
@@ -206,6 +264,7 @@ pub async fn test_cli_connection(settings: &AiNotesSettings) -> Result<String, S
         user_prompt: "Respond with OK.",
         structured_json: false,
         include_sections: false,
+        custom_schema: None,
         model,
         timeout_secs: TEST_CLI_TIMEOUT_SECS,
     };
@@ -276,7 +335,11 @@ async fn run_adapter_request(
     let workdir = create_isolated_workdir(&mut cleanup)?;
 
     let schema_file = if request.structured_json {
-        let schema_path = write_temp_schema_file(request.include_sections, &mut cleanup)?;
+        let schema_json = request
+            .custom_schema
+            .clone()
+            .unwrap_or_else(|| build_composition_json_schema(request.include_sections));
+        let schema_path = write_temp_json_schema_file(&schema_json, &mut cleanup)?;
         Some(schema_path)
     } else {
         None
@@ -307,16 +370,15 @@ fn create_isolated_workdir(cleanup: &mut TempCleanupGuard) -> Result<PathBuf, St
     Ok(dir)
 }
 
-fn write_temp_schema_file(
-    include_sections: bool,
+fn write_temp_json_schema_file(
+    schema_json: &Value,
     cleanup: &mut TempCleanupGuard,
 ) -> Result<PathBuf, String> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let path =
         std::env::temp_dir().join(format!("aria-ai-cli-schema-{}-{seq}.json", std::process::id()));
-    let schema_json = build_composition_json_schema(include_sections);
-    let bytes = serde_json::to_vec(&schema_json)
-        .map_err(|e| format!("Failed to serialize composition JSON schema: {e}"))?;
+    let bytes = serde_json::to_vec(schema_json)
+        .map_err(|e| format!("Failed to serialize JSON schema: {e}"))?;
     std::fs::write(&path, bytes)
         .map_err(|e| format!("Failed to write temporary JSON schema file: {e}"))?;
     cleanup.track(path.clone());
@@ -909,13 +971,252 @@ fn format_antigravity_prompt(
     user_prompt: &str,
     structured_json: bool,
 ) -> String {
-    let tool_guard = "Answer strictly from your own knowledge. Do not invoke any tools, do not run shell commands, and do not inspect or create files.";
+    let tool_guard = "Answer strictly from your own knowledge and the data provided in this prompt. Do not invoke any tools, do not run shell commands, and do not inspect or create files.";
     if structured_json {
-        format!(
-            "{system_prompt}\n{tool_guard}\n\n{user_prompt}"
-        )
+        format!("{system_prompt}\n{tool_guard}\n\n{user_prompt}")
     } else {
         format!("{system_prompt} {tool_guard}\n\n{user_prompt}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Gemini CLI (`gemini`) Adapter
+// ---------------------------------------------------------------------------
+
+struct GeminiCliAdapter;
+
+static GEMINI_CLI_ADAPTER: GeminiCliAdapter = GeminiCliAdapter;
+
+impl AiCliAdapter for GeminiCliAdapter {
+    fn display_name(&self) -> &'static str {
+        "Gemini CLI"
+    }
+
+    fn default_binary_names(&self) -> &'static [&'static str] {
+        &["gemini"]
+    }
+
+    fn fallback_install_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs_out = Vec::new();
+        #[cfg(windows)]
+        {
+            if let Some(app_data) = std::env::var_os("APPDATA") {
+                dirs_out.push(PathBuf::from(app_data).join("npm"));
+            }
+            if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+                dirs_out.push(PathBuf::from(local_app_data).join("npm"));
+            }
+            if let Some(home) = dirs::home_dir() {
+                dirs_out.push(home.join(".local").join("bin"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(home) = dirs::home_dir() {
+                dirs_out.push(home.join(".npm-global").join("bin"));
+                dirs_out.push(home.join(".local").join("bin"));
+            }
+            dirs_out.push(PathBuf::from("/opt/homebrew/bin"));
+            dirs_out.push(PathBuf::from("/usr/local/bin"));
+        }
+        dirs_out
+    }
+
+    fn default_model_presets(&self) -> Vec<AiModelOption> {
+        vec![
+            AiModelOption {
+                id: "gemini-2.5-flash".to_string(),
+                display_name: "Gemini 2.5 Flash (Recommended)".to_string(),
+                description: Some("Fast, accurate model for notes, queries, and playlists".to_string()),
+            },
+            AiModelOption {
+                id: "gemini-2.5-pro".to_string(),
+                display_name: "Gemini 2.5 Pro".to_string(),
+                description: Some("Deeper reasoning for complex library curation".to_string()),
+            },
+            AiModelOption {
+                id: "gemini-2.5-flash-lite".to_string(),
+                display_name: "Gemini 2.5 Flash-Lite".to_string(),
+                description: Some("Lightweight and fastest".to_string()),
+            },
+            AiModelOption {
+                id: "gemini-3-flash".to_string(),
+                display_name: "Gemini 3 Flash".to_string(),
+                description: Some("Next-generation fast Gemini model".to_string()),
+            },
+            AiModelOption {
+                id: "gemini-3-pro".to_string(),
+                display_name: "Gemini 3 Pro".to_string(),
+                description: Some("Next-generation flagship reasoning model".to_string()),
+            },
+        ]
+    }
+
+    fn auth_help_hint(&self) -> &'static str {
+        "Run `gemini` in a terminal to sign in with Google or configure GEMINI_API_KEY."
+    }
+
+    fn build_invocation(
+        &self,
+        request: &AiCliRequest<'_>,
+        schema_file: Option<&Path>,
+    ) -> Result<CliInvocationSpec, String> {
+        let mut args = vec!["--output-format".to_string(), "json".to_string()];
+
+        if let Some(model) = request.model.and_then(trimmed_non_empty) {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+
+        // Keep argv tiny (safe on Windows 32 KB limit) and pipe full instructions,
+        // optional JSON schema contract, and catalog context through stdin.
+        let short_prompt = if request.structured_json {
+            "Follow all instructions in stdin and respond with ONLY a valid JSON object matching the required schema (no markdown fences or extra commentary). Do not invoke tools or read files."
+        } else {
+            "Follow the instructions in stdin concisely without invoking tools or reading files."
+        };
+        args.push("--prompt".to_string());
+        args.push(short_prompt.to_string());
+
+        let mut stdin_parts = Vec::new();
+        stdin_parts.push(request.system_prompt.trim().to_string());
+        stdin_parts.push(
+            "Do not call external tools, run shell commands, or inspect local files; use only the context provided here and your own knowledge."
+                .to_string(),
+        );
+        if request.structured_json {
+            let schema_text = if let Some(schema_val) = request.custom_schema.as_ref() {
+                serde_json::to_string(schema_val).ok()
+            } else if let Some(path) = schema_file {
+                std::fs::read_to_string(path).ok()
+            } else {
+                None
+            };
+            if let Some(schema_str) = schema_text {
+                stdin_parts.push(format!(
+                    "REQUIRED JSON SCHEMA (output ONLY a single valid JSON object matching this schema):\n{schema_str}"
+                ));
+            }
+        }
+        stdin_parts.push(request.user_prompt.trim().to_string());
+
+        Ok(CliInvocationSpec {
+            args,
+            stdin_payload: Some(stdin_parts.join("\n\n")),
+            extra_env: Vec::new(),
+        })
+    }
+
+    fn parse_stdout(
+        &self,
+        stdout: &str,
+        stderr: &str,
+        structured_json: bool,
+    ) -> Result<AiCliResponse, String> {
+        let trimmed = stdout.trim();
+        let json_slice = extract_outermost_json_object(trimmed).unwrap_or(trimmed);
+
+        if let Ok(envelope) = serde_json::from_str::<Value>(json_slice) {
+            if let Some(err_val) = envelope.get("error").filter(|v| !v.is_null()) {
+                let detail = err_val
+                    .as_str()
+                    .or_else(|| err_val.get("message").and_then(Value::as_str))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| err_val.to_string());
+                return Err(enrich_auth_hint(
+                    format!("Gemini CLI error: {}", truncate_chars(detail.trim(), 240)),
+                    self.auth_help_hint(),
+                ));
+            }
+
+            let reported_model = envelope
+                .get("stats")
+                .and_then(|s| s.get("models"))
+                .and_then(Value::as_object)
+                .and_then(|map| map.keys().next().cloned())
+                .or_else(|| {
+                    envelope
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+
+            if let Some(response_text) = envelope
+                .get("response")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let text = if structured_json {
+                    extract_outermost_json_object(response_text)
+                        .unwrap_or(response_text)
+                        .to_string()
+                } else {
+                    response_text.to_string()
+                };
+                return Ok(AiCliResponse {
+                    text,
+                    reported_model,
+                });
+            }
+
+            // Some builds might return the structured JSON object directly
+            if structured_json && envelope.is_object() && envelope.get("response").is_none() {
+                return Ok(AiCliResponse {
+                    text: json_slice.to_string(),
+                    reported_model,
+                });
+            }
+
+            return Err("Gemini CLI returned an empty response.".to_string());
+        }
+
+        if !trimmed.is_empty() {
+            let lower = trimmed.to_lowercase();
+            if lower.starts_with("error:") || lower.contains("not authenticated") {
+                return Err(enrich_auth_hint(
+                    format!("Gemini CLI error: {}", truncate_chars(trimmed, 240)),
+                    self.auth_help_hint(),
+                ));
+            }
+            let text = if structured_json {
+                extract_outermost_json_object(trimmed)
+                    .unwrap_or(trimmed)
+                    .to_string()
+            } else {
+                trimmed.to_string()
+            };
+            return Ok(AiCliResponse {
+                text,
+                reported_model: None,
+            });
+        }
+
+        let err_snippet = truncate_chars(stderr.trim(), 240);
+        if err_snippet.is_empty() {
+            Err("Gemini CLI produced no output.".to_string())
+        } else {
+            Err(enrich_auth_hint(
+                format!("Gemini CLI error: {err_snippet}"),
+                self.auth_help_hint(),
+            ))
+        }
+    }
+
+    fn format_cli_error(&self, exit_code: Option<i32>, stdout: &str, stderr: &str) -> String {
+        let detail = [stderr.trim(), stdout.trim()]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .map(|s| truncate_chars(s, 260))
+            .unwrap_or_else(|| "no error details returned".to_string());
+
+        let base = match exit_code {
+            Some(code) => format!("Gemini CLI exited with code {code}: {detail}"),
+            None => format!("Gemini CLI failed: {detail}"),
+        };
+        enrich_auth_hint(base, self.auth_help_hint())
     }
 }
 
@@ -947,6 +1248,7 @@ mod tests {
             user_prompt: "Analyze Symphony No. 9.",
             structured_json: true,
             include_sections: true,
+            custom_schema: None,
             model: Some("gemini-4-hydrogen-low"),
             timeout_secs: 120,
         };
@@ -1114,5 +1416,70 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
 
         drop(cleanup);
         assert!(!workdir_clone.exists());
+    }
+
+    #[test]
+    fn gemini_invocation_uses_stdin_and_json_output() {
+        let adapter = &GEMINI_CLI_ADAPTER;
+        let schema = json!({
+            "type": "object",
+            "properties": { "answer": { "type": "string" } },
+            "required": ["answer"]
+        });
+        let req = AiCliRequest {
+            system_prompt: "You are a classical music librarian.",
+            user_prompt: "CATALOG...\nFind Beethoven symphonies.",
+            structured_json: true,
+            include_sections: false,
+            custom_schema: Some(schema),
+            model: Some("gemini-2.5-flash"),
+            timeout_secs: 120,
+        };
+
+        let spec = adapter.build_invocation(&req, None).expect("build gemini spec");
+        assert!(spec.args.iter().any(|a| a == "--output-format"));
+        assert!(spec.args.iter().any(|a| a == "json"));
+        assert!(spec.args.iter().any(|a| a == "--model"));
+        assert!(spec.args.iter().any(|a| a == "gemini-2.5-flash"));
+        assert!(spec.args.iter().any(|a| a == "--prompt"));
+        let stdin = spec.stdin_payload.expect("gemini should pipe via stdin");
+        assert!(stdin.contains("REQUIRED JSON SCHEMA"));
+        assert!(stdin.contains("Find Beethoven symphonies."));
+    }
+
+    #[test]
+    fn gemini_parses_json_envelope_and_fenced_structured_json() {
+        let adapter = &GEMINI_CLI_ADAPTER;
+        let stdout = json!({
+            "response": "```json\n{\"answer\": \"Found 2 recordings.\", \"matchedAlbumIds\": [\"A1\"]}\n```",
+            "stats": {
+                "models": {
+                    "gemini-2.5-flash": { "api": { "totalRequests": 1 } }
+                }
+            }
+        })
+        .to_string();
+
+        let parsed = adapter
+            .parse_stdout(&stdout, "", true)
+            .expect("parse gemini envelope");
+        assert_eq!(parsed.reported_model.as_deref(), Some("gemini-2.5-flash"));
+        let val: Value = serde_json::from_str(&parsed.text).expect("valid inner json");
+        assert_eq!(val["answer"], "Found 2 recordings.");
+        assert_eq!(val["matchedAlbumIds"][0], "A1");
+    }
+
+    #[test]
+    fn gemini_surfaces_auth_hint_on_error() {
+        let adapter = &GEMINI_CLI_ADAPTER;
+        let err_stdout = json!({
+            "error": { "message": "User is unauthenticated" }
+        })
+        .to_string();
+
+        let err = adapter
+            .parse_stdout(&err_stdout, "", false)
+            .expect_err("should fail");
+        assert!(err.contains("GEMINI_API_KEY"));
     }
 }

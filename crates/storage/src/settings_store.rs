@@ -88,4 +88,13 @@ impl SettingsStore {
         state.ai_notes = ai_notes;
         state.clone()
     }
+
+    pub async fn update_catalog_export(
+        &self,
+        catalog_export: aria_domain::CatalogExportSettings,
+    ) -> SettingsSnapshot {
+        let mut state = self.state.write().await;
+        state.catalog_export = catalog_export;
+        state.clone()
+    }
 }

@@ -1114,7 +1114,8 @@ fn upgrade_loaded_field_mappings(mappings: Vec<LibraryFieldMapping>) -> Vec<Libr
                             && mapping.tag_priorities == legacy.tag_priorities)
                         || is_historical_mp4_composer_default(&format, &mapping)
                         || is_historical_ensemble_default(&format, &mapping)
-                        || is_historical_mp4_soloist_default(&format, &mapping) =>
+                        || is_historical_mp4_soloist_default(&format, &mapping)
+                        || is_historical_mp4_disc_or_track_default(&format, &mapping) =>
                 {
                     current_default.clone()
                 }
@@ -1181,18 +1182,47 @@ fn is_historical_mp4_soloist_default(format: &str, mapping: &LibraryFieldMapping
         return false;
     }
 
-    const HISTORICAL_MP4_SOLOIST_TAGS: &[&str] = &[
-        "©ART",
-        "ARTIST",
-        "AART",
-        "ALBUMARTIST",
-        "----:com.apple.iTunes:SOLOIST",
-        "----:com.apple.iTunes:PERFORMER",
-        "SOLOIST",
-        "PERFORMER",
+    const HISTORICAL_MP4_SOLOIST_PROFILES: &[&[&str]] = &[
+        &[
+            "©ART",
+            "ARTIST",
+            "AART",
+            "ALBUMARTIST",
+            "----:com.apple.iTunes:SOLOIST",
+            "----:com.apple.iTunes:PERFORMER",
+            "SOLOIST",
+            "PERFORMER",
+        ],
+        &[
+            "----:com.apple.iTunes:SOLOIST",
+            "----:com.apple.iTunes:PERFORMER",
+            "SOLOIST",
+            "PERFORMER",
+            "ARTIST",
+            "ALBUMARTIST",
+        ],
     ];
 
-    matches_historical_tag_priorities(&mapping.tag_priorities, HISTORICAL_MP4_SOLOIST_TAGS)
+    HISTORICAL_MP4_SOLOIST_PROFILES
+        .iter()
+        .any(|expected| matches_historical_tag_priorities(&mapping.tag_priorities, expected))
+}
+
+fn is_historical_mp4_disc_or_track_default(format: &str, mapping: &LibraryFieldMapping) -> bool {
+    if format != "MP4" {
+        return false;
+    }
+
+    const HISTORICAL_MP4_DISC_TAGS: &[&str] = &["DISCNUMBER", "DISKNUMBER", "DISC"];
+    const HISTORICAL_MP4_TRACK_TAGS: &[&str] = &["TRACKNUMBER", "TRACK"];
+
+    (mapping.key == "disk_number"
+        && matches_historical_tag_priorities(&mapping.tag_priorities, HISTORICAL_MP4_DISC_TAGS))
+        || (mapping.key == "track_number"
+            && matches_historical_tag_priorities(
+                &mapping.tag_priorities,
+                HISTORICAL_MP4_TRACK_TAGS,
+            ))
 }
 
 fn matches_historical_tag_priorities(
@@ -1442,6 +1472,7 @@ mod tests {
             android_auto_title_scroll: true,
             logging: Default::default(),
             ai_notes: Default::default(),
+            catalog_export: Default::default(),
         };
         let playback = PlaybackSessionSnapshot {
             queue: vec![PlayTrackRequest {
@@ -1630,6 +1661,54 @@ mod tests {
                 "COMPOSERSORT".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn upgrades_pre_art_mp4_soloist_and_disk_track_defaults() {
+        let mut stored_defaults = default_field_mappings();
+        for mapping in &mut stored_defaults {
+            if mapping.format == "MP4" {
+                match mapping.key.as_str() {
+                    "soloist" => {
+                        mapping.tag_priorities = vec![
+                            "----:com.apple.iTunes:SOLOIST".into(),
+                            "----:com.apple.iTunes:PERFORMER".into(),
+                            "SOLOIST".into(),
+                            "PERFORMER".into(),
+                            "ARTIST".into(),
+                            "ALBUMARTIST".into(),
+                        ];
+                    }
+                    "disk_number" => {
+                        mapping.tag_priorities =
+                            vec!["DISCNUMBER".into(), "DISKNUMBER".into(), "DISC".into()];
+                    }
+                    "track_number" => {
+                        mapping.tag_priorities = vec!["TRACKNUMBER".into(), "TRACK".into()];
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let upgraded = upgrade_loaded_field_mappings(stored_defaults);
+        let soloist = upgraded
+            .iter()
+            .find(|m| m.format == "MP4" && m.key == "soloist")
+            .expect("MP4 soloist");
+        let disc = upgraded
+            .iter()
+            .find(|m| m.format == "MP4" && m.key == "disk_number")
+            .expect("MP4 disk_number");
+        let track = upgraded
+            .iter()
+            .find(|m| m.format == "MP4" && m.key == "track_number")
+            .expect("MP4 track_number");
+
+        assert!(soloist.tag_priorities.iter().any(|t| t == "©ART"));
+        assert!(soloist.tag_priorities.iter().any(|t| t == "AART"));
+        assert_eq!(disc.tag_priorities[0], "DISK");
+        assert_eq!(track.tag_priorities[0], "TRKN");
     }
 
     #[test]

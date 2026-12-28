@@ -1,10 +1,18 @@
 use aria_domain::{
-    AiCacheStats, AiModelOption, AiNotesSettings, AiNotesSettingsUpdate, ContextLookupRequest,
-    ContextNotesResponse, SettingsSnapshot,
+    AiCacheStats, AiLibraryRequest, AiLibraryResponse, AiModelOption, AiNotesSettings,
+    AiNotesSettingsUpdate, ContextLookupRequest, ContextNotesResponse, SettingsSnapshot,
 };
 use tauri::State;
 
 use crate::{error::CommandError, AppState};
+
+#[tauri::command]
+pub async fn run_ai_library_task(
+    state: State<'_, AppState>,
+    request: AiLibraryRequest,
+) -> Result<AiLibraryResponse, CommandError> {
+    Ok(state.core.run_ai_library_task(request).await?)
+}
 
 #[tauri::command]
 pub async fn fetch_context_notes(

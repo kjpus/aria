@@ -4,11 +4,15 @@ import { defaultFieldMappings } from './field-mapping-presets';
 import { isTauriRuntime } from './runtime';
 import type {
   AiCacheStats,
+  AiLibraryRequest,
+  AiLibraryResponse,
   AiModelOption,
   AiNotesSettings,
   AiNotesSettingsUpdate,
   AppBootstrap,
   AppEvent,
+  CatalogExportResult,
+  CatalogExportSettings,
   CatalogRule,
   ContextLookupRequest,
   ContextNotesResponse,
@@ -1158,6 +1162,15 @@ export async function listAiModels(
 ): Promise<AiModelOption[]> {
   if (!isTauriRuntime) {
     if (settings.transport === 'cli') {
+      if (settings.cliProvider === 'gemini') {
+        return [
+          { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash (Recommended)' },
+          { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro' },
+          { id: 'gemini-2.5-flash-lite', displayName: 'Gemini 2.5 Flash-Lite' },
+          { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash' },
+          { id: 'gemini-3-pro', displayName: 'Gemini 3 Pro' },
+        ];
+      }
       return [
         { id: 'gemini-4-hydrogen-low', displayName: 'Gemini Hydrogen (Low) — Fast' },
         { id: 'gemini-4-hydrogen-medium', displayName: 'Gemini Hydrogen (Medium)' },
@@ -1187,7 +1200,8 @@ export async function testAiConnection(
   if (!isTauriRuntime) {
     if (settings.transport === 'cli') {
       const target = settings.cliModel.trim() || 'CLI default';
-      return `Preview mode: would test Antigravity CLI (${target}).`;
+      const cliLabel = settings.cliProvider === 'gemini' ? 'Gemini CLI' : 'Antigravity CLI';
+      return `Preview mode: would test ${cliLabel} (${target}).`;
     }
     return `Preview mode: would test ${settings.model}.`;
   }
@@ -1195,6 +1209,85 @@ export async function testAiConnection(
   return invoke<string>('test_ai_connection', {
     settings,
     apiKey: apiKey ?? null,
+  });
+}
+
+export async function runAiLibraryTask(
+  request: AiLibraryRequest,
+): Promise<AiLibraryResponse> {
+  if (!isTauriRuntime) {
+    const sampleTracks = previewBootstrap.library.tracks.slice(
+      0,
+      Math.max(1, Math.min(request.targetTrackCount ?? 4, previewBootstrap.library.tracks.length)),
+    );
+    return {
+      mode: request.mode,
+      answer:
+        request.mode === 'generate_playlist'
+          ? `Preview mode: generated a sample classical playlist for "${request.prompt}". In the desktop app, Aria queries your live library via ${previewBootstrap.settings.aiNotes?.transport === 'cli' ? 'your configured AI CLI' : 'Gemini API'}.`
+          : `Preview mode: found ${sampleTracks.length} sample tracks matching "${request.prompt}".`,
+      playlistName: request.mode === 'generate_playlist' ? 'AI Classical Selection (Preview)' : null,
+      playlistDescription:
+        request.mode === 'generate_playlist'
+          ? 'Curated preview selection from your Aria library.'
+          : null,
+      picks: sampleTracks.map((t) => ({
+        trackId: t.id,
+        reason: 'Selected in preview mode.',
+      })),
+      matchedAlbumIds: [],
+      sourceLabel: 'Preview Mode',
+      modelId: null,
+      totalCatalogTracks: previewBootstrap.library.tracks.length,
+      sentCatalogTracks: previewBootstrap.library.tracks.length,
+      wasPrefiltered: false,
+      droppedInvalidIds: 0,
+    };
+  }
+
+  return invoke<AiLibraryResponse>('run_ai_library_task', { request });
+}
+
+export async function getDefaultCatalogExportDir(): Promise<string> {
+  if (!isTauriRuntime) {
+    return '~/.local/share/Aria/catalog-export';
+  }
+  return invoke<string>('get_default_catalog_export_dir');
+}
+
+export async function updateCatalogExportSettings(
+  settings: CatalogExportSettings,
+): Promise<SettingsSnapshot> {
+  if (!isTauriRuntime) {
+    previewBootstrap = {
+      ...previewBootstrap,
+      settings: {
+        ...previewBootstrap.settings,
+        catalogExport: settings,
+      },
+    };
+    return previewBootstrap.settings;
+  }
+  return invoke<SettingsSnapshot>('update_catalog_export_settings', { settings });
+}
+
+export async function exportCatalogNow(
+  overrideDir?: string | null,
+): Promise<CatalogExportResult> {
+  if (!isTauriRuntime) {
+    const now = new Date().toISOString();
+    const dir = overrideDir?.trim() || previewBootstrap.settings.catalogExport?.exportDir || '~/.local/share/Aria/catalog-export';
+    return {
+      exportDir: dir,
+      generatedAt: now,
+      albumCount: 1,
+      trackCount: previewBootstrap.library.tracks.length,
+      playlistCount: previewBootstrap.playlists.playlists.length,
+      filesWritten: ['aria-catalog.md', 'aria-catalog.json', 'aria-playlists.md', 'README.txt'],
+    };
+  }
+  return invoke<CatalogExportResult>('export_catalog_now', {
+    overrideDir: overrideDir ?? null,
   });
 }
 

@@ -124,3 +124,24 @@ pub fn export_diagnostic_logs_text(state: State<'_, AppState>) -> Result<String,
 pub fn get_diagnostic_log_path(state: State<'_, AppState>) -> Result<Option<String>, CommandError> {
     Ok(state.core.get_diagnostic_log_path())
 }
+
+#[tauri::command]
+pub fn get_default_catalog_export_dir(state: State<'_, AppState>) -> String {
+    state.core.get_default_catalog_export_dir()
+}
+
+#[tauri::command]
+pub async fn update_catalog_export_settings(
+    state: State<'_, AppState>,
+    settings: aria_domain::CatalogExportSettings,
+) -> Result<SettingsSnapshot, CommandError> {
+    Ok(state.core.update_catalog_export_settings(settings).await?)
+}
+
+#[tauri::command]
+pub async fn export_catalog_now(
+    state: State<'_, AppState>,
+    override_dir: Option<String>,
+) -> Result<aria_domain::CatalogExportResult, CommandError> {
+    Ok(state.core.export_catalog_now(override_dir).await?)
+}

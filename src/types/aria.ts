@@ -218,7 +218,7 @@ export type ContextNotesResponse = {
 
 export type AiNotesProvider = 'gemini';
 export type AiNotesTransport = 'api' | 'cli';
-export type AiCliProvider = 'antigravity';
+export type AiCliProvider = 'antigravity' | 'gemini';
 export type AiNotesMode = 'off' | 'fallback' | 'prefer_ai';
 export type AiNotesTrigger = 'on_demand' | 'auto';
 export type AiAnalysisDepth = 'concise' | 'detailed' | 'in_depth';
@@ -260,6 +260,58 @@ export type AiModelOption = {
 
 export type AiCacheStats = {
   entryCount: number;
+};
+
+export type CatalogExportSettings = {
+  enabled: boolean;
+  exportDir: string;
+  autoExport: boolean;
+  includeMarkdown: boolean;
+  includeJson: boolean;
+  includePlaylists: boolean;
+  lastExportedAt?: string | null;
+  lastExportAlbumCount: number;
+  lastExportTrackCount: number;
+  lastExportPlaylistCount: number;
+};
+
+export type CatalogExportResult = {
+  exportDir: string;
+  generatedAt: string;
+  albumCount: number;
+  trackCount: number;
+  playlistCount: number;
+  filesWritten: string[];
+};
+
+export type AiLibraryTaskMode = 'generate_playlist' | 'query';
+
+export type AiLibraryRequest = {
+  mode: AiLibraryTaskMode;
+  prompt: string;
+  targetTrackCount?: number | null;
+  maxDurationMinutes?: number | null;
+  includeRemoteTracks: boolean;
+};
+
+export type AiLibraryTrackPick = {
+  trackId: string;
+  reason?: string | null;
+};
+
+export type AiLibraryResponse = {
+  mode: AiLibraryTaskMode;
+  answer: string;
+  playlistName?: string | null;
+  playlistDescription?: string | null;
+  picks: AiLibraryTrackPick[];
+  matchedAlbumIds: string[];
+  sourceLabel: string;
+  modelId?: string | null;
+  totalCatalogTracks: number;
+  sentCatalogTracks: number;
+  wasPrefiltered: boolean;
+  droppedInvalidIds: number;
 };
 
 export type QueueItem = {
@@ -308,6 +360,7 @@ export type SettingsSnapshot = {
   androidAutoTitleScroll?: boolean;
   logging?: LoggingSettings;
   aiNotes?: AiNotesSettings;
+  catalogExport?: CatalogExportSettings;
 };
 
 export type DiagnosticLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'off';

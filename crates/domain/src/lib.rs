@@ -2,6 +2,7 @@
 //! catalog rules, and structured diagnostic logging primitives shared across
 //! Aria's Rust crates and serialized to the TypeScript frontend.
 
+pub mod ai_library;
 pub mod android_paths;
 pub mod context;
 pub mod events;
@@ -12,6 +13,9 @@ pub mod playlist;
 pub mod remote;
 pub mod settings;
 
+pub use ai_library::{
+    AiLibraryRequest, AiLibraryResponse, AiLibraryTaskMode, AiLibraryTrackPick,
+};
 pub use android_paths::{android_cache_dir, android_files_dir, set_android_app_dirs};
 pub use context::{
     ContextArticleSection, ContextEntityKind, ContextExternalLink, ContextFact,
@@ -50,8 +54,8 @@ pub use settings::{
     default_album_track_table_settings, default_playlist_track_table_settings,
     default_track_table_settings, AiAnalysisDepth, AiCacheStats, AiCliProvider, AiModelOption,
     AiNotesMode, AiNotesProvider, AiNotesSettings, AiNotesSettingsUpdate, AiNotesTransport,
-    AiNotesTrigger, PlaybackPreferences, SettingsSnapshot, ThemePreference, TrackSortCriterion,
-    TrackSortDirection, TrackTableSettings,
+    AiNotesTrigger, CatalogExportResult, CatalogExportSettings, PlaybackPreferences,
+    SettingsSnapshot, ThemePreference, TrackSortCriterion, TrackSortDirection, TrackTableSettings,
 };
 
 use serde::{Deserialize, Serialize};

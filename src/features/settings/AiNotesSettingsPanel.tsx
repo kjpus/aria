@@ -73,10 +73,18 @@ const BUILTIN_CLI_MODEL_PRESETS: Record<AiCliProvider, AiModelOption[]> = {
     { id: 'gemini-4-neon-high', displayName: 'Gemini Neon (High)' },
     { id: 'gemini-4-carbon-medium', displayName: 'Gemini Carbon (Medium)' },
   ],
+  gemini: [
+    { id: 'gemini-2.5-flash', displayName: 'Gemini 2.5 Flash (Recommended)' },
+    { id: 'gemini-2.5-pro', displayName: 'Gemini 2.5 Pro' },
+    { id: 'gemini-2.5-flash-lite', displayName: 'Gemini 2.5 Flash-Lite' },
+    { id: 'gemini-3-flash', displayName: 'Gemini 3 Flash' },
+    { id: 'gemini-3-pro', displayName: 'Gemini 3 Pro' },
+  ],
 };
 
 const CLI_PROVIDER_OPTIONS: Array<{ value: AiCliProvider; label: string; binary: string }> = [
   { value: 'antigravity', label: 'Antigravity CLI (agy)', binary: 'agy' },
+  { value: 'gemini', label: 'Gemini CLI (gemini)', binary: 'gemini' },
 ];
 
 export function AiNotesSettingsPanel({
@@ -308,10 +316,10 @@ export function AiNotesSettingsPanel({
       }
     >
       <p className="panel-copy">
-        Optionally generate structured program notes and musicological analysis for classical
-        compositions using either a Google Gemini API key or (on desktop) a local AI CLI running
-        without a project. Artist and composer biographies always remain powered by Wikipedia and
-        MusicBrainz. Generated notes are cached per work and analysis depth in SQLite.
+        Configure AI for composition program notes and the Playlists AI Assistant (library queries
+        &amp; playlist generation) using either a Google Gemini API key or (on desktop) a local AI
+        CLI (Antigravity CLI or Gemini CLI) running without a project. Artist and composer
+        biographies remain powered by Wikipedia and MusicBrainz.
       </p>
 
       <div className="device-chip">

@@ -42,12 +42,13 @@ library     playback      playlists      remote-storage      storage
 | Crate | Responsibility |
 | --- | --- |
 | `aria-domain` (`crates/domain`) | Shared serializable DTOs (`camelCase` JSON for TS wire compatibility), default per-format field mappings, default catalog rules, and global ring-buffered diagnostic logger. |
-| `aria-library` (`crates/library`) | Local directory scanning, raw tag extraction, per-format field mapping, catalog extraction, in-place tag writing, embedded/sidecar artwork resolution, and remote manifest builders (`manifest.rs`). |
+| `aria-library` (`crates/library`) | Local directory scanning, raw tag extraction, per-format field mapping, catalog extraction, in-place tag writing, embedded/sidecar artwork resolution, remote manifest builders (`manifest.rs`), portable directory index (`portable_index.rs`), and read-only classical catalog projection/export (`catalog_export.rs`). |
 | `aria-playback` (`crates/playback`) | Long-lived playback engine, queue management, `rubato` resampling, Windows WASAPI exclusive output (`exclusive_wasapi.rs`), and Android JNI bit-perfect output (`exclusive_android.rs`). |
 | `aria-playlists` (`crates/playlists`) | Persistent playlist CRUD, ordering, track deduplication, and automatic `Favorites` playlist invariants. |
 | `aria-remote-storage` (`crates/remote-storage`) | Storage backend trait & implementations (`gdrive`, `webdav`, `smb`, `filesystem`), upload/sync pipelines, quota evaluation, sliding-window disk cache, and playback prefetcher. |
 | `aria-storage` (`crates/storage`) | SQLite database access (`AppDatabase`), schema initialization/migrations, and `SettingsStore`. |
-| `aria-app-core` (`crates/app-core`) | Top-level application service (`AppCore`) wiring all crates together, emitting `AppEvent`s, managing background workers, and handling cross-cutting workflows. |
+| `aria-app-core` (`crates/app-core`) | Top-level application service (`AppCore`) wiring all crates together, emitting `AppEvent`s, managing background workers (including debounced read-only catalog auto-export), AI CLI/API composition notes & library query/playlist assistant (`ai_cli.rs`, `ai_context.rs`, `ai_library.rs`), and handling cross-cutting workflows. |
+| `aria-mcp` (`crates/aria-mcp`) | Standalone strictly read-only Model Context Protocol (MCP) stdio server querying `aria.sqlite3` (`scanned_tracks`, `library_state`, `playlists`) for Gemini CLI, Antigravity CLI, and Claude Desktop without ever reading secrets or settings. |
 | `aria` (`src-tauri`) | Thin Tauri command layer, platform shell helpers (`pick_directory`, `open_directory`, `show_in_explorer`, playlist file pickers), and Android JNI/Kotlin host. |
 
 ### Reserved Stub Crates
@@ -71,4 +72,5 @@ library     playback      playlists      remote-storage      storage
 
 - **Asset Protocol Scope (`src-tauri/tauri.conf.json`):** Static scope is restricted to Aria's `$APPLOCALDATA/**`, `$APPDATA/**`, and `$CACHE/**` directories (never `**` or `$HOME/**`). Configured library root directories are dynamically granted read access via `app.asset_protocol_scope().allow_directory(root, true)` on startup and when adding a root.
 - **Credential Redaction (`crates/app-core/src/remote_secrets.rs`):** Remote passwords, client secrets, and OAuth access/refresh tokens are redacted from `RemoteTarget.config_json` before crossing IPC to the WebView (`hasPassword` / `hasTokens` flags are exposed instead) and merged back from SQLite when saving target edits with blank secret fields.
+- **Read-Only AI Catalog & MCP Isolation:** `crates/library/src/catalog_export.rs` exports metadata-only files into a dedicated directory separate from `aria.sqlite3`. `crates/aria-mcp` opens `aria.sqlite3` with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` and only queries `scanned_tracks`, `library_state`, and the `playlists` setting key—never touching `remote_targets`, `ai_notes_api_key`, or credentials.
 - **URL & Path Validation:** External URL launches (`open_url` on desktop, `MainActivity.openBrowser` on Android) strictly enforce `http://` / `https://`. `open_directory` validates `Path::is_dir()`. WebDAV `clear_all_data` enforces same-origin and strict child-path containment under the configured base URL. OAuth callback HTML escapes error query parameters.

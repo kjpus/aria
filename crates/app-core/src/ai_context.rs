@@ -439,6 +439,7 @@ pub async fn fetch_ai_composition_notes(
                     user_prompt: &user_prompt,
                     structured_json: true,
                     include_sections: spec.include_sections,
+                    custom_response_schema: None,
                     requested_visible_tokens,
                 },
             )
@@ -632,6 +633,7 @@ pub async fn test_gemini_connection(
             user_prompt: "Respond with OK.",
             structured_json: false,
             include_sections: false,
+            custom_response_schema: None,
             requested_visible_tokens: 128,
         },
     )
@@ -728,7 +730,54 @@ struct GeminiGenerateRequest<'a> {
     user_prompt: &'a str,
     structured_json: bool,
     include_sections: bool,
+    custom_response_schema: Option<Value>,
     requested_visible_tokens: u32,
+}
+
+/// Calls the configured Gemini HTTP API with an arbitrary Gemini-style
+/// `responseSchema` (uppercase types), reusing thinking-budget fallbacks and
+/// MAX_TOKENS retry logic.
+pub(crate) async fn generate_gemini_structured_json(
+    client: &Client,
+    database: &AppDatabase,
+    ai_settings: &AiNotesSettings,
+    system_prompt: &str,
+    user_prompt: &str,
+    response_schema: Value,
+    requested_visible_tokens: u32,
+) -> Result<(String, String), String> {
+    let mut effective = ai_settings.clone();
+    sanitize_ai_notes_settings(&mut effective);
+
+    let db_for_key = database.clone();
+    let Some((api_key, _key_source)) =
+        tokio::task::spawn_blocking(move || resolve_gemini_api_key(&db_for_key, None))
+            .await
+            .ok()
+            .flatten()
+    else {
+        return Err(
+            "No Gemini API key configured. Set GEMINI_API_KEY (or ARIA_GEMINI_API_KEY) in your environment, or save a key in Settings → AI Composition Notes."
+                .to_string(),
+        );
+    };
+
+    let text = call_gemini_generate_content(
+        client,
+        &effective,
+        &api_key,
+        &GeminiGenerateRequest {
+            system_prompt,
+            user_prompt,
+            structured_json: true,
+            include_sections: false,
+            custom_response_schema: Some(response_schema),
+            requested_visible_tokens,
+        },
+    )
+    .await?;
+
+    Ok((text, effective.model))
 }
 
 async fn call_gemini_generate_content(
@@ -758,6 +807,7 @@ async fn call_gemini_generate_content(
             request.user_prompt,
             request.structured_json,
             request.include_sections,
+            request.custom_response_schema.as_ref(),
             thinking_mode,
             initial_max_tokens,
         );
@@ -787,6 +837,7 @@ async fn call_gemini_generate_content(
                             request.user_prompt,
                             request.structured_json,
                             request.include_sections,
+                            request.custom_response_schema.as_ref(),
                             thinking_mode,
                             retry_max_tokens,
                         );
@@ -953,12 +1004,14 @@ and sections (an array of 3 to 6 detailed {title, content} analytical sections s
     lines.join("\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_gemini_request_body(
     settings: &AiNotesSettings,
     system_prompt: &str,
     user_prompt: &str,
     structured_json: bool,
     include_sections: bool,
+    custom_response_schema: Option<&Value>,
     thinking_mode: GeminiThinkingMode,
     max_output_tokens: u32,
 ) -> Value {
@@ -968,50 +1021,54 @@ fn build_gemini_request_body(
     });
 
     if structured_json {
-        let mut properties = json!({
-            "title": { "type": "STRING" },
-            "subtitle": { "type": "STRING" },
-            "facts": {
-                "type": "ARRAY",
-                "items": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "label": { "type": "STRING" },
-                        "value": { "type": "STRING" }
-                    },
-                    "required": ["label", "value"]
-                }
-            },
-            "formAndTonality": { "type": "STRING" },
-            "themes": { "type": "STRING" },
-            "historicalBackground": { "type": "STRING" }
-        });
-        let mut required = vec![
-            "title",
-            "formAndTonality",
-            "themes",
-            "historicalBackground",
-        ];
-        if include_sections {
-            properties["sections"] = json!({
-                "type": "ARRAY",
-                "items": {
-                    "type": "OBJECT",
-                    "properties": {
-                        "title": { "type": "STRING" },
-                        "content": { "type": "STRING" }
-                    },
-                    "required": ["title", "content"]
-                }
-            });
-            required.push("sections");
-        }
         gen_config["responseMimeType"] = json!("application/json");
-        gen_config["responseSchema"] = json!({
-            "type": "OBJECT",
-            "properties": properties,
-            "required": required
-        });
+        if let Some(custom) = custom_response_schema {
+            gen_config["responseSchema"] = custom.clone();
+        } else {
+            let mut properties = json!({
+                "title": { "type": "STRING" },
+                "subtitle": { "type": "STRING" },
+                "facts": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "label": { "type": "STRING" },
+                            "value": { "type": "STRING" }
+                        },
+                        "required": ["label", "value"]
+                    }
+                },
+                "formAndTonality": { "type": "STRING" },
+                "themes": { "type": "STRING" },
+                "historicalBackground": { "type": "STRING" }
+            });
+            let mut required = vec![
+                "title",
+                "formAndTonality",
+                "themes",
+                "historicalBackground",
+            ];
+            if include_sections {
+                properties["sections"] = json!({
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "title": { "type": "STRING" },
+                            "content": { "type": "STRING" }
+                        },
+                        "required": ["title", "content"]
+                    }
+                });
+                required.push("sections");
+            }
+            gen_config["responseSchema"] = json!({
+                "type": "OBJECT",
+                "properties": properties,
+                "required": required
+            });
+        }
     }
 
     match thinking_mode {
@@ -1650,6 +1707,7 @@ mod tests {
             "usr",
             true,
             false,
+            None,
             GeminiThinkingMode::None,
             500,
         );
@@ -1659,6 +1717,7 @@ mod tests {
             "usr",
             true,
             true,
+            None,
             GeminiThinkingMode::None,
             1800,
         );

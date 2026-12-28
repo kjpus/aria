@@ -1,0 +1,21 @@
+[package]
+name = "aria-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only Model Context Protocol (MCP) stdio server for querying an Aria classical music library."
+
+[[bin]]
+name = "aria-mcp"
+path = "src/main.rs"
+
+[dependencies]
+aria-domain = { path = "../domain" }
+aria-library = { path = "../library" }
+dirs.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+aria-storage = { path = "../storage" }

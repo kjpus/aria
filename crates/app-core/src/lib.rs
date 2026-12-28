@@ -9,7 +9,8 @@
 //!   `remote_secrets` before crossing IPC boundaries.
 
 use aria_domain::{
-    AiCacheStats, AiModelOption, AiNotesSettings, AiNotesSettingsUpdate, AppBootstrap, AppEvent,
+    AiCacheStats, AiLibraryRequest, AiLibraryResponse, AiModelOption, AiNotesSettings,
+    AiNotesSettingsUpdate, AppBootstrap, AppEvent, CatalogExportResult, CatalogExportSettings,
     CatalogRule, ContextLookupRequest, ContextNotesResponse, FieldExportRequest,
     FolderImportResult, LibraryEvent, LibraryFieldMapping, LibraryRootMode, LibraryRootUpdate,
     LibrarySnapshot, OutputDeviceSnapshot, PlayTrackRequest, PlaybackEvent, PlaybackPreferences,
@@ -68,6 +69,7 @@ pub mod automotive;
 pub use automotive::{AutoItem, AutoNowPlaying};
 mod ai_cli;
 mod ai_context;
+mod ai_library;
 mod context;
 mod playlist_import;
 mod remote_secrets;
@@ -177,6 +179,7 @@ impl AppCore {
         core.spawn_output_device_monitor();
         core.spawn_remote_sync_worker();
         core.spawn_portable_playlist_sync_worker();
+        core.spawn_catalog_export_worker();
         Ok(core)
     }
 
@@ -291,6 +294,124 @@ impl AppCore {
     pub fn clear_ai_cache(&self) -> Result<AiCacheStats, AppCoreError> {
         let _ = self.database.clear_cached_ai_context_notes()?;
         Ok(AiCacheStats { entry_count: 0 })
+    }
+
+    pub async fn run_ai_library_task(
+        &self,
+        request: AiLibraryRequest,
+    ) -> Result<AiLibraryResponse, AppCoreError> {
+        let settings_snapshot = self.settings.snapshot().await;
+        let library = self.library.snapshot().await;
+        let playlists = self.playlists.snapshot().await;
+        self.context
+            .run_ai_library_task(
+                &settings_snapshot.ai_notes,
+                &library.tracks,
+                &playlists.playlists,
+                &request,
+                settings_snapshot.remote_storage_only,
+            )
+            .await
+            .map_err(AppCoreError::Custom)
+    }
+
+    pub fn get_default_catalog_export_dir(&self) -> String {
+        aria_library::default_catalog_export_dir()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub async fn update_catalog_export_settings(
+        &self,
+        mut next: CatalogExportSettings,
+    ) -> Result<SettingsSnapshot, AppCoreError> {
+        next.export_dir = next.export_dir.trim().to_string();
+        if next.enabled && next.export_dir.is_empty() {
+            next.export_dir = self.get_default_catalog_export_dir();
+        }
+        let snapshot = self.settings.update_catalog_export(next.clone()).await;
+        self.database.save_settings_snapshot(&snapshot)?;
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
+
+        if next.enabled && next.auto_export && next.last_exported_at.is_none() {
+            let core = self.clone();
+            tokio::spawn(async move {
+                let _ = core.export_catalog_now(None).await;
+            });
+        }
+
+        Ok(snapshot)
+    }
+
+    pub async fn export_catalog_now(
+        &self,
+        override_dir: Option<String>,
+    ) -> Result<CatalogExportResult, AppCoreError> {
+        let settings_snapshot = self.settings.snapshot().await;
+        let current_settings = settings_snapshot.catalog_export;
+        let export_scope = if settings_snapshot.remote_storage_only {
+            aria_library::CatalogSourceScope::RemoteOnly
+        } else {
+            aria_library::CatalogSourceScope::AllDeduplicated
+        };
+        let resolved_dir = override_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let trimmed = current_settings.export_dir.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+            .unwrap_or_else(|| self.get_default_catalog_export_dir());
+
+        let tracks = self.library.snapshot().await.tracks;
+        let playlists = self.playlists.snapshot().await.playlists;
+        let export_settings = CatalogExportSettings {
+            export_dir: resolved_dir.clone(),
+            ..current_settings.clone()
+        };
+        let dir_path = std::path::PathBuf::from(&resolved_dir);
+        let export_settings_clone = export_settings.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            aria_library::export_catalog_to_dir_with_scope(
+                &dir_path,
+                &tracks,
+                &playlists,
+                &export_settings_clone,
+                export_scope,
+            )
+        })
+        .await
+        .map_err(|err| AppCoreError::Custom(format!("catalog export task failed: {err}")))??;
+
+        let mut updated = current_settings;
+        updated.export_dir = resolved_dir;
+        updated.last_exported_at = Some(result.generated_at.clone());
+        updated.last_export_album_count = result.album_count;
+        updated.last_export_track_count = result.track_count;
+        updated.last_export_playlist_count = result.playlist_count;
+
+        let snapshot = self.settings.update_catalog_export(updated).await;
+        let _ = self.database.save_settings_snapshot(&snapshot);
+        self.emit(AppEvent::Settings(Box::new(snapshot)));
+
+        aria_domain::log_diagnostic(
+            aria_domain::DiagnosticSubsystem::Storage,
+            aria_domain::DiagnosticLogLevel::Info,
+            format!(
+                "Exported read-only catalog ({} albums, {} tracks, {} playlists) to '{}'",
+                result.album_count, result.track_count, result.playlist_count, result.export_dir
+            ),
+            None,
+        );
+
+        Ok(result)
     }
 
     pub async fn inspect_library_root_index(
@@ -1610,6 +1731,12 @@ impl AppCore {
     pub async fn update_remote_storage_only(&self, enabled: bool) -> SettingsSnapshot {
         let snapshot = self.settings.update_remote_storage_only(enabled).await;
         self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
+        if snapshot.catalog_export.enabled && snapshot.catalog_export.auto_export {
+            let core = self.clone();
+            tokio::spawn(async move {
+                let _ = core.export_catalog_now(None).await;
+            });
+        }
         snapshot
     }
 
@@ -1653,6 +1780,75 @@ impl AppCore {
 
     fn emit(&self, event: AppEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn spawn_catalog_export_worker(&self) {
+        let core = self.clone();
+        let mut events = self.events.subscribe();
+
+        tokio::spawn(async move {
+            let mut pending_export = false;
+            let debounce = tokio::time::sleep(tokio::time::Duration::from_secs(3600));
+            tokio::pin!(debounce);
+
+            loop {
+                tokio::select! {
+                    recv = events.recv() => {
+                        match recv {
+                            Ok(AppEvent::Library(LibraryEvent::SnapshotChanged(snapshot))) => {
+                                if snapshot.is_scanning {
+                                    continue;
+                                }
+                                let cfg = core.settings.snapshot().await.catalog_export;
+                                if cfg.enabled && cfg.auto_export {
+                                    pending_export = true;
+                                    debounce.as_mut().reset(
+                                        tokio::time::Instant::now()
+                                            + tokio::time::Duration::from_millis(1500),
+                                    );
+                                }
+                            }
+                            Ok(AppEvent::Playlists(PlaylistEvent::SnapshotChanged(_))) => {
+                                let cfg = core.settings.snapshot().await.catalog_export;
+                                if cfg.enabled && cfg.auto_export {
+                                    pending_export = true;
+                                    debounce.as_mut().reset(
+                                        tokio::time::Instant::now()
+                                            + tokio::time::Duration::from_millis(1500),
+                                    );
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let cfg = core.settings.snapshot().await.catalog_export;
+                                if cfg.enabled && cfg.auto_export {
+                                    pending_export = true;
+                                    debounce.as_mut().reset(
+                                        tokio::time::Instant::now()
+                                            + tokio::time::Duration::from_millis(1500),
+                                    );
+                                }
+                            }
+                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                    () = &mut debounce, if pending_export => {
+                        pending_export = false;
+                        let cfg = core.settings.snapshot().await.catalog_export;
+                        if cfg.enabled && cfg.auto_export {
+                            if let Err(err) = core.export_catalog_now(None).await {
+                                aria_domain::log_diagnostic(
+                                    aria_domain::DiagnosticSubsystem::Storage,
+                                    aria_domain::DiagnosticLogLevel::Warn,
+                                    format!("Automatic catalog export failed: {err}"),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn spawn_persistence_worker(&self, database: AppDatabase) {

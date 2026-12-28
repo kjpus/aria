@@ -72,6 +72,7 @@ type PlaylistPaneProps = {
   onReorderPlaylists?: (playlistIds: string[]) => void | Promise<void>;
   onOpenAlbum: (albumId: string) => void;
   onImportPlaylist: () => void | Promise<void>;
+  onOpenAiAssistant?: () => void;
   onUploadPlaylist?: (playlist: Playlist) => void;
 };
 
@@ -119,6 +120,7 @@ export function PlaylistPane({
   onReorderTracks,
   onReorderPlaylists,
   onImportPlaylist,
+  onOpenAiAssistant,
   onUploadPlaylist,
 }: PlaylistPaneProps) {
   const resizeStateRef = useRef<ResizeState | null>(null);
@@ -951,14 +953,23 @@ export function PlaylistPane({
           <div className="placeholder-pane">
             <strong>No playlists yet</strong>
             <p>Add albums or tracks to a playlist from Library, Album, or Tracks.</p>
-            <button
-              className="ghost-button"
-              onClick={() => void onImportPlaylist()}
-              type="button"
-              style={{ marginTop: '1.25rem' }}
-            >
-              Import Playlist
-            </button>
+            <div className="inline-actions" style={{ marginTop: '1.25rem' }}>
+              {onOpenAiAssistant ? (
+                <button
+                  onClick={onOpenAiAssistant}
+                  type="button"
+                >
+                  AI Assistant
+                </button>
+              ) : null}
+              <button
+                className="ghost-button"
+                onClick={() => void onImportPlaylist()}
+                type="button"
+              >
+                Import Playlist
+              </button>
+            </div>
           </div>
         ) : (
           <>
@@ -977,6 +988,16 @@ export function PlaylistPane({
               </div>
 
               <div className="library-toolbar__controls">
+                {onOpenAiAssistant ? (
+                  <button
+                    className="library-toolbar__button"
+                    onClick={onOpenAiAssistant}
+                    title="Query your library or generate a playlist using your configured AI CLI or API"
+                    type="button"
+                  >
+                    AI Assistant
+                  </button>
+                ) : null}
                 <button
                   className="ghost-button library-toolbar__button"
                   onClick={() => void onImportPlaylist()}

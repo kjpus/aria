@@ -198,6 +198,14 @@ Library and remote sync state are stored in SQLite tables:
 
 SQLite connections enable `PRAGMA foreign_keys = ON` and a 5-second `busy_timeout`.
 
+## Read-Only Catalog Export & AI Integration
+
+Aria provides three complementary ways to query your classical library or curate playlists with AI while keeping credentials and `aria.sqlite3` isolated:
+
+1. **Auto-Updated Read-Only Catalog Export (`Settings -> Read-Only Catalog Export`):** Atomically writes metadata-only `aria-catalog.md` (sorted A–Z by composer surname; for large libraries > ~350 KB, automatically turns `aria-catalog.md` into a compact Master Index with a Composer Directory and Complete Album Index while writing ≤ 350 KB tracklist shards under `shards/` so cloud-drive AI readers never truncate), `aria-catalog.json`, `aria-playlists.md`, and `README.txt` to a user-selected directory (defaulting to `<app-local-data>/Aria/catalog-export`) and refreshes them automatically after scans, tag edits, and playlist changes. Connect that folder to Gemini Desktop App (**Connected Folders** / Google Drive **Gems**), ChatGPT, or Claude.
+2. **In-App AI Library Assistant (`Playlists -> AI Assistant`):** Runs library queries and playlist generation using Aria's configured AI transport (`Antigravity CLI`, `Gemini CLI`, or `Gemini HTTP API`). Builds a compact, album-grouped catalog with short surrogate IDs (`A1`, `T1`, …), pre-filters large libraries deterministically when needed, validates every returned ID against the live library, and lets you preview, play, queue, or save playlists directly in Aria.
+3. **Read-Only MCP Server (`crates/aria-mcp`):** Build with `cargo build --release -p aria-mcp` to run a standalone MCP stdio server for Gemini CLI, Antigravity CLI, or Claude Desktop. Opens `aria.sqlite3` strictly read-only (`--db <path>` or `ARIA_DB_PATH` optional override) and exposes tools (`library_stats`, `search_albums`, `search_tracks`, `get_album_details`, `list_composers`, `list_playlists`, `get_playlist_tracks`, `generate_playlist_m3u8`) plus Markdown resources (`aria://library/catalog.md`, `aria://library/playlists.md`).
+
 ## Debugging Metadata Issues
 
 Use **Show all tags** (available in `Tracks` and `Player`) to read raw tags directly from disk. When a field looks wrong, check in order:

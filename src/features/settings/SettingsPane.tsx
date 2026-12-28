@@ -18,6 +18,7 @@ import { PlaybackSettingsPanel } from './PlaybackSettingsPanel';
 import { RemoteSettingsPanel } from './RemoteSettingsPanel';
 import { SettingsPanel } from './SettingsPanel';
 import { AiNotesSettingsPanel } from './AiNotesSettingsPanel';
+import { CatalogExportSettingsPanel } from './CatalogExportSettingsPanel';
 import { DiagnosticLogsPanel } from './DiagnosticLogsPanel';
 import {
   fieldMappingFormatLabel,
@@ -33,6 +34,7 @@ type SettingsCardKey =
   | 'playback'
   | 'appearance'
   | 'aiNotes'
+  | 'catalogExport'
   | 'remoteTargets'
   | 'remoteCache'
   | 'diagnosticLogs';
@@ -44,6 +46,7 @@ const ALL_SETTINGS_CARD_KEYS: SettingsCardKey[] = [
   'playback',
   'appearance',
   'aiNotes',
+  'catalogExport',
   'remoteTargets',
   'remoteCache',
   'diagnosticLogs',
@@ -123,6 +126,9 @@ type SettingsPaneProps = {
   onAndroidAutoTitleScrollChange?: (enabled: boolean) => void;
   onLoggingSettingsChange?: (settings: import('../../types/aria').LoggingSettings) => void;
   onAiNotesSettingsChange?: (settings: import('../../types/aria').AiNotesSettings) => void;
+  onCatalogExportSettingsChange?: (
+    settings: import('../../types/aria').CatalogExportSettings,
+  ) => void;
   isAndroid?: boolean;
 };
 
@@ -167,6 +173,7 @@ export function SettingsPane({
   onAndroidAutoTitleScrollChange,
   onLoggingSettingsChange,
   onAiNotesSettingsChange,
+  onCatalogExportSettingsChange,
   isAndroid = false,
 }: SettingsPaneProps) {
   const [isMappingsDialogOpen, setIsMappingsDialogOpen] = useState(false);
@@ -340,6 +347,15 @@ export function SettingsPane({
         isAndroid={isAndroid}
         onAiNotesChange={onAiNotesSettingsChange}
         onCollapsedChange={(isCollapsed) => setCardCollapsed('aiNotes', isCollapsed)}
+      />
+
+      <CatalogExportSettingsPanel
+        catalogExport={settings.catalogExport}
+        collapsed={collapsedCards.has('catalogExport')}
+        collapsible
+        isAndroid={isAndroid}
+        onCatalogExportChange={onCatalogExportSettingsChange}
+        onCollapsedChange={(isCollapsed) => setCardCollapsed('catalogExport', isCollapsed)}
       />
 
       <RemoteSettingsPanel

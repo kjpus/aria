@@ -607,6 +607,26 @@ impl ContextService {
         .await
     }
 
+    pub async fn run_ai_library_task(
+        &self,
+        ai_settings: &AiNotesSettings,
+        tracks: &[aria_domain::ScannedTrack],
+        playlists: &[aria_domain::Playlist],
+        request: &aria_domain::AiLibraryRequest,
+        remote_storage_only: bool,
+    ) -> Result<aria_domain::AiLibraryResponse, String> {
+        crate::ai_library::run_ai_library_task(
+            &self.client,
+            &self.database,
+            ai_settings,
+            tracks,
+            playlists,
+            request,
+            remote_storage_only,
+        )
+        .await
+    }
+
     async fn fetch_thumbnail_data_uri(&self, url: &str) -> Option<String> {
         let parsed = Url::parse(url).ok()?;
         if parsed.scheme() != "https" && parsed.scheme() != "http" {

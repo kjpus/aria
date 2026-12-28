@@ -50,4 +50,6 @@ pub enum LibraryError {
     FolderOutsideRoots { path: String },
     #[error("the selected folder does not exist or is not a directory: {path}")]
     InvalidFolderPath { path: String },
+    #[error("could not export library catalog to {path}: {message}")]
+    CatalogExportWriteFailure { path: String, message: String },
 }

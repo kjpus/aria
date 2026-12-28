@@ -148,6 +148,10 @@ fn default_android_auto_title_scroll() -> bool {
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum AiNotesProvider {
@@ -168,6 +172,7 @@ pub enum AiNotesTransport {
 pub enum AiCliProvider {
     #[default]
     Antigravity,
+    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -293,6 +298,59 @@ pub struct AiCacheStats {
     pub entry_count: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogExportSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub export_dir: String,
+    #[serde(default = "default_true")]
+    pub auto_export: bool,
+    #[serde(default = "default_true")]
+    pub include_markdown: bool,
+    #[serde(default = "default_true")]
+    pub include_json: bool,
+    #[serde(default = "default_true")]
+    pub include_playlists: bool,
+    #[serde(default)]
+    pub last_exported_at: Option<String>,
+    #[serde(default)]
+    pub last_export_album_count: u64,
+    #[serde(default)]
+    pub last_export_track_count: u64,
+    #[serde(default)]
+    pub last_export_playlist_count: u64,
+}
+
+impl Default for CatalogExportSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            export_dir: String::new(),
+            auto_export: true,
+            include_markdown: true,
+            include_json: true,
+            include_playlists: true,
+            last_exported_at: None,
+            last_export_album_count: 0,
+            last_export_track_count: 0,
+            last_export_playlist_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogExportResult {
+    pub export_dir: String,
+    pub generated_at: String,
+    pub album_count: u64,
+    pub track_count: u64,
+    pub playlist_count: u64,
+    pub files_written: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaybackPreferences {
@@ -339,6 +397,8 @@ pub struct SettingsSnapshot {
     pub logging: crate::logging::LoggingSettings,
     #[serde(default)]
     pub ai_notes: AiNotesSettings,
+    #[serde(default)]
+    pub catalog_export: CatalogExportSettings,
 }
 
 impl Default for SettingsSnapshot {
@@ -355,6 +415,7 @@ impl Default for SettingsSnapshot {
             android_auto_title_scroll: default_android_auto_title_scroll(),
             logging: crate::logging::LoggingSettings::default(),
             ai_notes: AiNotesSettings::default(),
+            catalog_export: CatalogExportSettings::default(),
         }
     }
 }

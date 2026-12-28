@@ -22,6 +22,7 @@ import {
 } from '../lib/field-mapping-presets';
 import { PlayerBar } from '../features/playback/PlayerBar';
 import { PlaylistPickerDialog } from '../features/playlists/PlaylistPickerDialog';
+import { AiPlaylistDialog } from '../features/playlists/AiPlaylistDialog';
 import { PlaylistPane } from '../features/playlists/PlaylistPane';
 import { PlaylistImportDialog } from '../features/playlists/PlaylistImportDialog';
 import { QueuePane } from '../features/queue/QueuePane';
@@ -248,6 +249,7 @@ export function App() {
     suggestedName: string;
   } | null>(null);
   const [playlistImportPath, setPlaylistImportPath] = useState<string | null>(null);
+  const [isAiPlaylistDialogOpen, setIsAiPlaylistDialogOpen] = useState(false);
   const [uploadAlbumTitle, setUploadAlbumTitle] = useState<string | null>(null);
   const [uploadAlbumId, setUploadAlbumId] = useState<string | null>(null);
   const [uploadPlaylist, setUploadPlaylist] = useState<Playlist | null>(null);
@@ -1836,6 +1838,15 @@ export function App() {
     }
   }
 
+  async function handleCreateAiPlaylist(name: string, trackIds: string[]) {
+    const playlists = await createPlaylist(name, trackIds);
+    setBootstrap((current) => (current ? { ...current, playlists } : current));
+    const created = playlists.playlists[playlists.playlists.length - 1] ?? null;
+    setSelectedPlaylistId(created?.id ?? null);
+    setActivePane('playlist');
+    setError(null);
+  }
+
   async function handleAddTracksToExistingPlaylist(playlistId: string) {
     if (!playlistPickerState) {
       return;
@@ -2500,6 +2511,7 @@ export function App() {
                 onExportPlaylist={handleExportPlaylist}
                 onGridSizeChange={(gridSize) => handleUiPrefsChange({ ...uiPrefs, gridSize })}
                 onImportPlaylist={handleImportPlaylist}
+                onOpenAiAssistant={() => setIsAiPlaylistDialogOpen(true)}
                 onOpenAlbum={handleOpenAlbum}
                 onPlayPlaylist={handlePlayPlaylist}
                 onPlayTracks={handlePlayTracks}
@@ -2587,6 +2599,16 @@ export function App() {
                       : current
                   )
                 }
+                onCatalogExportSettingsChange={(catalogExport) =>
+                  setBootstrap((current) =>
+                    current
+                      ? {
+                          ...current,
+                          settings: { ...current.settings, catalogExport },
+                        }
+                      : current
+                  )
+                }
                 onLoggingSettingsChange={(logging) =>
                   setBootstrap((current) =>
                     current
@@ -2637,6 +2659,21 @@ export function App() {
           isOpen={true}
           onClose={() => setPlaylistImportPath(null)}
           onImportSuccess={handleImportSuccess}
+        />
+      ) : null}
+
+      {isAiPlaylistDialogOpen ? (
+        <AiPlaylistDialog
+          aiNotes={bootstrap.settings.aiNotes}
+          onAddTracksToQueue={handleAddTracksToQueue}
+          onClose={() => setIsAiPlaylistDialogOpen(false)}
+          onCreatePlaylist={handleCreateAiPlaylist}
+          onOpenAlbum={(albumId) => {
+            setIsAiPlaylistDialogOpen(false);
+            handleOpenAlbum(albumId);
+          }}
+          onPlayTracks={handleReplaceQueueAndPlayTracks}
+          tracks={bootstrap.library.tracks}
         />
       ) : null}
 
