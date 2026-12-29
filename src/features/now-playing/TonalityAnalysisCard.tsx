@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { SectionCard } from '../../components/SectionCard';
 import type {
   TonalityAnalysisMode,
@@ -61,6 +61,9 @@ export function TonalityAnalysisCard({
   onSeek,
 }: TonalityAnalysisCardProps) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const outlineListRef = useRef<HTMLDivElement>(null);
+  const activeRowRef = useRef<HTMLButtonElement>(null);
+  const isOutlineHoveredRef = useRef(false);
 
   const effectiveDurationMs = Math.max(
     durationMs,
@@ -74,6 +77,49 @@ export function TonalityAnalysisCard({
   );
   const activeSeg = activeMatch?.segment ?? null;
   const activeIdx = activeMatch?.index ?? -1;
+
+  useEffect(() => {
+    if (mode === 'none' || collapsed || activeIdx < 0) {
+      return undefined;
+    }
+
+    const scrollActiveRowIntoCenter = (smooth: boolean) => {
+      if (isOutlineHoveredRef.current) {
+        return;
+      }
+      const container = outlineListRef.current;
+      const row = activeRowRef.current;
+      if (!container || !row) {
+        return;
+      }
+      const containerRect = container.getBoundingClientRect();
+      const rowRect = row.getBoundingClientRect();
+      if (containerRect.height <= 0 || rowRect.height <= 0) {
+        return;
+      }
+      const rowTopInScroll = rowRect.top - containerRect.top + container.scrollTop;
+      const targetTop = rowTopInScroll - (container.clientHeight - rowRect.height) / 2;
+      const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+      const clampedTop = Math.max(0, Math.min(targetTop, maxScroll));
+      const prefersReducedMotion =
+        typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      container.scrollTo({
+        top: clampedTop,
+        behavior: smooth && !prefersReducedMotion ? 'smooth' : 'auto',
+      });
+    };
+
+    const rafId = window.requestAnimationFrame(() => scrollActiveRowIntoCenter(true));
+    const timerId = window.setTimeout(() => scrollActiveRowIntoCenter(true), 220);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
+  }, [mode, collapsed, activeIdx, tonality?.trackId, tonality?.segments.length]);
 
   const recentTrail = useMemo(() => {
     if (!tonality || activeIdx < 0) return [];
@@ -358,7 +404,16 @@ export function TonalityAnalysisCard({
                 <span>Detected Key Timeline</span>
                 <small>Click to seek</small>
               </div>
-              <div className="tonality-outline-list">
+              <div
+                className="tonality-outline-list"
+                onMouseEnter={() => {
+                  isOutlineHoveredRef.current = true;
+                }}
+                onMouseLeave={() => {
+                  isOutlineHoveredRef.current = false;
+                }}
+                ref={outlineListRef}
+              >
                 {tonality.segments.map((seg, idx) => {
                   const isActive = idx === activeIdx;
                   return (
@@ -366,6 +421,7 @@ export function TonalityAnalysisCard({
                       className={`tonality-outline-row${isActive ? ' tonality-outline-row--active' : ''}`}
                       key={`${seg.startMs}-${idx}`}
                       onClick={() => void onSeek(seg.startMs)}
+                      ref={isActive ? activeRowRef : null}
                       type="button"
                     >
                       <span
