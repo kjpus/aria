@@ -312,8 +312,13 @@ pub fn parse_romantext(input: &str) -> Option<ParsedRomanTextScore> {
 }
 
 fn strip_header_prefix<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
-    if line.len() >= prefix.len() && line[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(line[prefix.len()..].trim())
+    let prefix_bytes = prefix.as_bytes();
+    if line
+        .as_bytes()
+        .get(..prefix_bytes.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix_bytes))
+    {
+        Some(line[prefix_bytes.len()..].trim())
     } else {
         None
     }
@@ -441,10 +446,13 @@ fn normalize_chroma_12(v: &mut [f32; 12]) {
 
 /// Synthesize a 12-bin expected audio chroma vector for a Roman numeral chord inside `key`.
 pub fn synthesize_chord_chroma(key: &TonalityKey, roman: &str) -> Option<[f32; 12]> {
-    // Handle secondary / applied chords (`V65/V`, `viio7/ii`, `V/V/V`)
+    // Handle secondary / applied chords (`V65/V`, `viio7/ii`, `V/V/V`),
+    // while preserving RomanText ASCII half-diminished `/o` (`ii/o65`, `vii/o7`).
     if let Some((num_part, target_part)) = roman.split_once('/') {
-        let tonicized = resolve_secondary_key(key, target_part).unwrap_or_else(|| key.clone());
-        return synthesize_chord_chroma(&tonicized, num_part);
+        if !target_part.starts_with('o') {
+            let tonicized = resolve_secondary_key(key, target_part).unwrap_or_else(|| key.clone());
+            return synthesize_chord_chroma(&tonicized, num_part);
+        }
     }
 
     let tones = chord_pitch_classes(key, roman)?;
@@ -1126,5 +1134,28 @@ m12 I
             rejected.is_none(),
             "mismatched audio must be rejected to trigger Simple fallback"
         );
+    }
+
+    #[test]
+    fn parses_utf8_half_diminished_and_accented_romantext_without_panicking() {
+        // Real lines from Beethoven Op. 13 (Pathétique), Op. 27 No. 2 (Moonlight), and Haydn Sym 104
+        // where multi-byte `ø` / `°` straddles byte index 12 (`"Proofreader:".len()`).
+        let sample = r#"
+Composer: Beethoven, Ludwig van
+Title: Piano Sonata No. 8 in C minor, Op. 13 (Pathétique) — Mvt. 1
+Time Signature: 4/4
+m1 c: i
+m10 b2.5 iiø65 b3 i64 b4 V7
+m13 i b2 iiø65
+m14 vii°7 b3 i
+m224 b1 viiø7 b2 iii7
+m225 ii/o65 b3 V7
+m226 i
+"#;
+        let parsed = parse_romantext(sample).expect("UTF-8 romantext should parse cleanly");
+        assert_eq!(parsed.home_key.label, "C minor");
+        assert!(parsed.events.iter().any(|e| e.chord_label == "iiø65"));
+        assert!(parsed.events.iter().any(|e| e.chord_label == "vii°7"));
+        assert!(parsed.events.iter().any(|e| e.chord_label == "ii/o65"));
     }
 }

@@ -776,9 +776,40 @@ pub fn analyze_audio_file_with_score<F>(
     hint: &TonalityMetadataHint,
     score_input: Option<&crate::score_align::ScoreSourceInput>,
     cancel: &AtomicBool,
+    on_progress: F,
+) -> TonalitySnapshot
+where
+    F: FnMut(TonalitySnapshot),
+{
+    let owned = score_input.cloned();
+    analyze_audio_file_with_score_provider(
+        track_id,
+        path,
+        duration_ms_hint,
+        mode,
+        hint,
+        move || owned,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Analyze an audio file while resolving the optional Tier 3 score source concurrently.
+/// Audio decoding and live Simple DSP progress start immediately at `t = 0`, and `resolve_score`
+/// is invoked once frames are decoded so network lookups never freeze the UI at `0:00`.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_audio_file_with_score_provider<S, F>(
+    track_id: &str,
+    path: &Path,
+    duration_ms_hint: u64,
+    mode: TonalityAnalysisMode,
+    hint: &TonalityMetadataHint,
+    resolve_score: S,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> TonalitySnapshot
 where
+    S: FnOnce() -> Option<crate::score_align::ScoreSourceInput>,
     F: FnMut(TonalitySnapshot),
 {
     if mode == TonalityAnalysisMode::None {
@@ -786,32 +817,13 @@ where
     }
 
     let priors = parse_metadata_priors(hint);
-    let parsed_score = if mode == TonalityAnalysisMode::Detailed {
-        score_input.and_then(|src| {
-            crate::score_align::parse_romantext(&src.romantext)
-                .map(|parsed| (src.source_label.clone(), parsed))
-        })
-    } else {
-        None
-    };
-
-    let (fallback_tier, fallback_notice) = match mode {
-        TonalityAnalysisMode::Simple => (TonalityEffectiveTier::Simple, None),
-        TonalityAnalysisMode::Detailed => {
-            if parsed_score.is_some() {
-                (TonalityEffectiveTier::Simple, None)
-            } else {
-                (
-                    TonalityEffectiveTier::Simple,
-                    Some(
-                        "No score analysis source found for this piece — using Simple (Tier 1+2) live analysis."
-                            .into(),
-                    ),
-                )
-            }
+    let fallback_tier = match mode {
+        TonalityAnalysisMode::Simple | TonalityAnalysisMode::Detailed => {
+            TonalityEffectiveTier::Simple
         }
-        TonalityAnalysisMode::None => (TonalityEffectiveTier::None, None),
+        TonalityAnalysisMode::None => TonalityEffectiveTier::None,
     };
+    let fallback_notice: Option<String> = None;
 
     let file = match File::open(path) {
         Ok(f) => f,
@@ -1016,52 +1028,68 @@ where
     let analyzed_ms = ((fine_frames.len() as u64) * 1000) / (FRAMES_PER_SECOND as u64);
     let final_duration_ms = total_duration_ms.max(analyzed_ms);
 
-    // Attempt Tier 3 Banded DTW score alignment when Detailed mode has a parsed RomanText score
+    // Attempt Tier 3 Banded DTW score alignment when Detailed mode has a resolved RomanText score
     let mut final_fallback_notice = fallback_notice;
-    if let Some((source_label, parsed)) = parsed_score {
-        let fine_cents = if tuning_cos_sum.hypot(tuning_sin_sum) > 1e-6 {
-            let angle = tuning_sin_sum.atan2(tuning_cos_sum);
-            ((angle / (2.0 * std::f64::consts::PI)) * 100.0) as f32
-        } else {
-            0.0
-        };
-        let chroma_frames: Vec<[f32; 12]> = fine_frames
-            .iter()
-            .map(|fine| fold_fine_to_chroma(fine, fine_cents))
-            .collect();
-
-        if let Some(aligned) = crate::score_align::align_audio_to_score(
-            &chroma_frames,
-            &frame_energies,
-            final_duration_ms,
-            fine_cents,
-            priors.era == EraProfile::BaroqueClassical,
-            &parsed,
-        ) {
-            return TonalitySnapshot {
-                track_id: track_id.to_string(),
-                requested_mode: mode,
-                effective_tier: TonalityEffectiveTier::Detailed,
-                status: TonalityAnalysisStatus::Ready,
-                analyzed_ms: final_duration_ms,
-                duration_ms: final_duration_ms,
-                home_key: Some(aligned.home_key),
-                home_key_source: Some(format!("Score ({source_label})")),
-                era_profile: Some(priors.era.label().into()),
-                tuning_cents: aligned.tuning_cents,
-                tuning_hz: aligned.tuning_hz,
-                tuning_label: aligned.tuning_label,
-                score_source: Some(source_label),
-                segments: aligned.segments,
-                chord_events: aligned.chord_events,
-                stub_notice: None,
-                error: None,
-            };
+    if mode == TonalityAnalysisMode::Detailed {
+        let score_input = resolve_score();
+        if cancel.load(Ordering::Relaxed) {
+            return initial_snapshot(track_id, total_duration_ms, TonalityAnalysisMode::None, hint);
         }
+        let parsed_score = score_input.and_then(|src| {
+            crate::score_align::parse_romantext(&src.romantext)
+                .map(|parsed| (src.source_label, parsed))
+        });
 
-        final_fallback_notice = Some(format!(
-            "Score source ({source_label}) did not align confidently with this recording — using Simple (Tier 1+2) live analysis."
-        ));
+        if let Some((source_label, parsed)) = parsed_score {
+            let fine_cents = if tuning_cos_sum.hypot(tuning_sin_sum) > 1e-6 {
+                let angle = tuning_sin_sum.atan2(tuning_cos_sum);
+                ((angle / (2.0 * std::f64::consts::PI)) * 100.0) as f32
+            } else {
+                0.0
+            };
+            let chroma_frames: Vec<[f32; 12]> = fine_frames
+                .iter()
+                .map(|fine| fold_fine_to_chroma(fine, fine_cents))
+                .collect();
+
+            if let Some(aligned) = crate::score_align::align_audio_to_score(
+                &chroma_frames,
+                &frame_energies,
+                final_duration_ms,
+                fine_cents,
+                priors.era == EraProfile::BaroqueClassical,
+                &parsed,
+            ) {
+                return TonalitySnapshot {
+                    track_id: track_id.to_string(),
+                    requested_mode: mode,
+                    effective_tier: TonalityEffectiveTier::Detailed,
+                    status: TonalityAnalysisStatus::Ready,
+                    analyzed_ms: final_duration_ms,
+                    duration_ms: final_duration_ms,
+                    home_key: Some(aligned.home_key),
+                    home_key_source: Some(format!("Score ({source_label})")),
+                    era_profile: Some(priors.era.label().into()),
+                    tuning_cents: aligned.tuning_cents,
+                    tuning_hz: aligned.tuning_hz,
+                    tuning_label: aligned.tuning_label,
+                    score_source: Some(source_label),
+                    segments: aligned.segments,
+                    chord_events: aligned.chord_events,
+                    stub_notice: None,
+                    error: None,
+                };
+            }
+
+            final_fallback_notice = Some(format!(
+                "Score source ({source_label}) did not align confidently with this recording — using Simple (Tier 1+2) live analysis."
+            ));
+        } else {
+            final_fallback_notice = Some(
+                "No score analysis source found for this piece — using Simple (Tier 1+2) live analysis."
+                    .into(),
+            );
+        }
     }
 
     build_snapshot_from_frames(

@@ -1833,6 +1833,8 @@ impl AppCore {
 
         let audio_path = if !req.path.is_empty() && !req.path.starts_with("remote://") {
             Some(std::path::PathBuf::from(&req.path))
+        } else if let Some(cached) = self.cache_manager.try_get_cached_path_in_memory(&track_id) {
+            Some(cached)
         } else {
             track_details
                 .filter(|t| !t.path.starts_with("remote://"))

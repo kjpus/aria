@@ -294,6 +294,8 @@ struct TrackQuery {
     bwv: Option<u32>,
     deutsch: Option<u32>,
     searle: Option<u32>,
+    woo: Option<u32>,
+    lesure: Option<u32>,
     symphony_num: Option<u32>,
     movement_num: Option<u32>,
 }
@@ -311,11 +313,15 @@ fn normalize_ascii_lower(s: &str) -> String {
 
 fn build_track_query(hint: &TonalityMetadataHint) -> TrackQuery {
     let composer_norm = normalize_ascii_lower(hint.composer.as_deref().unwrap_or_default());
-    let composer_tokens: Vec<String> = composer_norm
+    let mut composer_tokens: Vec<String> = composer_norm
         .split_whitespace()
         .filter(|w| w.len() >= 3 && !matches!(*w, "van" | "von" | "der" | "de" | "del" | "the"))
         .map(String::from)
         .collect();
+    // Normalize common German/Russian spelling variants
+    if composer_tokens.iter().any(|t| t == "tschaikowsky" || t == "chaikovsky") {
+        composer_tokens.push("tchaikovsky".into());
+    }
 
     let raw_title = hint.title.as_deref().unwrap_or_default();
     let raw_work = hint.work.as_deref().unwrap_or_default();
@@ -335,13 +341,26 @@ fn build_track_query(hint: &TonalityMetadataHint) -> TrackQuery {
     };
     let movement_text_norm = normalize_ascii_lower(mov_source);
 
-    let opus = extract_opus_and_no(&combined_raw);
-    let kv = extract_prefixed_num(&combined_raw, &["k.", "kv.", "kv", "k"]);
+    let mut opus = extract_opus_and_no(&combined_raw);
+    let mut kv = extract_prefixed_num(&combined_raw, &["k.", "kv.", "kv", "k"]);
     let bwv = extract_prefixed_num(&combined_raw, &["bwv"]);
     let deutsch = extract_prefixed_num(&combined_raw, &["d.", "d"]);
     let searle = extract_prefixed_num(&combined_raw, &["s.", "s"]);
+    let woo = extract_prefixed_num(&combined_raw, &["woo"]);
+    let lesure = extract_prefixed_num(&combined_raw, &["l.", "l"]);
     let symphony_num = extract_symphony_num(&full_text_norm);
     let movement_num = extract_movement_number(mov_source);
+
+    // Standard classical catalog aliases when Opus / Köchel numbers are omitted from tags
+    let is_beethoven = composer_tokens.iter().any(|t| t == "beethoven");
+    let is_mozart = composer_tokens.iter().any(|t| t == "mozart");
+
+    if opus.is_none() && is_beethoven {
+        opus = infer_beethoven_opus(&full_text_norm);
+    }
+    if kv.is_none() && is_mozart {
+        kv = infer_mozart_kv(&full_text_norm);
+    }
 
     TrackQuery {
         composer_tokens,
@@ -352,14 +371,178 @@ fn build_track_query(hint: &TonalityMetadataHint) -> TrackQuery {
         bwv,
         deutsch,
         searle,
+        woo,
+        lesure,
         symphony_num,
         movement_num,
     }
 }
 
+fn extract_numbered_form(norm: &str, form_keywords: &[&str]) -> Option<u32> {
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if form_keywords.contains(&tok) {
+            for &next in tokens.iter().skip(idx + 1).take(3) {
+                if matches!(next, "no" | "nr" | "num" | "number") {
+                    continue;
+                }
+                if let Ok(n) = next.parse::<u32>() {
+                    if (1..=40).contains(&n) {
+                        return Some(n);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    None
+}
+
+fn infer_beethoven_opus(norm: &str) -> Option<(u32, Option<u32>)> {
+    if norm.contains("quartet") || norm.contains("streichquartett") {
+        if norm.contains("harp") || norm.contains("harfen") {
+            return Some((74, None));
+        }
+        if norm.contains("serioso") {
+            return Some((95, None));
+        }
+        if let Some(n) = extract_numbered_form(norm, &["quartet", "streichquartett"]) {
+            return match n {
+                1 => Some((18, Some(1))),
+                2 => Some((18, Some(2))),
+                3 => Some((18, Some(3))),
+                4 => Some((18, Some(4))),
+                5 => Some((18, Some(5))),
+                6 => Some((18, Some(6))),
+                7 => Some((59, Some(1))),
+                8 => Some((59, Some(2))),
+                9 => Some((59, Some(3))),
+                10 => Some((74, None)),
+                11 => Some((95, None)),
+                12 => Some((127, None)),
+                13 => Some((130, None)),
+                14 => Some((131, None)),
+                15 => Some((132, None)),
+                16 => Some((135, None)),
+                _ => None,
+            };
+        }
+    }
+
+    if norm.contains("sonata") || norm.contains("klaviersonate") || norm.contains("sonate") {
+        // Avoid matching violin/cello sonatas against piano sonata opus numbers
+        if norm.contains("violin") || norm.contains("cello") || norm.contains("violoncello") {
+            return None;
+        }
+        if norm.contains("pathetique") {
+            return Some((13, None));
+        }
+        if norm.contains("moonlight") || norm.contains("mondschein") {
+            return Some((27, Some(2)));
+        }
+        if norm.contains("pastorale") && !norm.contains("symphony") {
+            return Some((28, None));
+        }
+        if norm.contains("tempest") || norm.contains("sturm") {
+            return Some((31, Some(2)));
+        }
+        if norm.contains("waldstein") {
+            return Some((53, None));
+        }
+        if norm.contains("appassionata") {
+            return Some((57, None));
+        }
+        if norm.contains("les adieux") || norm.contains("lebewohl") {
+            return Some((81, None));
+        }
+        if norm.contains("hammerklavier") {
+            return Some((106, None));
+        }
+        if let Some(n) = extract_numbered_form(norm, &["sonata", "klaviersonate", "sonate"]) {
+            return match n {
+                1 => Some((2, Some(1))),
+                2 => Some((2, Some(2))),
+                3 => Some((2, Some(3))),
+                4 => Some((7, None)),
+                5 => Some((10, Some(1))),
+                6 => Some((10, Some(2))),
+                7 => Some((10, Some(3))),
+                8 => Some((13, None)),
+                9 => Some((14, Some(1))),
+                10 => Some((14, Some(2))),
+                11 => Some((22, None)),
+                12 => Some((26, None)),
+                13 => Some((27, Some(1))),
+                14 => Some((27, Some(2))),
+                15 => Some((28, None)),
+                16 => Some((31, Some(1))),
+                17 => Some((31, Some(2))),
+                18 => Some((31, Some(3))),
+                19 => Some((49, Some(1))),
+                20 => Some((49, Some(2))),
+                21 => Some((53, None)),
+                22 => Some((54, None)),
+                23 => Some((57, None)),
+                24 => Some((78, None)),
+                25 => Some((79, None)),
+                26 => Some((81, None)),
+                27 => Some((90, None)),
+                28 => Some((101, None)),
+                29 => Some((106, None)),
+                30 => Some((109, None)),
+                31 => Some((110, None)),
+                32 => Some((111, None)),
+                _ => None,
+            };
+        }
+    }
+
+    None
+}
+
+fn infer_mozart_kv(norm: &str) -> Option<u32> {
+    if !(norm.contains("sonata") || norm.contains("klaviersonate") || norm.contains("sonate")) {
+        return None;
+    }
+    if norm.contains("violin") || norm.contains("cello") || norm.contains("duo") {
+        return None;
+    }
+    if norm.contains("alla turca") || norm.contains("turkish march") {
+        return Some(331);
+    }
+    if norm.contains("facile") || norm.contains("semplice") {
+        return Some(545);
+    }
+    if let Some(n) = extract_numbered_form(norm, &["sonata", "klaviersonate", "sonate"]) {
+        return match n {
+            1 => Some(279),
+            2 => Some(280),
+            3 => Some(281),
+            4 => Some(282),
+            5 => Some(283),
+            6 => Some(284),
+            7 => Some(309),
+            8 => Some(310),
+            9 => Some(311),
+            10 => Some(330),
+            11 => Some(331),
+            12 => Some(332),
+            13 => Some(333),
+            14 => Some(457),
+            15 => Some(533),
+            16 => Some(545),
+            17 => Some(570),
+            18 => Some(576),
+            _ => None,
+        };
+    }
+    None
+}
+
 fn extract_opus_and_no(raw: &str) -> Option<(u32, Option<u32>)> {
     let lower = deunicode(raw).to_lowercase();
     let bytes = lower.as_bytes();
+    let mut fallback: Option<(u32, Option<u32>)> = None;
     let mut i = 0usize;
     while i + 2 < bytes.len() {
         let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
@@ -378,17 +561,22 @@ fn extract_opus_and_no(raw: &str) -> Option<(u32, Option<u32>)> {
                 }
                 if j > num_start {
                     if let Ok(op_num) = lower[num_start..j].parse::<u32>() {
-                        // Look closely ahead (within 12 chars) for `no. M` / `no M` / `/ M` / `- M`
+                        // Look closely ahead (within 14 chars) for `no. M` / `no M` / `/ M`
                         let tail = &lower[j..(j + 14).min(lower.len())];
                         let sub_no = extract_sub_number(tail);
-                        return Some((op_num, sub_no));
+                        if sub_no.is_some() {
+                            return Some((op_num, sub_no));
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((op_num, None));
+                        }
                     }
                 }
             }
         }
         i += 1;
     }
-    None
+    fallback
 }
 
 fn extract_sub_number(tail: &str) -> Option<u32> {
@@ -581,11 +769,16 @@ pub fn match_when_in_rome_path(paths: &[String], hint: &TonalityMetadataHint) ->
             }
         }
 
-        // 3b. Opus + optional No. (`Op018_No1`, `Op002_No1`, `Op20_No1`, `Op.96`, etc.)
+        // 3b. Opus + optional No. (`Op018_No1`, `Op002_No1`, `Op20_No1`, `Op.96`, `Preludes,_Op.28/20`, `Op12_No1`)
+        let mut opus_collection_sub_matched = false;
         if !work_matched {
             if let Some((q_op, q_no)) = query.opus {
                 if let Some((p_op, p_no)) = extract_opus_and_no(&path_combined_raw) {
                     if p_op == q_op {
+                        let mov_leading_num = mov_seg
+                            .split_whitespace()
+                            .next()
+                            .and_then(|t| t.parse::<u32>().ok());
                         match (q_no, p_no) {
                             (Some(a), Some(b)) if a == b => {
                                 score += 85;
@@ -596,7 +789,12 @@ pub fn match_when_in_rome_path(paths: &[String], hint: &TonalityMetadataHint) ->
                                 score += 75;
                                 work_matched = true;
                             }
-                            // Lieder / cycle set (e.g., Op. 96 with song subfolder)
+                            // Collection folder with Opus only (`Preludes,_Op.28/20`, `Kinderszenen,_Op.15/7`, `6_Songs,_Op.3/3_...`)
+                            (Some(a), None) if mov_leading_num == Some(a) => {
+                                score += 85;
+                                work_matched = true;
+                                opus_collection_sub_matched = true;
+                            }
                             (None, Some(_)) | (Some(_), None) => {
                                 score += 45;
                                 work_matched = true;
@@ -619,28 +817,58 @@ pub fn match_when_in_rome_path(paths: &[String], hint: &TonalityMetadataHint) ->
             }
         }
 
-        // 3d. Bach WTC Book I (`BWV 846..869` -> `The_Well-Tempered_Clavier_I/01..24`)
-        if !work_matched && corpus_surname == "bach" && set_seg.contains("well tempered clavier i") {
+        // 3d. Bach WTC Book I (`BWV 846..869`) and Book II (`BWV 870..893`)
+        if !work_matched && corpus_surname == "bach" && set_seg.contains("well tempered clavier") {
+            let is_book_2 = set_seg.ends_with(" ii") || set_seg.contains("clavier ii");
+            let is_book_1 = !is_book_2 && set_seg.contains("clavier i");
+            let mov_wtc_num = mov_seg
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.parse::<u32>().ok());
             if let Some(bwv) = query.bwv {
-                if (846..=869).contains(&bwv) {
-                    let expected_wtc_num = bwv - 845;
-                    if let Ok(path_num) = mov_seg.parse::<u32>() {
-                        if path_num == expected_wtc_num {
-                            score += 95;
-                            work_matched = true;
-                        } else {
-                            continue;
-                        }
+                let expected = if is_book_1 && (846..=869).contains(&bwv) {
+                    Some(bwv - 845)
+                } else if is_book_2 && (870..=893).contains(&bwv) {
+                    Some(bwv - 869)
+                } else {
+                    None
+                };
+                if let (Some(exp), Some(path_num)) = (expected, mov_wtc_num) {
+                    if path_num == exp {
+                        score += 95;
+                        work_matched = true;
+                    } else {
+                        continue;
                     }
                 }
             }
         }
 
-        // 3e. Liszt Searle numbers (`S160`)
+        // 3e. Liszt Searle numbers (`S160`), Beethoven WoO (`WoO_80`), Debussy Lesure (`L.75`)
         if !work_matched {
             if let Some(s_num) = query.searle {
                 if let Some(path_s) = extract_prefixed_num(&path_combined_raw, &["s.", "s"]) {
                     if path_s == s_num {
+                        score += 75;
+                        work_matched = true;
+                    }
+                }
+            }
+        }
+        if !work_matched {
+            if let Some(woo_num) = query.woo {
+                if let Some(path_woo) = extract_prefixed_num(&path_combined_raw, &["woo"]) {
+                    if path_woo == woo_num {
+                        score += 95;
+                        work_matched = true;
+                    }
+                }
+            }
+        }
+        if !work_matched && corpus_surname == "debussy" {
+            if let Some(l_num) = query.lesure {
+                if let Some(path_l) = extract_prefixed_num(&path_combined_raw, &["l.", "l"]) {
+                    if path_l == l_num {
                         score += 75;
                         work_matched = true;
                     }
@@ -660,7 +888,7 @@ pub fn match_when_in_rome_path(paths: &[String], hint: &TonalityMetadataHint) ->
             }
         }
 
-        // 3g. Distinctive title token overlap (Lieder / Kinderszenen / Seasons)
+        // 3g. Distinctive title token overlap (Lieder / Kinderszenen / Seasons / Clair de Lune)
         if !work_matched && !mov_seg.is_empty() && !mov_seg.chars().all(|c| c.is_ascii_digit()) {
             let mov_words: Vec<&str> = mov_seg
                 .split_whitespace()
@@ -671,7 +899,7 @@ pub fn match_when_in_rome_path(paths: &[String], hint: &TonalityMetadataHint) ->
                     .iter()
                     .filter(|w| query.full_text_norm.contains(*w))
                     .count();
-                if matched_words >= 2 || (mov_words.len() == 1 && matched_words == 1 && mov_words[0].len() >= 6) {
+                if matched_words >= 2 || (mov_words.len() == 1 && matched_words == 1 && mov_words[0].len() >= 5) {
                     score += 65 + (matched_words as i32 * 5);
                     work_matched = true;
                 }
@@ -685,39 +913,56 @@ pub fn match_when_in_rome_path(paths: &[String], hint: &TonalityMetadataHint) ->
         // 4. Movement number verification when corpus path ends in a numeric movement folder (`1`, `2`, `3`, `4`)
         if !mov_seg.is_empty() && mov_seg.chars().all(|c| c.is_ascii_digit()) {
             let corpus_mov_num = mov_seg.parse::<u32>().ok();
-            // Skip movement check if already matched by Bach WTC BWV number (01..24)
+            // Skip movement check if already matched by Bach WTC BWV number (01..24) or Opus collection sub-number
             let is_bach_wtc = corpus_surname == "bach" && set_seg.contains("well tempered clavier");
             if !is_bach_wtc {
-                match (query.movement_num, corpus_mov_num) {
-                    (Some(q_m), Some(c_m)) if q_m == c_m => {
-                        score += 30;
+                if opus_collection_sub_matched {
+                    score += 30;
+                } else {
+                    match (query.movement_num, corpus_mov_num) {
+                        (Some(q_m), Some(c_m)) if q_m == c_m => {
+                            score += 30;
+                        }
+                        // Mismatched or unknown movement on a multi-movement corpus work -> reject!
+                        _ => continue,
                     }
-                    // Mismatched or unknown movement on a multi-movement corpus work -> reject!
-                    _ => continue,
                 }
             }
         } else if !mov_seg.is_empty() {
-            // Named movement/song folder (e.g. `01_Das_Wandern`): check song title or leading track number
-            let first_num = mov_seg
-                .split_whitespace()
-                .next()
-                .and_then(|t| t.parse::<u32>().ok());
-            let song_words: Vec<&str> = mov_seg
-                .split_whitespace()
-                .filter(|w| w.len() >= 4 && !w.chars().all(|c| c.is_ascii_digit()))
-                .collect();
-            let title_hit = song_words
-                .iter()
-                .any(|w| query.movement_text_norm.contains(*w) || query.full_text_norm.contains(*w));
-            let num_hit = first_num.is_some() && first_num == query.movement_num;
+            // Skip song/movement word check if already matched exactly by Opus+No in parts[4] (e.g., Grieg `Op12_No1`),
+            // Beethoven `WoO_80`, or Bach WTC Book II `16_fugue`
+            let is_exact_piece_folder = (corpus_surname == "bach"
+                && set_seg.contains("well tempered clavier"))
+                || extract_opus_and_no(parts.get(4).copied().unwrap_or("")).is_some()
+                || extract_prefixed_num(parts.get(4).copied().unwrap_or(""), &["woo"]).is_some();
 
-            if title_hit {
-                score += 30;
-            } else if num_hit {
+            if is_exact_piece_folder {
                 score += 20;
-            } else if !song_words.is_empty() {
-                // Song title clearly differs from requested track inside a cycle (e.g., Die schöne Müllerin)
-                continue;
+            } else {
+                // Named movement/song folder (e.g. `01_Das_Wandern`): check song title or leading track number
+                let first_num = mov_seg
+                    .split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse::<u32>().ok());
+                let song_words: Vec<&str> = mov_seg
+                    .split_whitespace()
+                    .filter(|w| w.len() >= 4 && !w.chars().all(|c| c.is_ascii_digit()))
+                    .collect();
+                let title_hit = song_words
+                    .iter()
+                    .any(|w| query.movement_text_norm.contains(*w) || query.full_text_norm.contains(*w));
+                let num_hit = first_num.is_some()
+                    && (first_num == query.movement_num
+                        || (opus_collection_sub_matched && first_num == query.opus.and_then(|(_, n)| n)));
+
+                if title_hit {
+                    score += 30;
+                } else if num_hit {
+                    score += 20;
+                } else if !song_words.is_empty() {
+                    // Song title clearly differs from requested track inside a cycle (e.g., Die schöne Müllerin)
+                    continue;
+                }
             }
         }
 
@@ -774,10 +1019,17 @@ mod tests {
         vec![
             "Corpus/Piano_Sonatas/Mozart,_Wolfgang_Amadeus/K545/1/analysis.txt".into(),
             "Corpus/Piano_Sonatas/Mozart,_Wolfgang_Amadeus/K545/2/analysis.txt".into(),
+            "Corpus/Piano_Sonatas/Beethoven,_Ludwig_van/Op013(Pathetique)/1/analysis.txt".into(),
+            "Corpus/Piano_Sonatas/Beethoven,_Ludwig_van/Op027_No2(Moonlight)/1/analysis.txt".into(),
             "Corpus/Quartets/Beethoven,_Ludwig_van/Op018_No1/1/analysis.txt".into(),
             "Corpus/Quartets/Beethoven,_Ludwig_van/Op018_No1/2/analysis.txt".into(),
             "Corpus/Piano_Sonatas/Beethoven,_Ludwig_van/Op002_No1/1/analysis.txt".into(),
+            "Corpus/Variations_and_Grounds/Beethoven,_Ludwig_van/_/WoO_80/analysis.txt".into(),
             "Corpus/Keyboard_Other/Bach,_Johann_Sebastian/The_Well-Tempered_Clavier_I/01/analysis.txt".into(),
+            "Corpus/Keyboard_Other/Bach,_Johann_Sebastian/The_Well-Tempered_Clavier_II/16_fugue/analysis.txt".into(),
+            "Corpus/Keyboard_Other/Chopin,_Frédéric/Preludes,_Op.28/20/analysis.txt".into(),
+            "Corpus/Keyboard_Other/Grieg,_Edvard/Lyric_Pieces/Op12_No1/analysis.txt".into(),
+            "Corpus/Keyboard_Other/Debussy,_Claude/Suite_Bergamasque,_L.75/3_Clair/analysis.txt".into(),
             "Corpus/Orchestral/Haydn,_Franz_Joseph/Symphony_104/1/analysis.txt".into(),
             "Corpus/OpenScore-LiederCorpus/Schubert,_Franz/Die_schöne_Müllerin,_D.795/01_Das_Wandern/analysis.txt".into(),
             "Corpus/OpenScore-LiederCorpus/Schubert,_Franz/Die_schöne_Müllerin,_D.795/02_Wohin/analysis.txt".into(),
@@ -798,6 +1050,18 @@ mod tests {
         assert_eq!(
             match_when_in_rome_path(&corpus, &k545).as_deref(),
             Some("Corpus/Piano_Sonatas/Mozart,_Wolfgang_Amadeus/K545/1/analysis.txt")
+        );
+
+        // Mozart Piano Sonata No. 16 WITHOUT K. number should also match via standard alias!
+        let sonata16_no_k = TonalityMetadataHint {
+            composer: Some("Wolfgang Amadeus Mozart".into()),
+            work: Some("Piano Sonata No. 16 in C major".into()),
+            movement: Some("II. Andante".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_when_in_rome_path(&corpus, &sonata16_no_k).as_deref(),
+            Some("Corpus/Piano_Sonatas/Mozart,_Wolfgang_Amadeus/K545/2/analysis.txt")
         );
 
         // Mozart K. 525 (Eine kleine Nachtmusik) is NOT in sample corpus -> must return None!
@@ -848,6 +1112,93 @@ mod tests {
         assert_eq!(
             match_when_in_rome_path(&corpus, &schubert).as_deref(),
             Some("Corpus/OpenScore-LiederCorpus/Schubert,_Franz/Die_schöne_Müllerin,_D.795/02_Wohin/analysis.txt")
+        );
+    }
+
+    #[test]
+    fn matches_nicknames_collections_wtc2_grieg_debussy_and_woo() {
+        let corpus = sample_corpus();
+
+        // Beethoven Moonlight without Opus number
+        let moonlight = TonalityMetadataHint {
+            composer: Some("Ludwig van Beethoven".into()),
+            title: Some("Piano Sonata No. 14 in C-sharp minor 'Moonlight' – I. Adagio sostenuto".into()),
+            movement: Some("I. Adagio sostenuto".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_when_in_rome_path(&corpus, &moonlight).as_deref(),
+            Some("Corpus/Piano_Sonatas/Beethoven,_Ludwig_van/Op027_No2(Moonlight)/1/analysis.txt")
+        );
+
+        // Beethoven Pathétique without Opus number
+        let pathetique = TonalityMetadataHint {
+            composer: Some("Ludwig van Beethoven".into()),
+            work: Some("Piano Sonata No. 8 in C minor (Pathétique)".into()),
+            movement: Some("1. Grave – Allegro di molto e con brio".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_when_in_rome_path(&corpus, &pathetique).as_deref(),
+            Some("Corpus/Piano_Sonatas/Beethoven,_Ludwig_van/Op013(Pathetique)/1/analysis.txt")
+        );
+
+        // Chopin Prelude Op. 28 No. 20 (collection subfolder)
+        let chopin = TonalityMetadataHint {
+            composer: Some("Frédéric Chopin".into()),
+            title: Some("Prelude in C minor, Op. 28, No. 20".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_when_in_rome_path(&corpus, &chopin).as_deref(),
+            Some("Corpus/Keyboard_Other/Chopin,_Frédéric/Preludes,_Op.28/20/analysis.txt")
+        );
+
+        // Grieg Lyric Pieces Op. 12 No. 1 (Opus in subfolder)
+        let grieg = TonalityMetadataHint {
+            composer: Some("Edvard Grieg".into()),
+            work: Some("Lyric Pieces, Op. 12".into()),
+            title: Some("Arietta, Op. 12 No. 1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_when_in_rome_path(&corpus, &grieg).as_deref(),
+            Some("Corpus/Keyboard_Other/Grieg,_Edvard/Lyric_Pieces/Op12_No1/analysis.txt")
+        );
+
+        // Bach WTC Book II BWV 885
+        let wtc2 = TonalityMetadataHint {
+            composer: Some("Johann Sebastian Bach".into()),
+            title: Some("Well-Tempered Clavier Book II: Fugue in G minor, BWV 885".into()),
+            catalog: Some("BWV 885".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_when_in_rome_path(&corpus, &wtc2).as_deref(),
+            Some("Corpus/Keyboard_Other/Bach,_Johann_Sebastian/The_Well-Tempered_Clavier_II/16_fugue/analysis.txt")
+        );
+
+        // Debussy Clair de Lune
+        let debussy = TonalityMetadataHint {
+            composer: Some("Claude Debussy".into()),
+            work: Some("Suite bergamasque, L. 75".into()),
+            movement: Some("III. Clair de lune".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_when_in_rome_path(&corpus, &debussy).as_deref(),
+            Some("Corpus/Keyboard_Other/Debussy,_Claude/Suite_Bergamasque,_L.75/3_Clair/analysis.txt")
+        );
+
+        // Beethoven WoO 80
+        let woo80 = TonalityMetadataHint {
+            composer: Some("Ludwig van Beethoven".into()),
+            title: Some("32 Variations in C minor, WoO 80".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            match_when_in_rome_path(&corpus, &woo80).as_deref(),
+            Some("Corpus/Variations_and_Grounds/Beethoven,_Ludwig_van/_/WoO_80/analysis.txt")
         );
     }
 }
