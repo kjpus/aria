@@ -653,6 +653,10 @@ impl PlaybackService {
     pub async fn shuffle_queue(&self) -> PlaybackSnapshot {
         {
             let mut backend = self.backend.lock().expect("playback backend poisoned");
+            #[cfg(target_os = "android")]
+            {
+                backend.prewarming_track_id = None;
+            }
             if let Some(stale) = backend.prewarmed.take() {
                 std::thread::spawn(move || drop(stale));
             }
@@ -660,13 +664,18 @@ impl PlaybackService {
                 .current_queue_index
                 .map_or(0, |index| index.saturating_add(1));
             if start_index < backend.queue.len() {
-                backend.queue[start_index..].shuffle(&mut thread_rng());
+                shuffle_remaining_slice(&mut backend.queue[start_index..]);
             }
         }
 
-        let mut state = self.state.write().await;
-        self.refresh_state(&mut state);
-        state.clone()
+        let snapshot = {
+            let mut state = self.state.write().await;
+            self.refresh_state(&mut state);
+            state.clone()
+        };
+        #[cfg(target_os = "android")]
+        exclusive_android::refresh_playback_service();
+        snapshot
     }
 
     pub async fn restore_queue_order(&self) -> PlaybackSnapshot {
@@ -699,15 +708,24 @@ impl PlaybackService {
                 if restored_tail.len() == backend.queue.len() - start_index {
                     backend.queue[start_index..].clone_from_slice(&restored_tail);
                 }
+                #[cfg(target_os = "android")]
+                {
+                    backend.prewarming_track_id = None;
+                }
                 if let Some(stale) = backend.prewarmed.take() {
                     std::thread::spawn(move || drop(stale));
                 }
             }
         }
 
-        let mut state = self.state.write().await;
-        self.refresh_state(&mut state);
-        state.clone()
+        let snapshot = {
+            let mut state = self.state.write().await;
+            self.refresh_state(&mut state);
+            state.clone()
+        };
+        #[cfg(target_os = "android")]
+        exclusive_android::refresh_playback_service();
+        snapshot
     }
 
     pub fn update_queue_track_path(&self, track_id: &str, new_path: String) {
@@ -1684,6 +1702,47 @@ fn advance_queue_after_finish(backend: &mut PlaybackBackend) -> Option<PlayTrack
         .and_then(|index| (index + 1 < backend.queue.len()).then_some(index + 1))?;
     backend.current_queue_index = Some(next_index);
     backend.queue.get(next_index).cloned()
+}
+
+fn shuffle_remaining_slice(slice: &mut [PlayTrackRequest]) {
+    if slice.len() < 2 {
+        return;
+    }
+
+    let first_id = slice[0].queue_item.id.as_str();
+    let has_distinct_ids = slice
+        .iter()
+        .skip(1)
+        .any(|item| item.queue_item.id != first_id);
+
+    let mut rng = thread_rng();
+    if !has_distinct_ids {
+        slice.shuffle(&mut rng);
+        return;
+    }
+
+    let original_ids: Vec<String> = slice
+        .iter()
+        .map(|item| item.queue_item.id.clone())
+        .collect();
+
+    for _ in 0..8 {
+        slice.shuffle(&mut rng);
+        if slice
+            .iter()
+            .zip(original_ids.iter())
+            .any(|(item, original)| item.queue_item.id != *original)
+        {
+            return;
+        }
+    }
+
+    if let Some(swap_idx) = slice
+        .iter()
+        .position(|item| item.queue_item.id != slice[0].queue_item.id)
+    {
+        slice.swap(0, swap_idx);
+    }
 }
 
 fn playback_finished(active: &ActivePlayback) -> bool {
@@ -2778,6 +2837,107 @@ mod tests {
         let ids: Vec<&str> = snapshot.queue.iter().map(|q| q.id.as_str()).collect();
         // Prefix [t3, t1] stays intact; remaining tracks [t2, t4] restored in original order without duplicates
         assert_eq!(ids, vec!["t3", "t1", "t2", "t4"]);
+    }
+
+    #[tokio::test]
+    async fn test_shuffle_queue_shuffles_only_remaining_tracks_and_changes_order() {
+        let service = PlaybackService::new();
+        let make_req = |id: &str| PlayTrackRequest {
+            path: format!("/tmp/{id}.flac"),
+            queue_item: aria_domain::QueueItem {
+                id: id.into(),
+                title: id.into(),
+                subtitle: String::new(),
+                duration_ms: 1_000,
+            },
+        };
+        let initial = vec![
+            make_req("t1"),
+            make_req("t2"),
+            make_req("t3"),
+            make_req("t4"),
+            make_req("t5"),
+        ];
+        {
+            let mut backend = service.backend.lock().unwrap();
+            backend.ordered_queue = initial.clone();
+            backend.queue = initial;
+            backend.current_queue_index = Some(1);
+            #[cfg(target_os = "android")]
+            {
+                backend.prewarming_track_id = Some("t3".into());
+            }
+        }
+
+        let first = service.shuffle_queue().await;
+        let first_ids: Vec<&str> = first.queue.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(first.current_queue_index, Some(1));
+        assert_eq!(&first_ids[..2], &["t1", "t2"]);
+        assert_ne!(&first_ids[2..], &["t3", "t4", "t5"]);
+        let mut sorted_first_tail = first_ids[2..].to_vec();
+        sorted_first_tail.sort();
+        assert_eq!(sorted_first_tail, vec!["t3", "t4", "t5"]);
+        #[cfg(target_os = "android")]
+        assert_eq!(service.backend.lock().unwrap().prewarming_track_id, None);
+
+        // Repeated shuffles keep shuffling remaining tracks rather than reverting
+        let second = service.shuffle_queue().await;
+        let second_ids: Vec<&str> = second.queue.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(second.current_queue_index, Some(1));
+        assert_eq!(&second_ids[..2], &["t1", "t2"]);
+        assert_ne!(&second_ids[2..], &first_ids[2..]);
+        let mut sorted_second_tail = second_ids[2..].to_vec();
+        sorted_second_tail.sort();
+        assert_eq!(sorted_second_tail, vec!["t3", "t4", "t5"]);
+    }
+
+    #[tokio::test]
+    async fn test_shuffle_queue_handles_two_remaining_last_track_and_duplicates() {
+        let service = PlaybackService::new();
+        let make_req = |id: &str| PlayTrackRequest {
+            path: format!("/tmp/{id}.flac"),
+            queue_item: aria_domain::QueueItem {
+                id: id.into(),
+                title: id.into(),
+                subtitle: String::new(),
+                duration_ms: 1_000,
+            },
+        };
+
+        // Two distinct remaining tracks always swap order
+        {
+            let mut backend = service.backend.lock().unwrap();
+            backend.queue = vec![make_req("t1"), make_req("t2"), make_req("t3")];
+            backend.ordered_queue = backend.queue.clone();
+            backend.current_queue_index = Some(0);
+        }
+        let after_first = service.shuffle_queue().await;
+        let ids_first: Vec<&str> = after_first.queue.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids_first, vec!["t1", "t3", "t2"]);
+
+        let after_second = service.shuffle_queue().await;
+        let ids_second: Vec<&str> = after_second.queue.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids_second, vec!["t1", "t2", "t3"]);
+
+        // Playing the last track leaves queue intact
+        {
+            let mut backend = service.backend.lock().unwrap();
+            backend.current_queue_index = Some(2);
+        }
+        let at_end = service.shuffle_queue().await;
+        let ids_end: Vec<&str> = at_end.queue.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids_end, vec!["t1", "t2", "t3"]);
+
+        // Identical remaining track IDs complete without looping
+        {
+            let mut backend = service.backend.lock().unwrap();
+            backend.queue = vec![make_req("t1"), make_req("dup"), make_req("dup")];
+            backend.ordered_queue = backend.queue.clone();
+            backend.current_queue_index = Some(0);
+        }
+        let dup_result = service.shuffle_queue().await;
+        let ids_dup: Vec<&str> = dup_result.queue.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids_dup, vec!["t1", "dup", "dup"]);
     }
 
     #[test]

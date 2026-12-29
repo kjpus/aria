@@ -1609,6 +1609,7 @@ impl AppCore {
         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
             snapshot.clone(),
         )));
+        self.spawn_sliding_window_prefetch();
         snapshot
     }
 
@@ -1617,6 +1618,7 @@ impl AppCore {
         self.emit(AppEvent::Playback(PlaybackEvent::SnapshotChanged(
             snapshot.clone(),
         )));
+        self.spawn_sliding_window_prefetch();
         snapshot
     }
 

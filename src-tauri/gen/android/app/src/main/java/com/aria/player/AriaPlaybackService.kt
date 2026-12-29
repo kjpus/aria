@@ -57,8 +57,6 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         private const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
         private const val EXTRA_CONTENT_STYLE_SUPPORTED = "android.media.browse.CONTENT_STYLE_SUPPORTED"
         private const val ANDROID_AUTO_PACKAGE = "com.google.android.projection.gearhead"
-        private const val CUSTOM_ACTION_SHUFFLE = "com.aria.player.custom.SHUFFLE_QUEUE"
-        private const val CUSTOM_ACTION_RESTORE_ORDER = "com.aria.player.custom.RESTORE_ORDER"
         private const val ACTION_MEDIA_RANDOM_100 = "action:random_100"
         private const val RANDOM_TRACK_COUNT = 100
 
@@ -340,7 +338,6 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
     private var currentArtworkPath: String? = null
     private var currentCachedArtBitmap: Bitmap? = null
     private var isPlaying: Boolean = false
-    private var isQueueShuffled: Boolean = false
     private var hasEnteredForeground: Boolean = false
     private var noisyReceiverRegistered = false
     private var audioDeviceCallback: AudioDeviceCallback? = null
@@ -684,8 +681,8 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                             items.add(
                                 createPlayableActionItem(
                                     id = "action:shuffle_queue",
-                                    title = "Shuffle Queue",
-                                    subtitle = "Shuffle upcoming tracks (${queueTracks.size} in queue)",
+                                    title = AutoShuffleActions.SHUFFLE_REMAINING_LABEL,
+                                    subtitle = "Shuffle remaining tracks (${queueTracks.size} in queue)",
                                     iconResId = R.drawable.ic_auto_shuffle
                                 )
                             )
@@ -961,15 +958,12 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 }
 
                 override fun onSetShuffleMode(shuffleMode: Int) {
-                    val enableShuffle = shuffleMode != PlaybackStateCompat.SHUFFLE_MODE_NONE
-                    triggerSetShuffle(enableShuffle)
+                    triggerQueueOrderCommand(AutoShuffleActions.resolveShuffleMode(shuffleMode))
                 }
 
                 override fun onCustomAction(action: String?, extras: Bundle?) {
-                    when (action) {
-                        CUSTOM_ACTION_SHUFFLE -> triggerSetShuffle(true)
-                        CUSTOM_ACTION_RESTORE_ORDER -> triggerSetShuffle(false)
-                    }
+                    val command = AutoShuffleActions.resolveCustomAction(action) ?: return
+                    triggerQueueOrderCommand(command)
                 }
 
                 override fun onMediaButtonEvent(mediaButtonEvent: Intent?): Boolean {
@@ -986,6 +980,7 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             session.setSessionActivity(sessionActivityPendingIntent)
+            session.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE)
             session.isActive = true
             mediaSession = session
         } catch (e: Exception) {
@@ -993,29 +988,25 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
         }
     }
 
-    private fun triggerSetShuffle(enableShuffle: Boolean) {
-        Log.i(TAG, "triggerSetShuffle: enableShuffle=$enableShuffle")
+    private fun triggerQueueOrderCommand(command: AutoShuffleActions.QueueOrderCommand) {
+        Log.i(TAG, "triggerQueueOrderCommand: command=$command")
         backgroundExecutor.execute {
             try {
                 nativeAutoEnsureAppCore(applicationContext)
-                if (enableShuffle) {
-                    nativeAutoShuffleQueue()
-                } else {
-                    nativeAutoRestoreQueueOrder()
+                when (command) {
+                    AutoShuffleActions.QueueOrderCommand.SHUFFLE_REMAINING -> {
+                        nativeAutoShuffleQueue()
+                    }
+                    AutoShuffleActions.QueueOrderCommand.RESTORE_ORDER -> {
+                        nativeAutoRestoreQueueOrder()
+                    }
                 }
-                isQueueShuffled = enableShuffle
                 mainHandler.post {
-                    mediaSession?.setShuffleMode(
-                        if (enableShuffle) {
-                            PlaybackStateCompat.SHUFFLE_MODE_ALL
-                        } else {
-                            PlaybackStateCompat.SHUFFLE_MODE_NONE
-                        }
-                    )
+                    mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE)
                 }
                 syncWithNowPlaying()
             } catch (e: Throwable) {
-                Log.e(TAG, "triggerSetShuffle failed", e)
+                Log.e(TAG, "triggerQueueOrderCommand failed for $command", e)
             }
         }
     }
@@ -1029,53 +1020,33 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                 nativeAutoEnsureAppCore(applicationContext)
                 if (mediaId == ACTION_MEDIA_RANDOM_100) {
                     nativeAutoPlayRandomTracks(RANDOM_TRACK_COUNT)
-                    isQueueShuffled = false
-                    mainHandler.post {
-                        mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE)
-                    }
                     syncWithNowPlaying()
                 } else if (mediaId == "action:shuffle_queue") {
                     nativeAutoShuffleQueue()
-                    isQueueShuffled = true
-                    mainHandler.post {
-                        mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_ALL)
-                    }
                     syncWithNowPlaying()
                 } else if (mediaId.startsWith("action:shuffle_playlist:")) {
                     val playlistId = mediaId.removePrefix("action:shuffle_playlist:")
                     nativeAutoShufflePlaylist(playlistId)
-                    isQueueShuffled = true
-                    mainHandler.post {
-                        mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_ALL)
-                    }
                     syncWithNowPlaying()
                 } else if (mediaId.startsWith("queue:")) {
                     val idx = mediaId.removePrefix("queue:").toIntOrNull() ?: 0
                     nativeAutoPlayQueueIndex(idx)
                 } else if (mediaId.startsWith("album:")) {
                     val albumId = mediaId.removePrefix("album:")
-                    isQueueShuffled = false
-                    mainHandler.post { mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE) }
                     nativeAutoPlayAlbum(albumId)
                 } else if (mediaId.startsWith("playlist:")) {
                     val playlistId = mediaId.removePrefix("playlist:")
-                    isQueueShuffled = false
-                    mainHandler.post { mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE) }
                     nativeAutoPlayPlaylist(playlistId)
                 } else if (mediaId.startsWith("track:")) {
                     if (mediaId.contains(":album:")) {
                         val parts = mediaId.split(":album:")
                         val trackId = parts[0].removePrefix("track:")
                         val albumId = parts.getOrNull(1)
-                        isQueueShuffled = false
-                        mainHandler.post { mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE) }
                         nativeAutoPlayTrack(trackId, albumId)
                     } else if (mediaId.contains(":playlist:")) {
                         val parts = mediaId.split(":playlist:")
                         val trackId = parts[0].removePrefix("track:")
                         val playlistId = parts.getOrNull(1)
-                        isQueueShuffled = false
-                        mainHandler.post { mediaSession?.setShuffleMode(PlaybackStateCompat.SHUFFLE_MODE_NONE) }
                         if (!playlistId.isNullOrBlank()) {
                             nativeAutoPlayPlaylistTrack(playlistId, trackId)
                         } else {
@@ -1599,16 +1570,10 @@ class AriaPlaybackService : MediaBrowserServiceCompat() {
                             PlaybackStateCompat.ACTION_PREPARE_FROM_SEARCH
                     )
                     .addCustomAction(
-                        if (isQueueShuffled) {
+                        AutoShuffleActions.nowPlayingShuffleAction().let { spec ->
                             PlaybackStateCompat.CustomAction.Builder(
-                                CUSTOM_ACTION_RESTORE_ORDER,
-                                "Restore Order",
-                                R.drawable.ic_auto_shuffle_on
-                            ).build()
-                        } else {
-                            PlaybackStateCompat.CustomAction.Builder(
-                                CUSTOM_ACTION_SHUFFLE,
-                                "Shuffle Queue",
+                                spec.action,
+                                spec.label,
                                 R.drawable.ic_auto_shuffle
                             ).build()
                         }

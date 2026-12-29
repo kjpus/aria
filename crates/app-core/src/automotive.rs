@@ -1272,9 +1272,9 @@ impl AppCore {
         let current = snapshot.current_track?;
         let is_playing = snapshot.status == aria_domain::PlaybackStatus::Playing;
         let active_queue_index = snapshot
-            .queue
-            .iter()
-            .position(|q| q.id == current.id);
+            .current_queue_index
+            .filter(|&idx| idx < snapshot.queue.len())
+            .or_else(|| snapshot.queue.iter().position(|q| q.id == current.id));
 
         let library = self.library.snapshot().await;
         let track_info = library.tracks.iter().find(|t| t.id == current.id);
