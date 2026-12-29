@@ -13,20 +13,20 @@ use aria_domain::{
     AiNotesSettingsUpdate, AppBootstrap, AppEvent, CatalogExportResult, CatalogExportSettings,
     CatalogRule, ContextLookupRequest, ContextNotesResponse, FieldExportRequest,
     FolderImportResult, LibraryEvent, LibraryFieldMapping, LibraryRootMode, LibraryRootUpdate,
-    LibrarySnapshot, OutputDeviceSnapshot, PlayTrackRequest, PlaybackEvent, PlaybackPreferences,
-    PlaybackSessionSnapshot, PlaybackSnapshot, PlaybackStatus, Playlist, PlaylistEvent,
-    PlaylistImportPreview, PlaylistSnapshot, PortableIndexProbe, PreviewTrack, RemoteBackendType,
-    RemoteEvent, RemotePlaylistTrack, RemoteSyncCompletedEvent, RemoteSyncProgressEvent,
-    RemoteSyncedItem, RemoteTarget, ScannedTrack, SettingsSnapshot, ThemePreference,
-    TonalityAnalysisMode, TonalitySnapshot, TrackTableSettings, TrackTagEditRequest,
-    UploadCompletedEvent, UploadFailedItem, UploadProgressEvent,
+    LibrarySnapshot, OutputDeviceSnapshot, PlayTrackRequest, PlaybackEvent, PlaybackPositionUpdate,
+    PlaybackPreferences, PlaybackSessionSnapshot, PlaybackSnapshot, PlaybackStatus, Playlist,
+    PlaylistEvent, PlaylistImportPreview, PlaylistSnapshot, PortableIndexProbe, PreviewTrack,
+    RemoteBackendType, RemoteEvent, RemotePlaylistTrack, RemoteSyncCompletedEvent,
+    RemoteSyncProgressEvent, RemoteSyncedItem, RemoteTarget, ScannedTrack, SettingsSnapshot,
+    ThemePreference, TonalityAnalysisMode, TonalitySnapshot, TrackTableSettings,
+    TrackTagEditRequest, UploadCompletedEvent, UploadFailedItem, UploadProgressEvent,
 };
 use aria_library::manifest::{
     album_id_for_track, build_album_manifest_with_path, derive_album_relative_path,
     derive_systematic_folder_name,
 };
 use aria_library::{LibraryError, LibraryService};
-use aria_playback::{PlaybackError, PlaybackService};
+use aria_playback::{PlaybackError, PlaybackPollResult, PlaybackService};
 #[cfg(target_os = "android")]
 pub use aria_playback::register_android_context;
 use aria_playlists::{PlaylistError, PlaylistService};
@@ -111,7 +111,7 @@ impl AppCore {
     pub fn new() -> Result<Self, AppCoreError> {
         let database = AppDatabase::new_default()?;
         let persisted = database.load_state()?;
-        let (events, _) = broadcast::channel(512);
+        let (events, _) = broadcast::channel(64);
         let playback = PlaybackService::with_session(
             persisted.settings.playback.clone(),
             persisted.playback,
@@ -213,7 +213,7 @@ impl AppCore {
     }
 
     pub fn library_roots_now(&self) -> Vec<aria_domain::LibraryRoot> {
-        self.library.snapshot_now().roots
+        self.library.roots_now()
     }
 
     pub fn artwork_cache_dirs(&self) -> Vec<std::path::PathBuf> {
@@ -1827,25 +1827,21 @@ impl AppCore {
             return;
         }
 
-        let session = self.playback.persisted_session();
-        let current_req = session
-            .current_queue_index
-            .and_then(|idx| session.queue.get(idx))
-            .or_else(|| session.queue.first());
-
-        let Some(req) = current_req else {
+        let Some(req) = self.playback.current_track_request() else {
             self.tonality.cancel_and_clear(&self.events);
             return;
         };
 
         let track_id = req.queue_item.id.clone();
-        let library = self.library.snapshot_now();
-        let track_details = library.tracks.iter().find(|t| t.id == track_id);
+        let track_details = self.library.track_by_id_now(&track_id);
 
         let duration_ms = if req.queue_item.duration_ms > 0 {
             req.queue_item.duration_ms
         } else {
-            track_details.map(|t| t.audio.duration_ms).unwrap_or(0)
+            track_details
+                .as_ref()
+                .map(|t| t.audio.duration_ms)
+                .unwrap_or(0)
         };
 
         let audio_path = if !req.path.is_empty() && !req.path.starts_with("remote://") {
@@ -1854,11 +1850,13 @@ impl AppCore {
             Some(cached)
         } else {
             track_details
+                .as_ref()
                 .filter(|t| !t.path.starts_with("remote://"))
                 .map(|t| std::path::PathBuf::from(&t.path))
         };
 
         let hint = track_details
+            .as_ref()
             .map(build_metadata_hint_from_track)
             .unwrap_or_else(|| aria_domain::TonalityMetadataHint {
                 title: Some(req.queue_item.title.clone()),
@@ -1893,11 +1891,7 @@ impl AppCore {
 
                 // Trigger immediately if a restored session track is already loaded
                 if current_mode != TonalityAnalysisMode::None {
-                    let session = core.playback.persisted_session();
-                    if let Some(req) = session
-                        .current_queue_index
-                        .and_then(|idx| session.queue.get(idx))
-                    {
+                    if let Some(req) = core.playback.current_track_request() {
                         last_track_id = Some(req.queue_item.id.clone());
                         core.trigger_tonality_for_current_track(current_mode);
                     }
@@ -1914,8 +1908,12 @@ impl AppCore {
                         Ok(AppEvent::Playback(PlaybackEvent::SnapshotChanged(snapshot))) => {
                             let next_track_id = snapshot.current_track.as_ref().map(|t| t.id.clone());
                             let track_changed = next_track_id != last_track_id;
-                            let active_playing = snapshot.status == PlaybackStatus::Playing;
-                            if track_changed || (active_playing && current_mode != TonalityAnalysisMode::None) {
+                            let needs_retry_on_play = snapshot.status == PlaybackStatus::Playing
+                                && current_mode != TonalityAnalysisMode::None
+                                && next_track_id.as_deref().is_some_and(|id| {
+                                    !core.tonality.is_ready_or_active_for(id, current_mode)
+                                });
+                            if track_changed || needs_retry_on_play {
                                 last_track_id = next_track_id;
                                 core.trigger_tonality_for_current_track(current_mode);
                             }
@@ -2021,7 +2019,7 @@ impl AppCore {
                                 eprintln!("failed to persist settings snapshot: {error}");
                             }
                         }
-                        Ok(AppEvent::Playback(_)) => {
+                        Ok(AppEvent::Playback(PlaybackEvent::SnapshotChanged(_))) => {
                             let session = playback.persisted_session();
                             if last_playback_session.as_ref() != Some(&session) {
                                 if let Err(error) = database.save_playback_session(&session) {
@@ -2094,26 +2092,25 @@ impl AppCore {
                     .expect("failed to create playback publisher runtime");
 
                 runtime.block_on(async move {
-                    let mut last_polled_snapshot = playback.snapshot().await;
-                    let mut last_emitted_snapshot = last_polled_snapshot.clone();
+                    let mut last_emitted_snapshot = playback.snapshot().await;
+                    let mut last_polled_status = last_emitted_snapshot.status.clone();
+                    let mut last_remaining_ms = last_emitted_snapshot
+                        .current_track
+                        .as_ref()
+                        .filter(|track| track.duration_ms > 0)
+                        .map(|track| {
+                            track
+                                .duration_ms
+                                .saturating_sub(last_emitted_snapshot.position_ms)
+                        })
+                        .unwrap_or(u64::MAX);
                     let mut last_emit_at = std::time::Instant::now();
                     let resolving_index: Arc<tokio::sync::Mutex<Option<usize>>> =
                         Arc::new(tokio::sync::Mutex::new(None));
 
                     loop {
-                        let poll_delay = if last_polled_snapshot.status == PlaybackStatus::Playing {
-                            let remaining_ms = last_polled_snapshot
-                                .current_track
-                                .as_ref()
-                                .filter(|track| track.duration_ms > 0)
-                                .map(|track| {
-                                    track
-                                        .duration_ms
-                                        .saturating_sub(last_polled_snapshot.position_ms)
-                                })
-                                .unwrap_or(u64::MAX);
-
-                            if remaining_ms <= 2500 {
+                        let poll_delay = if last_polled_status == PlaybackStatus::Playing {
+                            if last_remaining_ms <= 2500 {
                                 // High-precision window right before track end: 25ms polling for instantaneous gapless handover
                                 std::time::Duration::from_millis(25)
                             } else {
@@ -2126,28 +2123,68 @@ impl AppCore {
 
                         tokio::time::sleep(poll_delay).await;
 
-                        let snapshot = playback.snapshot().await;
-                        last_polled_snapshot = snapshot.clone();
-
                         let now = std::time::Instant::now();
-                        if should_emit_playback_snapshot(
-                            &last_emitted_snapshot,
-                            &snapshot,
-                            now.duration_since(last_emit_at),
-                        ) {
-                            let track_changed =
-                                snapshot.current_track != last_emitted_snapshot.current_track;
-                            last_emitted_snapshot = snapshot.clone();
-                            last_emit_at = now;
-                            let _ = events.send(AppEvent::Playback(
-                                PlaybackEvent::SnapshotChanged(snapshot.clone()),
-                            ));
-                            if track_changed {
-                                core.spawn_sliding_window_prefetch();
+                        let (polled_status, polled_queue_index) = match playback
+                            .poll_update(&last_emitted_snapshot)
+                            .await
+                        {
+                            PlaybackPollResult::FullSnapshot(snapshot) => {
+                                let snapshot = *snapshot;
+                                let track_changed =
+                                    snapshot.current_track != last_emitted_snapshot.current_track;
+                                last_remaining_ms = snapshot
+                                    .current_track
+                                    .as_ref()
+                                    .filter(|track| track.duration_ms > 0)
+                                    .map(|track| track.duration_ms.saturating_sub(snapshot.position_ms))
+                                    .unwrap_or(u64::MAX);
+                                let status = snapshot.status.clone();
+                                let current_queue_index = snapshot.current_queue_index;
+                                last_emitted_snapshot = snapshot.clone();
+                                last_emit_at = now;
+                                let _ = events.send(AppEvent::Playback(
+                                    PlaybackEvent::SnapshotChanged(snapshot),
+                                ));
+                                if track_changed {
+                                    core.spawn_sliding_window_prefetch();
+                                }
+                                (status, current_queue_index)
                             }
-                        }
+                            PlaybackPollResult::PositionOnly {
+                                status,
+                                current_queue_index,
+                                position_ms,
+                                remaining_ms,
+                            } => {
+                                last_remaining_ms = remaining_ms;
+                                if should_emit_playback_position(
+                                    last_emitted_snapshot.position_ms,
+                                    position_ms,
+                                    now.duration_since(last_emit_at),
+                                ) {
+                                    last_emitted_snapshot.position_ms = position_ms;
+                                    last_emit_at = now;
+                                    let _ = events.send(AppEvent::Playback(
+                                        PlaybackEvent::PositionChanged(PlaybackPositionUpdate {
+                                            position_ms,
+                                        }),
+                                    ));
+                                }
+                                (status, current_queue_index)
+                            }
+                            PlaybackPollResult::Unchanged {
+                                status,
+                                current_queue_index,
+                                remaining_ms,
+                            } => {
+                                last_remaining_ms = remaining_ms;
+                                (status, current_queue_index)
+                            }
+                        };
 
-                        if snapshot.status == PlaybackStatus::Playing {
+                        last_polled_status = polled_status.clone();
+
+                        if polled_status == PlaybackStatus::Playing {
                             if let Some(next_remote_id) = playback.next_queue_remote_track_id() {
                                 if let Some(cached) = core
                                     .cache_manager
@@ -2161,8 +2198,8 @@ impl AppCore {
                             }
                         }
 
-                        if snapshot.status == PlaybackStatus::Buffering {
-                            if let Some(current_idx) = snapshot.current_queue_index {
+                        if polled_status == PlaybackStatus::Buffering {
+                            if let Some(current_idx) = polled_queue_index {
                                 let mut resolving = resolving_index.lock().await;
                                 if *resolving != Some(current_idx) {
                                     *resolving = Some(current_idx);
@@ -3968,8 +4005,29 @@ pub fn group_local_tracks_by_album(
     album_groups
 }
 
-const PLAYBACK_POSITION_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+const PLAYBACK_POSITION_EMIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
+fn should_emit_playback_position(
+    last_position_ms: u64,
+    current_position_ms: u64,
+    elapsed_since_last_emit: std::time::Duration,
+) -> bool {
+    if current_position_ms == last_position_ms {
+        return false;
+    }
+
+    // Emit immediately on backward seeks or large jumps, otherwise throttle pure position ticks
+    // so 25ms end-of-track gapless polling doesn't flood the WebView IPC at 40 Hz.
+    if current_position_ms < last_position_ms
+        || current_position_ms.abs_diff(last_position_ms) >= 500
+    {
+        return true;
+    }
+
+    elapsed_since_last_emit >= PLAYBACK_POSITION_EMIT_INTERVAL
+}
+
+#[cfg(test)]
 fn should_emit_playback_snapshot(
     last_emitted: &PlaybackSnapshot,
     current: &PlaybackSnapshot,
@@ -3990,15 +4048,11 @@ fn should_emit_playback_snapshot(
         return true;
     }
 
-    // Emit immediately on backward seeks or large jumps, otherwise throttle pure position ticks
-    // so 25ms end-of-track gapless polling doesn't flood the WebView IPC at 40 Hz.
-    if current.position_ms < last_emitted.position_ms
-        || current.position_ms.abs_diff(last_emitted.position_ms) >= 500
-    {
-        return true;
-    }
-
-    elapsed_since_last_emit >= PLAYBACK_POSITION_EMIT_INTERVAL
+    should_emit_playback_position(
+        last_emitted.position_ms,
+        current.position_ms,
+        elapsed_since_last_emit,
+    )
 }
 
 #[cfg(test)]
@@ -4601,7 +4655,7 @@ Version=2
             std::time::Duration::from_millis(500),
         ));
 
-        // 25ms position-only tick within 150ms throttle window should be suppressed
+        // 25ms position-only tick within 250ms throttle window should be suppressed
         let pos_tick = PlaybackSnapshot {
             position_ms: 178_025,
             ..base.clone()
@@ -4611,12 +4665,17 @@ Version=2
             &pos_tick,
             std::time::Duration::from_millis(25),
         ));
-
-        // Position-only tick once 150ms has elapsed should emit
-        assert!(should_emit_playback_snapshot(
+        assert!(!should_emit_playback_snapshot(
             &base,
             &pos_tick,
             std::time::Duration::from_millis(150),
+        ));
+
+        // Position-only tick once 250ms has elapsed should emit
+        assert!(should_emit_playback_snapshot(
+            &base,
+            &pos_tick,
+            std::time::Duration::from_millis(250),
         ));
 
         // Track advance must emit immediately even 1ms after last emit

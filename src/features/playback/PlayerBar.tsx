@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { HoverScrollText } from '../albums/HoverScrollText';
+import { usePlaybackPositionMs } from '../../lib/playback-position';
 import { toLocalImageSrc } from '../../lib/runtime';
 import type {
   PlaybackSnapshot,
@@ -96,12 +97,13 @@ export function PlayerBar({
     return () => media.removeEventListener('change', update);
   }, []);
 
+  const livePositionMs = usePlaybackPositionMs();
   const duration =
     (playback.currentTrack?.durationMs ?? 0) > 0
       ? playback.currentTrack!.durationMs
       : (currentTrack?.audio.durationMs ?? 0);
   const displayPositionMs =
-    isScrubbing && scrubPositionMs !== null ? scrubPositionMs : playback.positionMs;
+    isScrubbing && scrubPositionMs !== null ? scrubPositionMs : livePositionMs;
   const progress = duration > 0 ? Math.min(100, (displayPositionMs / duration) * 100) : 0;
   const previewMs =
     isScrubbing && scrubPositionMs !== null ? scrubPositionMs : previewPositionMs;
@@ -112,7 +114,7 @@ export function PlayerBar({
   const title = buildPlayerTitle(playback, currentTrack);
   const subtitle = buildPlayerCredits(playback, currentTrack);
   const isPlaying = playback.status === 'playing';
-  const hasPrevious = (playback.currentQueueIndex ?? 0) > 0 || playback.positionMs > 0;
+  const hasPrevious = (playback.currentQueueIndex ?? 0) > 0 || livePositionMs > 0;
   const hasNext =
     playback.currentQueueIndex !== null &&
     playback.currentQueueIndex + 1 < playback.queue.length;
@@ -265,14 +267,14 @@ export function PlayerBar({
     }
 
     const resolvedPosition = clampPosition(
-      nextPositionMs ?? scrubPositionMs ?? playback.positionMs,
+      nextPositionMs ?? scrubPositionMs ?? livePositionMs,
       duration,
     );
 
     setIsScrubbing(false);
     setScrubPositionMs(null);
 
-    if (Math.abs(resolvedPosition - playback.positionMs) >= 250) {
+    if (Math.abs(resolvedPosition - livePositionMs) >= 250) {
       void onSeek(resolvedPosition);
     }
   }

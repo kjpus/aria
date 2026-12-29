@@ -15,6 +15,7 @@ import {
   togglePromptPreset,
 } from '../../lib/aiAnalysis';
 import { cancelContextNotes, fetchContextNotes, openUrl } from '../../lib/aria';
+import { usePlaybackPositionMs } from '../../lib/playback-position';
 import { toLocalImageSrc } from '../../lib/runtime';
 import type {
   AiAnalysisDepth,
@@ -750,50 +751,13 @@ function PlayerPaneImpl({
                   <span className="player-pane__info-value">{trackDiskDisplay}</span>
                 </div>
               )}
-              {tonalityMode !== 'none' &&
-                (() => {
-                  const activeTrackId = currentTrack?.id ?? playback.currentTrack?.id ?? null;
-                  const trackTonality =
-                    tonality && activeTrackId && tonality.trackId === activeTrackId ? tonality : null;
-                  const activeSeg = findActiveTonalitySegment(
-                    trackTonality,
-                    playback.positionMs,
-                  )?.segment;
-                  if (!trackTonality?.homeKey && !activeSeg && trackTonality?.status !== 'analyzing') {
-                    return null;
-                  }
-                  return (
-                    <div className="player-pane__info-row">
-                      <span className="player-pane__info-label">Key / Tonality</span>
-                      <span className="player-pane__info-value player-pane__tonality-inline">
-                        {trackTonality?.homeKey ? (
-                          <span>{trackTonality.homeKey.label}</span>
-                        ) : null}
-                        {activeSeg ? (
-                          <button
-                            className={`tonality-pill tonality-pill--button ${tonalityCategoryClass(activeSeg.category)}`}
-                            onClick={() => setIsTonalityCollapsed(false)}
-                            title="Expand Tonality Analysis"
-                            type="button"
-                          >
-                            <span className="tonality-pill__dot" />
-                            <span>
-                              Now: {activeSeg.key?.shortLabel ?? 'Chromatic'}
-                              {activeSeg.romanNumeral !== '—' ? ` (${activeSeg.romanNumeral})` : ''}
-                            </span>
-                          </button>
-                        ) : trackTonality?.status === 'analyzing' ? (
-                          <span className="tonality-card__status-text">Analyzing…</span>
-                        ) : null}
-                        {trackTonality?.tuningLabel ? (
-                          <span className="tonality-meta-chip tonality-meta-chip--accent">
-                            {trackTonality.tuningLabel}
-                          </span>
-                        ) : null}
-                      </span>
-                    </div>
-                  );
-                })()}
+              {tonalityMode !== 'none' ? (
+                <PlayerPaneInlineTonalityRow
+                  activeTrackId={currentTrack?.id ?? playback.currentTrack?.id ?? null}
+                  onExpandTonality={() => setIsTonalityCollapsed(false)}
+                  tonality={tonality}
+                />
+              ) : null}
             </div>
           </div>
         </div>
@@ -1367,7 +1331,6 @@ function PlayerPaneImpl({
           mode={tonalityMode}
           onCollapsedChange={setIsTonalityCollapsed}
           onSeek={(ms) => onSeek?.(ms)}
-          positionMs={playback.positionMs}
           tonality={
             tonality &&
             tonality.trackId === (currentTrack?.id ?? playback.currentTrack?.id ?? '')
@@ -1380,21 +1343,63 @@ function PlayerPaneImpl({
   );
 }
 
+type PlayerPaneInlineTonalityRowProps = {
+  activeTrackId: string | null;
+  tonality: TonalitySnapshot | null;
+  onExpandTonality: () => void;
+};
+
+function PlayerPaneInlineTonalityRow({
+  activeTrackId,
+  tonality,
+  onExpandTonality,
+}: PlayerPaneInlineTonalityRowProps) {
+  const livePositionMs = usePlaybackPositionMs();
+  const trackTonality =
+    tonality && activeTrackId && tonality.trackId === activeTrackId ? tonality : null;
+  const activeSeg = findActiveTonalitySegment(trackTonality, livePositionMs)?.segment;
+  if (!trackTonality?.homeKey && !activeSeg && trackTonality?.status !== 'analyzing') {
+    return null;
+  }
+  return (
+    <div className="player-pane__info-row">
+      <span className="player-pane__info-label">Key / Tonality</span>
+      <span className="player-pane__info-value player-pane__tonality-inline">
+        {trackTonality?.homeKey ? <span>{trackTonality.homeKey.label}</span> : null}
+        {activeSeg ? (
+          <button
+            className={`tonality-pill tonality-pill--button ${tonalityCategoryClass(activeSeg.category)}`}
+            onClick={onExpandTonality}
+            title="Expand Tonality Analysis"
+            type="button"
+          >
+            <span className="tonality-pill__dot" />
+            <span>
+              Now: {activeSeg.key?.shortLabel ?? 'Chromatic'}
+              {activeSeg.romanNumeral !== '—' ? ` (${activeSeg.romanNumeral})` : ''}
+            </span>
+          </button>
+        ) : trackTonality?.status === 'analyzing' ? (
+          <span className="tonality-card__status-text">Analyzing…</span>
+        ) : null}
+        {trackTonality?.tuningLabel ? (
+          <span className="tonality-meta-chip tonality-meta-chip--accent">
+            {trackTonality.tuningLabel}
+          </span>
+        ) : null}
+      </span>
+    </div>
+  );
+}
+
 function arePlayerPanePropsEqual(
   prev: PlayerPaneProps,
   next: PlayerPaneProps,
 ): boolean {
-  const mode = next.tonalityMode ?? 'simple';
   if (
     prev.tonalityMode !== next.tonalityMode ||
     prev.tonality !== next.tonality ||
     prev.tonalityExpandNonce !== next.tonalityExpandNonce
-  ) {
-    return false;
-  }
-  if (
-    mode !== 'none' &&
-    Math.floor(prev.playback.positionMs / 1000) !== Math.floor(next.playback.positionMs / 1000)
   ) {
     return false;
   }

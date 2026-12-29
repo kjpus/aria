@@ -603,6 +603,10 @@ export type PlaybackEvent =
       payload: PlaybackSnapshot;
     }
   | {
+      kind: 'position_changed';
+      payload: { positionMs: number };
+    }
+  | {
       kind: 'output_devices_changed';
       payload: OutputDeviceSnapshot[];
     }

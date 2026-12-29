@@ -83,6 +83,22 @@ pub struct PlaybackPreferencesUpdate {
     pub preferences: PlaybackPreferences,
 }
 
+#[derive(Debug, Clone)]
+pub enum PlaybackPollResult {
+    Unchanged {
+        status: PlaybackStatus,
+        current_queue_index: Option<usize>,
+        remaining_ms: u64,
+    },
+    PositionOnly {
+        status: PlaybackStatus,
+        current_queue_index: Option<usize>,
+        position_ms: u64,
+        remaining_ms: u64,
+    },
+    FullSnapshot(Box<PlaybackSnapshot>),
+}
+
 struct PlaybackBackend {
     shared_output: Option<MixerDeviceSink>,
     output_device: OutputDeviceSnapshot,
@@ -304,6 +320,76 @@ impl PlaybackService {
             self.refresh_state(&mut state);
             state.clone()
         }
+    }
+
+    /// Refreshes playback state in place and only clones the full `PlaybackSnapshot`
+    /// when a structural field (status, track, queue, device) changed relative to `last_emitted`.
+    pub async fn poll_update(&self, last_emitted: &PlaybackSnapshot) -> PlaybackPollResult {
+        #[cfg(target_os = "android")]
+        let mut android_track_changed = false;
+
+        let result = {
+            let mut state = self.state.write().await;
+            #[cfg(target_os = "android")]
+            let prev_id = state.current_track.as_ref().map(|t| t.id.clone());
+
+            self.refresh_state(&mut state);
+
+            #[cfg(target_os = "android")]
+            {
+                let new_id = state.current_track.as_ref().map(|t| t.id.clone());
+                android_track_changed = prev_id != new_id && new_id.is_some();
+            }
+
+            let structural_change = last_emitted.status != state.status
+                || last_emitted.current_track != state.current_track
+                || last_emitted.current_queue_index != state.current_queue_index
+                || last_emitted.queue_depth != state.queue_depth
+                || last_emitted.output_device != state.output_device
+                || last_emitted.queue != state.queue;
+
+            if structural_change {
+                PlaybackPollResult::FullSnapshot(Box::new(state.clone()))
+            } else {
+                let remaining_ms = state
+                    .current_track
+                    .as_ref()
+                    .filter(|track| track.duration_ms > 0)
+                    .map(|track| track.duration_ms.saturating_sub(state.position_ms))
+                    .unwrap_or(u64::MAX);
+
+                if state.position_ms != last_emitted.position_ms {
+                    PlaybackPollResult::PositionOnly {
+                        status: state.status.clone(),
+                        current_queue_index: state.current_queue_index,
+                        position_ms: state.position_ms,
+                        remaining_ms,
+                    }
+                } else {
+                    PlaybackPollResult::Unchanged {
+                        status: state.status.clone(),
+                        current_queue_index: state.current_queue_index,
+                        remaining_ms,
+                    }
+                }
+            }
+        };
+
+        #[cfg(target_os = "android")]
+        if android_track_changed {
+            exclusive_android::refresh_playback_service();
+        }
+
+        result
+    }
+
+    pub fn current_track_request(&self) -> Option<PlayTrackRequest> {
+        let backend = self.backend.lock().expect("playback backend poisoned");
+        backend
+            .current_queue_index
+            .and_then(|idx| backend.queue.get(idx))
+            .or_else(|| backend.queue.first())
+            .cloned()
     }
 
     pub fn persisted_session(&self) -> PlaybackSessionSnapshot {
@@ -1750,12 +1836,22 @@ fn playback_finished(active: &ActivePlayback) -> bool {
 }
 
 fn sync_snapshot_queue_state(state: &mut PlaybackSnapshot, backend: &PlaybackBackend) {
-    state.output_device = backend.output_device.clone();
-    state.queue = backend
-        .queue
-        .iter()
-        .map(|request| request.queue_item.clone())
-        .collect();
+    if state.output_device != backend.output_device {
+        state.output_device = backend.output_device.clone();
+    }
+    let queue_changed = state.queue.len() != backend.queue.len()
+        || state
+            .queue
+            .iter()
+            .zip(backend.queue.iter())
+            .any(|(existing, request)| existing != &request.queue_item);
+    if queue_changed {
+        state.queue = backend
+            .queue
+            .iter()
+            .map(|request| request.queue_item.clone())
+            .collect();
+    }
     state.current_queue_index = backend.current_queue_index;
     state.queue_depth = state.queue.len();
 }

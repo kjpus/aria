@@ -143,6 +143,23 @@ impl LibraryService {
             .unwrap_or_default()
     }
 
+    pub fn roots_now(&self) -> Vec<LibraryRoot> {
+        self.state
+            .try_read()
+            .map(|guard| guard.roots.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn track_by_id_now(&self, track_id: &str) -> Option<ScannedTrack> {
+        self.state.try_read().ok().and_then(|guard| {
+            guard
+                .tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .cloned()
+        })
+    }
+
     pub async fn snapshot(&self) -> LibrarySnapshot {
         self.state.read().await.clone()
     }

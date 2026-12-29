@@ -12,10 +12,17 @@ pub enum LibraryEvent {
     ScanProgress(ScanProgress),
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaybackPositionUpdate {
+    pub position_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum PlaybackEvent {
     SnapshotChanged(PlaybackSnapshot),
+    PositionChanged(PlaybackPositionUpdate),
     OutputDevicesChanged(Vec<OutputDeviceSnapshot>),
     TonalityChanged(TonalitySnapshot),
 }

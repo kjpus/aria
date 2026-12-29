@@ -1779,6 +1779,7 @@ button:disabled {
   transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
   position: relative;
   overflow: hidden;
+  contain: layout style paint;
 }
 
 .album-card--button {
@@ -2289,7 +2290,6 @@ button:disabled {
   text-align: left;
   transform: translateX(0);
   transition: transform 250ms ease-out;
-  will-change: transform;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -2304,6 +2304,7 @@ button:disabled {
   .playlist-card:hover .hover-scroll--active .hover-scroll__inner,
   .player-bar__meta:hover .hover-scroll--active .hover-scroll__inner,
   .hover-scroll--active:hover .hover-scroll__inner {
+    will-change: transform;
     transform: translateX(calc(var(--scroll-distance) * -1));
     transition: transform var(--scroll-duration) linear 0.35s;
   }

@@ -1,4 +1,4 @@
-import { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { MouseEvent as ReactMouseEvent } from 'react';
 import { ClearableInput } from '../../components/ClearableInput';
 import { ContextMenu } from '../../components/ContextMenu';
@@ -31,6 +31,14 @@ import {
   RANDOM_QUEUE_TRACK_LIMIT,
   type AlbumCardModel,
 } from './view-models';
+
+const ALBUM_GRID_VIRTUALIZE_THRESHOLD = 48;
+const ALBUM_GRID_OVERSCAN_ROWS = 2;
+const ALBUM_GRID_GEOMETRY: Record<AlbumGridSize, { minCardWidth: number; gap: number }> = {
+  small: { minCardWidth: 155, gap: 12 },
+  medium: { minCardWidth: 210, gap: 16 },
+  large: { minCardWidth: 270, gap: 20 },
+};
 
 type LibraryPaneProps = {
   tracks: ScannedTrack[];
@@ -71,7 +79,7 @@ type AlbumContextMenuState = {
 
 export type AlbumSortOption = 'composer' | 'title' | 'year_desc' | 'year_asc' | 'tracks';
 
-export function LibraryPane({
+function LibraryPaneImpl({
   tracks,
   selectedAlbumId,
   filter,
@@ -109,6 +117,15 @@ export function LibraryPane({
   const [isPlayAllPending, setIsPlayAllPending] = useState(false);
   const [isRandomPlayPending, setIsRandomPlayPending] = useState(false);
   const [isAddToQueuePending, setIsAddToQueuePending] = useState(false);
+  const albumGridRef = useRef<HTMLDivElement>(null);
+  const firstAlbumCardRef = useRef<HTMLDivElement>(null);
+  const [gridViewport, setGridViewport] = useState({
+    gridWidth: 0,
+    scrollTop: 0,
+    viewportHeight: 800,
+    gridOffsetTop: 0,
+  });
+  const [measuredCardHeight, setMeasuredCardHeight] = useState<number | null>(null);
 
   const albums = useMemo(() => buildAlbumCards(tracks), [tracks]);
 
@@ -430,6 +447,172 @@ export function LibraryPane({
     await action(albumIds);
   }
 
+  const shouldVirtualize = filteredAlbums.length > ALBUM_GRID_VIRTUALIZE_THRESHOLD;
+
+  useEffect(() => {
+    setMeasuredCardHeight(null);
+  }, [gridSize]);
+
+  useEffect(() => {
+    const gridEl = albumGridRef.current;
+    if (!gridEl) {
+      return undefined;
+    }
+
+    const scrollEl =
+      (gridEl.closest('.workspace__content') as HTMLElement | null) ??
+      document.documentElement;
+    const isDocumentScroll =
+      scrollEl === document.documentElement || scrollEl === document.body;
+
+    let rafId: number | null = null;
+
+    const measure = () => {
+      rafId = null;
+      const gridRect = gridEl.getBoundingClientRect();
+      const scrollTop = isDocumentScroll ? window.scrollY : scrollEl.scrollTop;
+      const viewportHeight = isDocumentScroll
+        ? window.innerHeight
+        : scrollEl.clientHeight;
+      const scrollTopEdge = isDocumentScroll
+        ? 0
+        : scrollEl.getBoundingClientRect().top;
+      const gridOffsetTop = Math.max(
+        0,
+        Math.round(gridRect.top - scrollTopEdge + scrollTop),
+      );
+      const gridWidth = Math.round(gridRect.width);
+
+      setGridViewport((prev) =>
+        prev.gridWidth === gridWidth &&
+        Math.abs(prev.scrollTop - scrollTop) < 1 &&
+        prev.viewportHeight === viewportHeight &&
+        Math.abs(prev.gridOffsetTop - gridOffsetTop) < 1
+          ? prev
+          : { gridWidth, scrollTop, viewportHeight, gridOffsetTop },
+      );
+    };
+
+    const scheduleMeasure = () => {
+      if (rafId !== null) {
+        return;
+      }
+      rafId = window.requestAnimationFrame(measure);
+    };
+
+    measure();
+
+    const scrollTarget: EventTarget = isDocumentScroll ? window : scrollEl;
+    scrollTarget.addEventListener('scroll', scheduleMeasure, { passive: true });
+    window.addEventListener('resize', scheduleMeasure);
+
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(scheduleMeasure)
+        : null;
+    resizeObserver?.observe(gridEl);
+    if (!isDocumentScroll) {
+      resizeObserver?.observe(scrollEl);
+    }
+
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      scrollTarget.removeEventListener('scroll', scheduleMeasure);
+      window.removeEventListener('resize', scheduleMeasure);
+      resizeObserver?.disconnect();
+    };
+  }, [shouldVirtualize, showSearchActionBar]);
+
+  const {
+    isVirtualized,
+    gridColumns,
+    visibleAlbums,
+    topSpacerPx,
+    bottomSpacerPx,
+  } = useMemo(() => {
+    if (!shouldVirtualize) {
+      return {
+        isVirtualized: false,
+        gridColumns: 0,
+        visibleAlbums: filteredAlbums,
+        topSpacerPx: 0,
+        bottomSpacerPx: 0,
+      };
+    }
+
+    const { minCardWidth, gap } = ALBUM_GRID_GEOMETRY[gridSize];
+    if (gridViewport.gridWidth <= 0) {
+      return {
+        isVirtualized: false,
+        gridColumns: 0,
+        visibleAlbums: filteredAlbums.slice(0, 36),
+        topSpacerPx: 0,
+        bottomSpacerPx: 0,
+      };
+    }
+
+    const columns = Math.max(
+      1,
+      Math.floor((gridViewport.gridWidth + gap) / (minCardWidth + gap)),
+    );
+    const cardWidth =
+      (gridViewport.gridWidth - gap * Math.max(0, columns - 1)) / columns;
+    const cardHeight = measuredCardHeight ?? Math.round(cardWidth + 106);
+    const rowStride = cardHeight + gap;
+    const totalRows = Math.ceil(filteredAlbums.length / columns);
+    const maxScroll = Math.max(0, totalRows * rowStride - gridViewport.viewportHeight);
+    const relativeScrollTop = Math.min(
+      maxScroll,
+      Math.max(0, gridViewport.scrollTop - gridViewport.gridOffsetTop),
+    );
+    const startRow = Math.max(
+      0,
+      Math.floor(relativeScrollTop / rowStride) - ALBUM_GRID_OVERSCAN_ROWS,
+    );
+    const endRow = Math.min(
+      totalRows,
+      Math.ceil((relativeScrollTop + gridViewport.viewportHeight) / rowStride) +
+        ALBUM_GRID_OVERSCAN_ROWS,
+    );
+    const startIndex = startRow * columns;
+    const endIndex = Math.min(filteredAlbums.length, endRow * columns);
+
+    return {
+      isVirtualized: true,
+      gridColumns: columns,
+      visibleAlbums: filteredAlbums.slice(startIndex, endIndex),
+      topSpacerPx: startRow * rowStride,
+      bottomSpacerPx: Math.max(0, totalRows - endRow) * rowStride,
+    };
+  }, [
+    filteredAlbums,
+    gridSize,
+    gridViewport.gridOffsetTop,
+    gridViewport.gridWidth,
+    gridViewport.scrollTop,
+    gridViewport.viewportHeight,
+    measuredCardHeight,
+    shouldVirtualize,
+  ]);
+
+  useEffect(() => {
+    if (!shouldVirtualize) {
+      return;
+    }
+    const cardEl = firstAlbumCardRef.current;
+    if (!cardEl) {
+      return;
+    }
+    const nextHeight = Math.round(cardEl.getBoundingClientRect().height);
+    if (nextHeight > 40) {
+      setMeasuredCardHeight((prev) =>
+        prev !== null && Math.abs(prev - nextHeight) <= 1 ? prev : nextHeight,
+      );
+    }
+  }, [shouldVirtualize, gridSize, gridViewport.gridWidth, visibleAlbums.length]);
+
   return (
     <div className="pane-stack">
       <SectionCard hideHeader>
@@ -607,7 +790,19 @@ export function LibraryPane({
           </div>
         ) : null}
 
-        <div className={`album-grid album-grid--${gridSize}`}>
+        <div
+          className={`album-grid album-grid--${gridSize}`}
+          ref={albumGridRef}
+          style={
+            isVirtualized
+              ? {
+                  gridTemplateColumns: `repeat(${gridColumns}, minmax(0, 1fr))`,
+                  paddingTop: `${topSpacerPx}px`,
+                  paddingBottom: `${bottomSpacerPx}px`,
+                }
+              : undefined
+          }
+        >
           {filteredAlbums.length === 0 ? (
             <div className="empty-state-card">
               <p className="empty-state">
@@ -619,7 +814,7 @@ export function LibraryPane({
               </p>
             </div>
           ) : (
-            filteredAlbums.map((album) => {
+            visibleAlbums.map((album, visibleIndex) => {
               const baseArt = toLocalImageSrc(album.artPath);
               const art =
                 baseArt && artRefreshVersion > 0
@@ -640,6 +835,7 @@ export function LibraryPane({
                       onOpenAlbum(album.id);
                     }
                   }}
+                  ref={visibleIndex === 0 ? firstAlbumCardRef : undefined}
                   role="button"
                   tabIndex={0}
                 >
@@ -764,6 +960,8 @@ export function LibraryPane({
     </div>
   );
 }
+
+export const LibraryPane = memo(LibraryPaneImpl);
 
 function sortAlbumCards(
   albums: readonly AlbumCardModel[],

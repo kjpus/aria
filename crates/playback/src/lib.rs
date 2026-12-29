@@ -16,7 +16,9 @@ pub mod score_align;
 mod service;
 pub mod tonality;
 
-pub use service::{PlaybackError, PlaybackPreferencesUpdate, PlaybackService};
+pub use service::{
+    PlaybackError, PlaybackPollResult, PlaybackPreferencesUpdate, PlaybackService,
+};
 #[cfg(target_os = "android")]
 pub use service::{refresh_playback_service, register_android_context};
 

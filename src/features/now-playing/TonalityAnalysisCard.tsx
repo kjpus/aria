@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { ContextMenu } from '../../components/ContextMenu';
 import { SectionCard } from '../../components/SectionCard';
 import { setTonalityHomeKey } from '../../lib/aria';
+import { usePlaybackPositionMs } from '../../lib/playback-position';
 import type {
   TonalityAnalysisMode,
   TonalityCategory,
@@ -84,7 +85,7 @@ function signedFifthsDistance(fromIdx: number, toIdx: number): number {
 type TonalityAnalysisCardProps = {
   mode: TonalityAnalysisMode;
   tonality: TonalitySnapshot | null;
-  positionMs: number;
+  positionMs?: number;
   durationMs: number;
   collapsed: boolean;
   onCollapsedChange: (collapsed: boolean) => void;
@@ -94,12 +95,14 @@ type TonalityAnalysisCardProps = {
 export function TonalityAnalysisCard({
   mode,
   tonality,
-  positionMs,
+  positionMs: positionMsProp,
   durationMs,
   collapsed,
   onCollapsedChange,
   onSeek,
 }: TonalityAnalysisCardProps) {
+  const livePositionMs = usePlaybackPositionMs();
+  const positionMs = positionMsProp ?? livePositionMs;
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [keyContextMenu, setKeyContextMenu] = useState<{
     x: number;

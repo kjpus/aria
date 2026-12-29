@@ -53,6 +53,39 @@ impl TonalityCoordinator {
         self.current.read().ok().and_then(|guard| guard.clone())
     }
 
+    pub(crate) fn is_ready_or_active_for(
+        &self,
+        track_id: &str,
+        mode: TonalityAnalysisMode,
+    ) -> bool {
+        if mode == TonalityAnalysisMode::None {
+            return true;
+        }
+        let is_current_ready = self
+            .current
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|c| {
+                    c.track_id == track_id
+                        && c.requested_mode == mode
+                        && c.status == TonalityAnalysisStatus::Ready
+                })
+            })
+            .unwrap_or(false);
+        if is_current_ready {
+            return true;
+        }
+        self.active_job
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|job| job.track_id == track_id && job.mode == mode && job.has_audio_path)
+            })
+            .unwrap_or(false)
+    }
+
     pub(crate) fn cancel_and_clear(&self, events: &broadcast::Sender<AppEvent>) {
         if let Ok(mut guard) = self.active_job.lock() {
             if let Some(job) = guard.take() {

@@ -24,8 +24,8 @@ pub use context::{
 };
 pub use events::{
     AppEvent, CachePrefetchEvent, GoogleAuthCompletedEvent, LibraryEvent, PlaybackEvent,
-    PlaylistEvent, RemoteEvent, RemoteSyncCompletedEvent, RemoteSyncProgressEvent,
-    UploadCompletedEvent, UploadFailedItem, UploadProgressEvent,
+    PlaybackPositionUpdate, PlaylistEvent, RemoteEvent, RemoteSyncCompletedEvent,
+    RemoteSyncProgressEvent, UploadCompletedEvent, UploadFailedItem, UploadProgressEvent,
 };
 pub use logging::{
     init_diagnostic_logger, log_diagnostic, DiagnosticLogEntry, DiagnosticLogLevel,

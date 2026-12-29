@@ -107,6 +107,7 @@ import {
   saveUiPreferences,
   type UiPreferences,
 } from '../lib/ui-preferences';
+import { setPlaybackPositionMs } from '../lib/playback-position';
 import type {
   AppBootstrap,
   AppEvent,
@@ -145,6 +146,38 @@ const paneMeta: Record<PaneKey, { label: string }> = {
   player: { label: 'Now Playing' },
 };
 
+function playbackStructurallyEqual(a: PlaybackSnapshot, b: PlaybackSnapshot): boolean {
+  if (
+    a.status !== b.status ||
+    a.currentQueueIndex !== b.currentQueueIndex ||
+    a.queueDepth !== b.queueDepth ||
+    a.currentTrack?.id !== b.currentTrack?.id ||
+    a.currentTrack?.title !== b.currentTrack?.title ||
+    a.currentTrack?.subtitle !== b.currentTrack?.subtitle ||
+    a.currentTrack?.durationMs !== b.currentTrack?.durationMs ||
+    a.outputDevice.id !== b.outputDevice.id ||
+    a.outputDevice.name !== b.outputDevice.name ||
+    a.outputDevice.backend !== b.outputDevice.backend ||
+    a.outputDevice.exclusiveCapable !== b.outputDevice.exclusiveCapable ||
+    a.queue.length !== b.queue.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.queue.length; i += 1) {
+    const qa = a.queue[i];
+    const qb = b.queue[i];
+    if (
+      qa.id !== qb.id ||
+      qa.title !== qb.title ||
+      qa.subtitle !== qb.subtitle ||
+      qa.durationMs !== qb.durationMs
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function applyEvent(current: AppBootstrap | null, event: AppEvent): AppBootstrap | null {
   if (!current) {
     return current;
@@ -158,6 +191,9 @@ function applyEvent(current: AppBootstrap | null, event: AppEvent): AppBootstrap
       return current;
     case 'playback':
       if (event.payload.kind === 'snapshot_changed') {
+        if (playbackStructurallyEqual(current.playback, event.payload.payload)) {
+          return current;
+        }
         return { ...current, playback: event.payload.payload };
       }
       return current;
@@ -294,9 +330,16 @@ export function App() {
   const commitPlaybackSnapshot = useCallback((playback: PlaybackSnapshot) => {
     playbackSnapshotGenerationRef.current += 1;
     lastPlaybackEventAtRef.current = Date.now();
-    setBootstrap((current) =>
-      current ? { ...current, playback } : current,
-    );
+    setPlaybackPositionMs(playback.positionMs);
+    setBootstrap((current) => {
+      if (!current) {
+        return current;
+      }
+      if (playbackStructurallyEqual(current.playback, playback)) {
+        return current;
+      }
+      return { ...current, playback };
+    });
   }, []);
 
   const resyncPlaybackSnapshot = useCallback(() => {
@@ -312,9 +355,16 @@ export function App() {
         }
         playbackSnapshotGenerationRef.current += 1;
         lastPlaybackEventAtRef.current = Date.now();
-        setBootstrap((current) =>
-          current ? { ...current, playback: snapshot } : current,
-        );
+        setPlaybackPositionMs(snapshot.positionMs);
+        setBootstrap((current) => {
+          if (!current) {
+            return current;
+          }
+          if (playbackStructurallyEqual(current.playback, snapshot)) {
+            return current;
+          }
+          return { ...current, playback: snapshot };
+        });
       })
       .catch(() => {
         // Ignore transient resync errors; regular playback events will continue updating.
@@ -351,6 +401,7 @@ export function App() {
     void bootstrapApp()
       .then((snapshot) => {
         if (active) {
+          setPlaybackPositionMs(snapshot.playback.positionMs);
           setBootstrap(snapshot);
           setDraftMappings(snapshot.library.fieldMappings);
           setDraftCatalogRules(snapshot.library.catalogRules);
@@ -398,6 +449,15 @@ export function App() {
       .catch(() => {});
 
     const unlistenPromise = listenToAppEvents((event) => {
+      if (
+        event.topic === 'playback' &&
+        event.payload.kind === 'position_changed'
+      ) {
+        lastPlaybackEventAtRef.current = Date.now();
+        setPlaybackPositionMs(event.payload.payload.positionMs);
+        return;
+      }
+
       if (
         event.topic === 'playback' &&
         event.payload.kind === 'output_devices_changed'
@@ -472,6 +532,7 @@ export function App() {
       ) {
         playbackSnapshotGenerationRef.current += 1;
         lastPlaybackEventAtRef.current = Date.now();
+        setPlaybackPositionMs(event.payload.payload.positionMs);
       }
 
       setBootstrap((current) => applyEvent(current, event));
