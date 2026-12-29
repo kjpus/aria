@@ -391,7 +391,7 @@ impl TonalityCoordinator {
     }
 }
 
-pub(crate) fn build_metadata_hint_from_track(track: &ScannedTrack) -> TonalityMetadataHint {
+pub fn build_metadata_hint_from_track(track: &ScannedTrack) -> TonalityMetadataHint {
     let first_field = |key: &str| -> Option<String> {
         track
             .mapped_fields

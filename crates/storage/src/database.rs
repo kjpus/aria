@@ -1,12 +1,13 @@
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{collections::HashMap, fs, path::{Path, PathBuf}};
 
 use aria_domain::{
-    canonical_field_mapping_format, default_catalog_rules, default_field_mappings, CatalogRule,
-    ContextNotesResponse, LibraryFieldMapping, LibraryRoot, LibraryRootMode, LibrarySnapshot,
-    PlaybackSessionSnapshot, PlaylistSnapshot, RemoteBackendType, RemoteSyncedItem, RemoteTarget,
-    ScannedTrack, SettingsSnapshot, TagInventoryEntry,
+    canonical_field_mapping_format, default_catalog_rules, default_field_mappings,
+    AudioPropertiesSnapshot, CatalogRule, ContextNotesResponse, LibraryFieldMapping, LibraryRoot,
+    LibraryRootMode, LibrarySnapshot, PlaybackSessionSnapshot, PlaylistSnapshot,
+    RemoteBackendType, RemoteSyncedItem, RemoteTarget, ScannedTrack, SettingsSnapshot,
+    TagInventoryEntry,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -44,7 +45,7 @@ pub struct AppDatabase {
 }
 
 impl AppDatabase {
-    pub fn new_default() -> Result<Self, StorageError> {
+    pub fn default_path() -> Result<PathBuf, StorageError> {
         #[cfg(target_os = "android")]
         let base_dir = aria_domain::android_files_dir();
 
@@ -53,8 +54,55 @@ impl AppDatabase {
             .or_else(|| std::env::current_dir().ok().map(|dir| dir.join(".cache")))
             .ok_or(StorageError::MissingStorageDir)?;
 
-        let db_dir = base_dir.join("Aria");
-        Self::at(db_dir.join("aria.sqlite3"))
+        Ok(base_dir.join("Aria").join("aria.sqlite3"))
+    }
+
+    pub fn new_default() -> Result<Self, StorageError> {
+        Self::at(Self::default_path()?)
+    }
+
+    /// Strictly read-only loader for `scanned_tracks` (never creates/migrates/writes the database).
+    pub fn load_scanned_tracks_readonly(path: &Path) -> Result<Vec<ScannedTrack>, StorageError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        let _ = conn.execute_batch("pragma query_only = on; pragma busy_timeout = 3000;");
+        let mut stmt = conn.prepare(
+            "select id, path, file_name, album_art_path, audio_json, raw_tags_json, mapped_fields_json
+             from scanned_tracks
+             order by path asc",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+            ))
+        })?;
+        let mut tracks = Vec::new();
+        for row_res in rows {
+            let (id, path, file_name, album_art_path, audio_json, raw_tags_json, mapped_fields_json) =
+                row_res?;
+            let audio: AudioPropertiesSnapshot =
+                serde_json::from_str(&audio_json).unwrap_or_default();
+            let raw_tags = serde_json::from_str(&raw_tags_json).unwrap_or_default();
+            let mapped_fields = serde_json::from_str(&mapped_fields_json).unwrap_or_default();
+            tracks.push(ScannedTrack {
+                id,
+                path,
+                file_name,
+                album_art_path,
+                file_size_bytes: None,
+                modified_unix_secs: None,
+                audio,
+                raw_tags,
+                mapped_fields,
+            });
+        }
+        Ok(tracks)
     }
 
     pub fn at(path: impl Into<PathBuf>) -> Result<Self, StorageError> {

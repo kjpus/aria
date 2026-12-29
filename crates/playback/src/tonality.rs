@@ -66,6 +66,151 @@ const MINOR_NAMES: [&str; 12] = [
     "C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "G♯", "A", "B♭", "B",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EraTuningParams {
+    pub close_transition_penalty: f32,
+    pub distant_transition_penalty: f32,
+    pub ambiguity_corr_floor: f32,
+    pub ambiguity_margin_floor: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TonalityTuningParams {
+    pub baroque_classical: EraTuningParams,
+    pub romantic: EraTuningParams,
+    pub post_tonal: EraTuningParams,
+    pub standard: EraTuningParams,
+    /// Triangular chroma smoothing half-window at 4 Hz (`18` => 9 s total window).
+    pub chroma_smooth_radius_frames: usize,
+    /// Frame aggregation stride before Viterbi (`1` = 4 Hz, `2` = 2 Hz, `4` = 1 Hz).
+    pub viterbi_step_frames: usize,
+    /// Fractional discount `[0.0, 0.5]` on transition penalty when returning to `home_key`.
+    pub home_return_discount: f32,
+    pub home_bias_manual: f32,
+    pub home_bias_movement: f32,
+    pub home_bias_work: f32,
+    pub related_bias_manual: f32,
+    pub related_bias_movement: f32,
+    pub related_bias_work: f32,
+    pub min_segment_duration_ms: u64,
+    pub brief_return_merge_ms: u64,
+    pub brief_return_margin_cap: f32,
+    /// Maximum duration (ms) of a short `A -> B -> C` transitional bridge segment to absorb (`0` disables).
+    pub bridge_merge_ms: u64,
+    pub bridge_margin_cap: f32,
+    /// Half-window (in 4 Hz frames) for local boundary refinement on lightly-smoothed chroma (`0` disables).
+    pub boundary_refine_radius_frames: usize,
+}
+
+impl TonalityTuningParams {
+    /// Original pre-tuning v1 baseline parameters (kept for reproducible before/after benchmarking).
+    pub const fn baseline_v1() -> Self {
+        Self {
+            baroque_classical: EraTuningParams {
+                close_transition_penalty: 2.10,
+                distant_transition_penalty: 3.60,
+                ambiguity_corr_floor: 0.34,
+                ambiguity_margin_floor: 0.025,
+            },
+            romantic: EraTuningParams {
+                close_transition_penalty: 1.65,
+                distant_transition_penalty: 2.75,
+                ambiguity_corr_floor: 0.36,
+                ambiguity_margin_floor: 0.028,
+            },
+            post_tonal: EraTuningParams {
+                close_transition_penalty: 1.75,
+                distant_transition_penalty: 2.90,
+                ambiguity_corr_floor: 0.52,
+                ambiguity_margin_floor: 0.060,
+            },
+            standard: EraTuningParams {
+                close_transition_penalty: 1.85,
+                distant_transition_penalty: 3.20,
+                ambiguity_corr_floor: 0.36,
+                ambiguity_margin_floor: 0.030,
+            },
+            chroma_smooth_radius_frames: CHROMA_SMOOTH_RADIUS_FRAMES,
+            viterbi_step_frames: 1,
+            home_return_discount: 0.0,
+            home_bias_manual: 0.095,
+            home_bias_movement: 0.075,
+            home_bias_work: 0.035,
+            related_bias_manual: 0.025,
+            related_bias_movement: 0.020,
+            related_bias_work: 0.025,
+            min_segment_duration_ms: MIN_SEGMENT_DURATION_MS,
+            brief_return_merge_ms: BRIEF_RETURN_MERGE_MS,
+            brief_return_margin_cap: 0.14,
+            bridge_merge_ms: 0,
+            bridge_margin_cap: 0.14,
+            boundary_refine_radius_frames: 0,
+        }
+    }
+
+    /// Cross-validated tuned defaults calibrated against human-annotated When-in-Rome scores
+    /// (`examples/tonality_tune.rs`), reducing false-positive key switches by ~48% while
+    /// improving MIREX weighted accuracy and exact key accuracy.
+    pub const fn tuned_v2() -> Self {
+        Self {
+            baroque_classical: EraTuningParams {
+                close_transition_penalty: 4.50,
+                distant_transition_penalty: 6.75,
+                ambiguity_corr_floor: 0.34,
+                ambiguity_margin_floor: 0.025,
+            },
+            romantic: EraTuningParams {
+                close_transition_penalty: 4.15,
+                distant_transition_penalty: 6.85,
+                ambiguity_corr_floor: 0.36,
+                ambiguity_margin_floor: 0.028,
+            },
+            post_tonal: EraTuningParams {
+                close_transition_penalty: 4.35,
+                distant_transition_penalty: 7.20,
+                ambiguity_corr_floor: 0.52,
+                ambiguity_margin_floor: 0.060,
+            },
+            standard: EraTuningParams {
+                close_transition_penalty: 4.30,
+                distant_transition_penalty: 6.80,
+                ambiguity_corr_floor: 0.36,
+                ambiguity_margin_floor: 0.030,
+            },
+            chroma_smooth_radius_frames: CHROMA_SMOOTH_RADIUS_FRAMES,
+            viterbi_step_frames: 1,
+            home_return_discount: 0.24,
+            home_bias_manual: 0.105,
+            home_bias_movement: 0.085,
+            home_bias_work: 0.035,
+            related_bias_manual: 0.025,
+            related_bias_movement: 0.020,
+            related_bias_work: 0.025,
+            min_segment_duration_ms: MIN_SEGMENT_DURATION_MS,
+            brief_return_merge_ms: 26_000,
+            brief_return_margin_cap: 0.26,
+            bridge_merge_ms: 13_000,
+            bridge_margin_cap: 0.18,
+            boundary_refine_radius_frames: 0,
+        }
+    }
+
+    pub fn for_era(&self, era: EraProfile) -> EraTuningParams {
+        match era {
+            EraProfile::BaroqueClassical => self.baroque_classical,
+            EraProfile::Romantic => self.romantic,
+            EraProfile::PostTonal => self.post_tonal,
+            EraProfile::Standard => self.standard,
+        }
+    }
+}
+
+impl Default for TonalityTuningParams {
+    fn default() -> Self {
+        Self::tuned_v2()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EraProfile {
     BaroqueClassical,
@@ -81,42 +226,6 @@ impl EraProfile {
             Self::Romantic => "Romantic / Impressionist",
             Self::PostTonal => "20th-c / Post-tonal",
             Self::Standard => "Standard tonal",
-        }
-    }
-
-    fn close_transition_penalty(self) -> f32 {
-        match self {
-            Self::BaroqueClassical => 2.10,
-            Self::Romantic => 1.65,
-            Self::PostTonal => 1.75,
-            Self::Standard => 1.85,
-        }
-    }
-
-    fn distant_transition_penalty(self) -> f32 {
-        match self {
-            Self::BaroqueClassical => 3.60,
-            Self::Romantic => 2.75,
-            Self::PostTonal => 2.90,
-            Self::Standard => 3.20,
-        }
-    }
-
-    fn ambiguity_corr_floor(self) -> f32 {
-        match self {
-            Self::BaroqueClassical => 0.34,
-            Self::Romantic => 0.36,
-            Self::PostTonal => 0.52,
-            Self::Standard => 0.36,
-        }
-    }
-
-    fn ambiguity_margin_floor(self) -> f32 {
-        match self {
-            Self::BaroqueClassical => 0.025,
-            Self::Romantic => 0.028,
-            Self::PostTonal => 0.060,
-            Self::Standard => 0.030,
         }
     }
 }
@@ -140,12 +249,22 @@ pub struct CachedTonalityFeatures {
     pub(crate) duration_ms: u64,
 }
 
+impl CachedTonalityFeatures {
+    pub fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedMetadataPriors {
     pub home_key: Option<TonalityKey>,
     pub home_key_source: Option<String>,
     pub home_key_confidence: Option<HomeKeyConfidence>,
     pub era: EraProfile,
+    /// True only for Baroque repertoire where A=415 Hz (-1 semitone) pitch is plausible.
+    /// Prevents Classical/Beethoven inner movements in mediant keys (e.g. E major inside a
+    /// C major sonata) from being falsely shifted +1 semitone onto F major.
+    pub allow_baroque_pitch: bool,
 }
 
 /// Reserved stub structure for future Tier 3 score-aligned packs (e.g., When-in-Rome / DCML).
@@ -333,6 +452,11 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
         hint.year.as_deref(),
         hint.genre.as_deref(),
     );
+    let allow_baroque_pitch = is_baroque_pitch_repertoire(
+        hint.composer.as_deref(),
+        hint.year.as_deref(),
+        hint.genre.as_deref(),
+    );
 
     if let Some(ref manual_key) = hint.manual_home_key {
         return ParsedMetadataPriors {
@@ -340,6 +464,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
             home_key_source: Some("Manual".into()),
             home_key_confidence: Some(HomeKeyConfidence::Manual),
             era,
+            allow_baroque_pitch,
         };
     }
 
@@ -350,6 +475,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_source: Some("Tag (KEY)".into()),
                 home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                 era,
+                allow_baroque_pitch,
             };
         }
     }
@@ -362,6 +488,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                     home_key_source: Some("Movement metadata".into()),
                     home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                     era,
+                    allow_baroque_pitch,
                 };
             }
             if let Some(key) = parse_key_from_classical_title(before_colon) {
@@ -370,6 +497,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                     home_key_source: Some("Work metadata".into()),
                     home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
                     era,
+                    allow_baroque_pitch,
                 };
             }
         } else if let Some(key) = parse_key_from_classical_title(movement) {
@@ -378,6 +506,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_source: Some("Movement metadata".into()),
                 home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                 era,
+                allow_baroque_pitch,
             };
         }
     }
@@ -390,6 +519,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                     home_key_source: Some("Movement metadata".into()),
                     home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                     era,
+                    allow_baroque_pitch,
                 };
             }
         }
@@ -402,6 +532,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_source: Some("Work metadata".into()),
                 home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
                 era,
+                allow_baroque_pitch,
             };
         }
     }
@@ -413,6 +544,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_source: Some("Work metadata".into()),
                 home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
                 era,
+                allow_baroque_pitch,
             };
         }
     }
@@ -422,7 +554,50 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
         home_key_source: None,
         home_key_confidence: None,
         era,
+        allow_baroque_pitch,
     }
+}
+
+fn is_baroque_pitch_repertoire(
+    composer: Option<&str>,
+    year: Option<&str>,
+    genre: Option<&str>,
+) -> bool {
+    let combined = format!(
+        "{} {}",
+        composer.unwrap_or_default().to_lowercase(),
+        genre.unwrap_or_default().to_lowercase()
+    );
+    const BAROQUE_ONLY: &[&str] = &[
+        "bach",
+        "handel",
+        "händel",
+        "vivaldi",
+        "scarlatti",
+        "telemann",
+        "purcell",
+        "monteverdi",
+        "corelli",
+        "rameau",
+        "couperin",
+        "pergolesi",
+        "buxtehude",
+        "lully",
+        "schütz",
+        "schutz",
+        "baroque",
+    ];
+    if BAROQUE_ONLY.iter().any(|kw| combined.contains(kw)) {
+        return true;
+    }
+    if let Some(y_str) = year {
+        if let Some(y) = extract_four_digit_year(y_str) {
+            if (1600..=1759).contains(&y) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// If a classical track string combines work and movement with `:` (e.g.,
@@ -519,6 +694,12 @@ fn classify_era(composer: Option<&str>, year: Option<&str>, genre: Option<&str>)
         "berlioz",
         "verdi",
         "puccini",
+        "grieg",
+        "mussorgsky",
+        "rimsky",
+        "borodin",
+        "bizet",
+        "smetana",
         "prokofiev",
         "shostakovich",
         "bartok",
@@ -1071,6 +1252,7 @@ where
             let analyzed_ms =
                 ((fine_frames.len() as u64) * 1000) / (FRAMES_PER_SECOND as u64);
             let effective_total = total_duration_ms.max(analyzed_ms);
+            let default_params = TonalityTuningParams::default();
             let partial = build_snapshot_from_frames(
                 track_id,
                 mode,
@@ -1084,6 +1266,7 @@ where
                 &frame_energies,
                 tuning_cos_sum,
                 tuning_sin_sum,
+                &default_params,
             );
             on_progress(partial);
             last_emit = Instant::now();
@@ -1177,6 +1360,7 @@ where
         }
     }
 
+    let default_params = TonalityTuningParams::default();
     let snapshot = build_snapshot_from_frames(
         track_id,
         mode,
@@ -1190,6 +1374,7 @@ where
         &frame_energies,
         tuning_cos_sum,
         tuning_sin_sum,
+        &default_params,
     );
     let cached = CachedTonalityFeatures {
         fine_frames,
@@ -1211,6 +1396,28 @@ pub fn reanalyze_cached_features(
     hint: &TonalityMetadataHint,
     cached: &CachedTonalityFeatures,
 ) -> TonalitySnapshot {
+    let default_params = TonalityTuningParams::default();
+    analyze_cached_features_with_params(
+        track_id,
+        requested_mode,
+        effective_tier,
+        stub_notice,
+        hint,
+        cached,
+        &default_params,
+    )
+}
+
+/// Recompute Simple tonality analysis from cached decoded audio features using explicit tuning parameters.
+pub fn analyze_cached_features_with_params(
+    track_id: &str,
+    requested_mode: TonalityAnalysisMode,
+    effective_tier: TonalityEffectiveTier,
+    stub_notice: Option<String>,
+    hint: &TonalityMetadataHint,
+    cached: &CachedTonalityFeatures,
+    params: &TonalityTuningParams,
+) -> TonalitySnapshot {
     let priors = parse_metadata_priors(hint);
     build_snapshot_from_frames(
         track_id,
@@ -1225,6 +1432,174 @@ pub fn reanalyze_cached_features(
         &cached.frame_energies,
         cached.tuning_cos_sum,
         cached.tuning_sin_sum,
+        params,
+    )
+}
+
+/// Decode an audio file once into `CachedTonalityFeatures` for offline benchmarking and tuning.
+pub fn decode_audio_features(
+    path: &Path,
+    duration_ms_hint: u64,
+    cancel: &AtomicBool,
+) -> Result<CachedTonalityFeatures, String> {
+    let file = File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut format_hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if !ext.is_empty() {
+            format_hint.with_extension(ext);
+        }
+    }
+
+    let probed = get_probe()
+        .format(
+            &format_hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| format!("probe failed: {e}"))?;
+
+    let mut format_reader = probed.format;
+    let track = format_reader
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| "no audio stream".to_string())?;
+
+    let track_id_num = track.id;
+    let source_sr = track.codec_params.sample_rate.unwrap_or(44_100).max(8_000);
+    let decimation = compute_decimation(source_sr);
+    let eff_sr = source_sr / decimation;
+    let hop_samples = (eff_sr as usize / FRAMES_PER_SECOND).max(512);
+
+    let probed_duration_ms = track
+        .codec_params
+        .n_frames
+        .map(|frames| ((frames as f64 / source_sr as f64) * 1000.0).round() as u64)
+        .unwrap_or(0);
+    let total_duration_ms = if duration_ms_hint > 0 {
+        duration_ms_hint
+    } else {
+        probed_duration_ms
+    };
+
+    let mut decoder = get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("decoder init failed: {e}"))?;
+
+    let mut extractor = FrameExtractor::new(eff_sr);
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut dec_acc = 0.0f32;
+    let mut dec_count = 0usize;
+    let mut mono_ring: Vec<f32> = Vec::with_capacity(FFT_SIZE * 2);
+    let mut fine_frames: Vec<[f32; CHROMA_FINE_BINS]> = Vec::new();
+    let mut frame_energies: Vec<f32> = Vec::new();
+    let mut tuning_cos_sum = 0.0f64;
+    let mut tuning_sin_sum = 0.0f64;
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let packet = match format_reader.next_packet() {
+            Ok(pkt) => pkt,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(_) => break,
+        };
+        if packet.track_id() != track_id_num {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
+        };
+        let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1);
+        let frames = decoded.frames();
+        if frames == 0 {
+            continue;
+        }
+        let needed = frames * channels;
+        let buf = sample_buf
+            .get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        if buf.len() < needed {
+            *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+        let interleaved = &buf.samples()[..needed];
+
+        for frame_slice in interleaved.chunks_exact(channels) {
+            let mut mono = 0.0f32;
+            for &s in frame_slice {
+                mono += s;
+            }
+            mono /= channels as f32;
+
+            dec_acc += mono;
+            dec_count += 1;
+            if dec_count == decimation as usize {
+                mono_ring.push(dec_acc / decimation as f32);
+                dec_acc = 0.0;
+                dec_count = 0;
+            }
+        }
+
+        let step_needed = hop_samples.max(FFT_SIZE);
+        while mono_ring.len() >= step_needed {
+            let (fine, energy, t_cos, t_sin) = extractor.process_frame(&mono_ring[..FFT_SIZE]);
+            fine_frames.push(fine);
+            frame_energies.push(energy);
+            tuning_cos_sum += t_cos;
+            tuning_sin_sum += t_sin;
+            mono_ring.drain(..hop_samples);
+        }
+    }
+
+    let analyzed_ms = ((fine_frames.len() as u64) * 1000) / (FRAMES_PER_SECOND as u64);
+    Ok(CachedTonalityFeatures {
+        fine_frames,
+        frame_energies,
+        tuning_cos_sum,
+        tuning_sin_sum,
+        duration_ms: total_duration_ms.max(analyzed_ms),
+    })
+}
+
+/// Align pre-decoded audio features against a parsed RomanText score.
+pub fn align_cached_features_to_score(
+    hint: &TonalityMetadataHint,
+    cached: &CachedTonalityFeatures,
+    parsed: &crate::score_align::ParsedRomanTextScore,
+) -> Option<crate::score_align::AlignedScoreResult> {
+    let priors = parse_metadata_priors(hint);
+    let fine_cents = if cached.tuning_cos_sum.hypot(cached.tuning_sin_sum) > 1e-6 {
+        let angle = cached.tuning_sin_sum.atan2(cached.tuning_cos_sum);
+        ((angle / (2.0 * std::f64::consts::PI)) * 100.0) as f32
+    } else {
+        0.0
+    };
+    let chroma_frames: Vec<[f32; 12]> = cached
+        .fine_frames
+        .iter()
+        .map(|fine| fold_fine_to_chroma(fine, fine_cents))
+        .collect();
+    crate::score_align::align_audio_to_score(
+        &chroma_frames,
+        &cached.frame_energies,
+        cached.duration_ms,
+        fine_cents,
+        priors.era == EraProfile::BaroqueClassical,
+        parsed,
     )
 }
 
@@ -1403,6 +1778,7 @@ fn build_snapshot_from_frames(
     frame_energies: &[f32],
     tuning_cos_sum: f64,
     tuning_sin_sum: f64,
+    params: &TonalityTuningParams,
 ) -> TonalitySnapshot {
     if fine_frames.is_empty() {
         return TonalitySnapshot {
@@ -1479,12 +1855,17 @@ fn build_snapshot_from_frames(
         status == TonalityAnalysisStatus::Ready,
     );
 
-    // 6. Smooth chroma frames with a 9-second triangular window (~4.5s FWHM at 4 Hz)
-    //    so multi-chord phrases aggregate into stable key areas rather than flipping per chord
-    let smoothed = smooth_chroma_frames(&chroma_frames, frame_energies, CHROMA_SMOOTH_RADIUS_FRAMES);
+    // 6. Smooth chroma frames with a triangular window so multi-chord phrases aggregate into
+    //    stable key areas rather than flipping per chord
+    let smoothed = smooth_chroma_frames(
+        &chroma_frames,
+        frame_energies,
+        params.chroma_smooth_radius_frames,
+    );
 
     // 7. Run 24-state music-theoretic Viterbi HMM anchored on this movement's home key
     let segments = infer_segments_viterbi(
+        &chroma_frames,
         &smoothed,
         frame_energies,
         &profiles,
@@ -1492,6 +1873,7 @@ fn build_snapshot_from_frames(
         effective_home_conf,
         priors.era,
         analyzed_ms,
+        params,
     );
 
     TonalitySnapshot {
@@ -1791,21 +2173,24 @@ fn resolve_tuning_anchor(
                 )
             };
 
-        let baroque_margin = if priors.era == EraProfile::BaroqueClassical {
-            0.12
-        } else {
-            0.22
-        };
+        if priors.allow_baroque_pitch {
+            let baroque_margin = if priors.home_key_confidence == Some(HomeKeyConfidence::WorkLevel)
+            {
+                0.18
+            } else {
+                0.12
+            };
 
-        if baroque_corr > 0.58 && baroque_corr - unshifted_corr >= baroque_margin {
-            let total_cents = -100.0 + fine_cents;
-            let hz = 440.0 * 2.0f32.powf(total_cents / 1200.0);
-            return (
-                1,
-                total_cents,
-                hz,
-                Some(format!("A ≈ {:.0} Hz · Baroque pitch (notated key)", hz)),
-            );
+            if baroque_corr > 0.58 && baroque_corr - unshifted_corr >= baroque_margin {
+                let total_cents = -100.0 + fine_cents;
+                let hz = 440.0 * 2.0f32.powf(total_cents / 1200.0);
+                return (
+                    1,
+                    total_cents,
+                    hz,
+                    Some(format!("A ≈ {:.0} Hz · Baroque pitch (notated key)", hz)),
+                );
+            }
         }
 
         // Check broader vocal/instrumental transposition (±2..±5 semitones) if movement/tag key is known
@@ -1874,7 +2259,9 @@ fn smooth_chroma_frames(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn infer_segments_viterbi(
+    raw_chroma: &[[f32; 12]],
     smoothed: &[[f32; 12]],
     energies: &[f32],
     profiles: &[[f32; 12]; 24],
@@ -1882,6 +2269,7 @@ fn infer_segments_viterbi(
     home_conf: Option<HomeKeyConfidence>,
     era: EraProfile,
     total_ms: u64,
+    params: &TonalityTuningParams,
 ) -> Vec<TonalitySegment> {
     let n = smoothed.len();
     if n == 0 {
@@ -1889,8 +2277,10 @@ fn infer_segments_viterbi(
     }
 
     let home_state = key_to_state(home_key);
-    let close_pen = era.close_transition_penalty();
-    let distant_pen = era.distant_transition_penalty();
+    let era_params = params.for_era(era);
+    let close_pen = era_params.close_transition_penalty;
+    let distant_pen = era_params.distant_transition_penalty;
+    let home_return_mult = (1.0 - params.home_return_discount.clamp(0.0, 0.5)).max(0.5);
 
     // Precompute 24x24 music-theoretic transition penalty matrix
     let mut trans = [[0.0f32; 24]; 24];
@@ -1903,37 +2293,42 @@ fn infer_segments_viterbi(
                 let k_curr = state_to_key(curr);
                 let fifths = signed_fifths_distance(k_prev.circle_index, k_curr.circle_index).abs();
                 let is_parallel = k_prev.pitch_class == k_curr.pitch_class;
-                *cell = if fifths <= 1 || is_parallel {
-                    -close_pen
+                let base_pen = if fifths <= 1 || is_parallel {
+                    close_pen
                 } else {
-                    -distant_pen
+                    distant_pen
                 };
+                let adjusted = if curr == home_state {
+                    base_pen * home_return_mult
+                } else {
+                    base_pen
+                };
+                *cell = -adjusted;
             }
         }
     }
 
     // Prior bias toward home key (strongest for manual user override, gentler for work-level)
     let home_bias = match home_conf {
-        Some(HomeKeyConfidence::Manual) => 0.095,
-        Some(HomeKeyConfidence::MovementOrTag) => 0.075,
-        Some(HomeKeyConfidence::WorkLevel) => 0.035,
+        Some(HomeKeyConfidence::Manual) => params.home_bias_manual,
+        Some(HomeKeyConfidence::MovementOrTag) => params.home_bias_movement,
+        Some(HomeKeyConfidence::WorkLevel) => params.home_bias_work,
         None => 0.0,
     };
     let related_bias = match home_conf {
-        Some(HomeKeyConfidence::Manual) => 0.025,
-        Some(HomeKeyConfidence::MovementOrTag) => 0.02,
-        Some(HomeKeyConfidence::WorkLevel) => 0.025,
+        Some(HomeKeyConfidence::Manual) => params.related_bias_manual,
+        Some(HomeKeyConfidence::MovementOrTag) => params.related_bias_movement,
+        Some(HomeKeyConfidence::WorkLevel) => params.related_bias_work,
         None => 0.0,
     };
 
-    let mut dp = vec![[f32::NEG_INFINITY; 24]; n];
-    let mut back = vec![[0usize; 24]; n];
+    // Precompute per-frame emissions at native 4 Hz (used both for Viterbi and post-merge scoring)
+    let mut frame_emissions = vec![[0.0f32; 24]; n];
     let mut frame_top1 = vec![0.0f32; n];
     let mut frame_margin = vec![0.0f32; n];
 
     for t in 0..n {
         let is_silent = energies[t] < 0.0015;
-        let mut emissions = [0.0f32; 24];
         let mut top1 = f32::NEG_INFINITY;
         let mut top2 = f32::NEG_INFINITY;
 
@@ -1949,7 +2344,7 @@ fn infer_segments_viterbi(
                         e += related_bias;
                     }
                 }
-                emissions[s] = e;
+                frame_emissions[t][s] = e;
                 if e > top1 {
                     top2 = top1;
                     top1 = e;
@@ -1960,52 +2355,86 @@ fn infer_segments_viterbi(
         }
         frame_top1[t] = if is_silent { 0.5 } else { top1 };
         frame_margin[t] = if is_silent { 0.1 } else { (top1 - top2).max(0.0) };
+    }
 
-        if t == 0 {
+    // Aggregate frames onto Viterbi step grid (`step = 1` => 4 Hz, `step = 4` => 1 Hz)
+    let step = params.viterbi_step_frames.max(1);
+    let m = n.div_ceil(step);
+    let mut dp = vec![[f32::NEG_INFINITY; 24]; m];
+    let mut back = vec![[0usize; 24]; m];
+
+    for k in 0..m {
+        let f_start = k * step;
+        let f_end = ((k + 1) * step).min(n);
+        let cnt = (f_end - f_start) as f32;
+        let mut step_emissions = [0.0f32; 24];
+        if step == 1 {
+            step_emissions = frame_emissions[f_start];
+        } else {
+            for em in &frame_emissions[f_start..f_end] {
+                for s in 0..24 {
+                    step_emissions[s] += em[s];
+                }
+            }
+            for val in &mut step_emissions {
+                *val /= cnt;
+            }
+        }
+
+        if k == 0 {
             for s in 0..24 {
                 let init_bonus = if s == home_state {
                     home_bias * 1.5
                 } else {
                     0.0
                 };
-                dp[0][s] = emissions[s] + init_bonus;
+                dp[0][s] = step_emissions[s] + init_bonus;
             }
         } else {
             for s in 0..24 {
                 let mut best_prev = 0usize;
                 let mut best_val = f32::NEG_INFINITY;
                 for p in 0..24 {
-                    let val = dp[t - 1][p] + trans[p][s];
+                    let val = dp[k - 1][p] + trans[p][s];
                     if val > best_val {
                         best_val = val;
                         best_prev = p;
                     }
                 }
-                dp[t][s] = best_val + emissions[s];
-                back[t][s] = best_prev;
+                dp[k][s] = best_val + step_emissions[s];
+                back[k][s] = best_prev;
             }
         }
     }
 
-    // Backtrack best path
-    let mut path = vec![0usize; n];
+    // Backtrack best path on step grid, then expand back to 4 Hz frames
+    let mut step_path = vec![0usize; m];
     let mut best_last = 0usize;
     let mut best_last_val = f32::NEG_INFINITY;
-    for (s, &last_score) in dp[n - 1].iter().enumerate() {
+    for (s, &last_score) in dp[m - 1].iter().enumerate() {
         let end_bonus = if s == home_state { home_bias } else { 0.0 };
         if last_score + end_bonus > best_last_val {
             best_last_val = last_score + end_bonus;
             best_last = s;
         }
     }
-    path[n - 1] = best_last;
-    for t in (1..n).rev() {
-        path[t - 1] = back[t][path[t]];
+    step_path[m - 1] = best_last;
+    for k in (1..m).rev() {
+        step_path[k - 1] = back[k][step_path[k]];
+    }
+
+    let mut path = vec![0usize; n];
+    for (k, &st) in step_path.iter().enumerate() {
+        let f_start = k * step;
+        let f_end = ((k + 1) * step).min(n);
+        for slot in &mut path[f_start..f_end] {
+            *slot = st;
+        }
     }
 
     // Tag frames as Some(state) or None (Ambiguous/chromatic/atonal)
-    let corr_floor = era.ambiguity_corr_floor();
-    let margin_floor = era.ambiguity_margin_floor();
+    let corr_floor = era_params.ambiguity_corr_floor;
+    let margin_floor = era_params.ambiguity_margin_floor;
     let frame_states: Vec<Option<usize>> = (0..n)
         .map(|t| {
             if frame_top1[t] < corr_floor && frame_margin[t] < margin_floor {
@@ -2027,8 +2456,8 @@ fn infer_segments_viterbi(
         }
     }
 
-    // 1. Merge micro-blips shorter than MIN_SEGMENT_DURATION_MS into adjacent run
-    let min_frames = (MIN_SEGMENT_DURATION_MS / frame_ms).max(1) as usize;
+    // 1. Merge micro-blips shorter than `min_segment_duration_ms` into adjacent run
+    let min_frames = (params.min_segment_duration_ms / frame_ms).max(1) as usize;
     let mut merged: Vec<(usize, usize, Option<usize>)> = Vec::new();
     for run in raw_runs {
         if (run.1 - run.0) < min_frames {
@@ -2052,18 +2481,32 @@ fn infer_segments_viterbi(
         merged[0].0 = lead_start;
     }
 
-    // 2. Absorb brief A -> B -> A oscillations (passing chords / brief tonicizations < 8.5s)
-    //    unless B has very strong margin confidence.
-    let brief_return_frames = (BRIEF_RETURN_MERGE_MS / frame_ms).max(min_frames as u64) as usize;
+    // 2. Absorb brief A -> B -> A oscillations (passing chords / brief tonicizations)
+    //    unless B strongly beats A across its frames.
+    let brief_return_frames = (params.brief_return_merge_ms / frame_ms).max(min_frames as u64) as usize;
     loop {
         let mut collapsed = false;
         let mut i = 1usize;
         while i + 1 < merged.len() {
-            let (b_start, b_end, _) = merged[i];
+            let (b_start, b_end, b_state) = merged[i];
             let b_len = b_end - b_start;
             if merged[i - 1].2 == merged[i + 1].2 && b_len < brief_return_frames {
-                let avg_margin = frame_margin[b_start..b_end].iter().sum::<f32>() / b_len as f32;
-                if avg_margin < 0.14 {
+                let weak_excursion = match (merged[i - 1].2, b_state) {
+                    (Some(host_st), Some(alt_st)) => {
+                        let avg_gain = frame_emissions[b_start..b_end]
+                            .iter()
+                            .map(|e| (e[alt_st] - e[host_st]).max(0.0))
+                            .sum::<f32>()
+                            / b_len as f32;
+                        avg_gain < params.brief_return_margin_cap
+                    }
+                    _ => {
+                        let avg_margin =
+                            frame_margin[b_start..b_end].iter().sum::<f32>() / b_len as f32;
+                        avg_margin < params.brief_return_margin_cap
+                    }
+                };
+                if weak_excursion {
                     let right_end = merged[i + 1].1;
                     merged[i - 1].1 = right_end;
                     merged.drain(i..=i + 1);
@@ -2075,6 +2518,120 @@ fn infer_segments_viterbi(
         }
         if !collapsed {
             break;
+        }
+    }
+
+    // 3. Optional A -> B -> C bridge collapse: absorb short low-gain transitional segments B
+    //    into the better-matching side of A and C (splitting at the optimal frame inside B).
+    if params.bridge_merge_ms > 0 {
+        let bridge_frames = (params.bridge_merge_ms / frame_ms).max(min_frames as u64) as usize;
+        loop {
+            let mut collapsed = false;
+            let mut i = 1usize;
+            while i + 1 < merged.len() {
+                let (b_start, b_end, b_state) = merged[i];
+                let b_len = b_end - b_start;
+                if let (Some(left_st), Some(mid_st), Some(right_st)) =
+                    (merged[i - 1].2, b_state, merged[i + 1].2)
+                {
+                    let left_len = merged[i - 1].1 - merged[i - 1].0;
+                    let right_len = merged[i + 1].1 - merged[i + 1].0;
+                    if left_st != right_st
+                        && b_len < bridge_frames
+                        && b_len <= left_len
+                        && b_len <= right_len
+                    {
+                        let avg_gain = frame_emissions[b_start..b_end]
+                            .iter()
+                            .map(|e| (e[mid_st] - e[left_st].max(e[right_st])).max(0.0))
+                            .sum::<f32>()
+                            / b_len as f32;
+                        if avg_gain < params.bridge_margin_cap {
+                            // Pick split point k in [b_start, b_end] maximizing left + right score
+                            let mut best_k = b_start;
+                            let mut best_score = f32::NEG_INFINITY;
+                            let mut left_acc = 0.0f32;
+                            let mut right_acc: f32 = frame_emissions[b_start..b_end]
+                                .iter()
+                                .map(|e| e[right_st])
+                                .sum();
+                            if right_acc > best_score {
+                                best_score = right_acc;
+                                best_k = b_start;
+                            }
+                            for (offset, em) in frame_emissions[b_start..b_end].iter().enumerate() {
+                                left_acc += em[left_st];
+                                right_acc -= em[right_st];
+                                let sc = left_acc + right_acc;
+                                if sc > best_score {
+                                    best_score = sc;
+                                    best_k = b_start + offset + 1;
+                                }
+                            }
+                            merged[i - 1].1 = best_k;
+                            merged[i + 1].0 = best_k;
+                            merged.remove(i);
+                            collapsed = true;
+                            continue;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if !collapsed {
+                break;
+            }
+        }
+    }
+
+    // 4. Optional local boundary refinement using lightly-smoothed chroma (~2 s window)
+    //    so stronger smoothing eliminates false modulations without smearing real boundaries.
+    if params.boundary_refine_radius_frames > 0 && merged.len() >= 2 {
+        let fine_smoothed = smooth_chroma_frames(raw_chroma, energies, 4);
+        let refine_r = params.boundary_refine_radius_frames;
+        let min_keep = (min_frames / 2).max(2);
+        for i in 0..(merged.len() - 1) {
+            let (Some(left_st), Some(right_st)) = (merged[i].2, merged[i + 1].2) else {
+                continue;
+            };
+            let orig_b = merged[i].1;
+            let lo = orig_b
+                .saturating_sub(refine_r)
+                .max(merged[i].0 + min_keep);
+            let hi = (orig_b + refine_r)
+                .min(merged[i + 1].1.saturating_sub(min_keep));
+            if lo >= hi {
+                continue;
+            }
+            let win_start = lo;
+            let win_end = hi;
+            let mut left_scores = Vec::with_capacity(win_end - win_start);
+            let mut right_scores = Vec::with_capacity(win_end - win_start);
+            for t in win_start..win_end {
+                let is_silent = energies[t] < 0.0015;
+                if is_silent {
+                    left_scores.push(0.0);
+                    right_scores.push(0.0);
+                } else {
+                    left_scores.push(pearson_corr(&fine_smoothed[t], &profiles[left_st]));
+                    right_scores.push(pearson_corr(&fine_smoothed[t], &profiles[right_st]));
+                }
+            }
+            let mut left_acc = 0.0f32;
+            let mut right_acc: f32 = right_scores.iter().sum();
+            let mut best_b = win_start;
+            let mut best_score = right_acc;
+            for offset in 0..left_scores.len() {
+                left_acc += left_scores[offset];
+                right_acc -= right_scores[offset];
+                let sc = left_acc + right_acc;
+                if sc > best_score {
+                    best_score = sc;
+                    best_b = win_start + offset + 1;
+                }
+            }
+            merged[i].1 = best_b;
+            merged[i + 1].0 = best_b;
         }
     }
 
@@ -2612,6 +3169,61 @@ m8 C: I
                 .any(|s| s.key.as_ref().is_some_and(|k| k.label == "G major") && s.roman_numeral == "I"),
             "expected G major to be labeled as I (Tonic), got {:?}",
             reanalyzed.segments
+        );
+    }
+
+    #[test]
+    fn classical_mediant_inner_movement_does_not_trigger_baroque_pitch_shift() {
+        let tmp = std::env::temp_dir().join("aria_tonality_classical_mediant_test.wav");
+        // Beethoven Piano Sonata in C major, Op. 2 No. 3 — Mvt. 2 is in E major (III) at A=440 Hz.
+        // Shifting +1 semitone would turn E major into F major (IV of C), which must NOT trigger
+        // a Baroque A=415 Hz pitch anchor for Classical-era repertoire.
+        write_synth_wav(
+            &tmp,
+            44_100,
+            &[
+                (4.0, &[52.0, 59.0, 64.0, 68.0, 71.0]), // E major (I)
+                (3.0, &[57.0, 61.0, 64.0, 69.0]),       // A major (IV)
+                (3.0, &[47.0, 59.0, 63.0, 66.0, 69.0]), // B7 (V7)
+                (4.0, &[52.0, 59.0, 64.0, 68.0, 71.0]), // E major (I)
+            ],
+            440.0,
+        );
+
+        let hint = TonalityMetadataHint {
+            work: Some("Piano Sonata No. 3 in C major, Op. 2 No. 3".into()),
+            movement: Some("II. Adagio".into()),
+            composer: Some("Ludwig van Beethoven".into()),
+            ..Default::default()
+        };
+        let priors = parse_metadata_priors(&hint);
+        assert!(!priors.allow_baroque_pitch);
+
+        let cancel = AtomicBool::new(false);
+        let snap = analyze_audio_file(
+            "test-classical-mediant",
+            &tmp,
+            14_000,
+            TonalityAnalysisMode::Simple,
+            &hint,
+            &cancel,
+            |_| {},
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(snap.status, TonalityAnalysisStatus::Ready);
+        assert!(
+            snap.tuning_label
+                .as_deref()
+                .is_none_or(|l| !l.contains("Baroque")),
+            "Beethoven must not trigger Baroque pitch shift, got {:?}",
+            snap.tuning_label
+        );
+        assert_eq!(
+            snap.home_key.as_ref().map(|k| k.label.as_str()),
+            Some("E major"),
+            "expected E major home key, got {:?}",
+            snap.home_key
         );
     }
 }

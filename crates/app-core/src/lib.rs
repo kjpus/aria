@@ -73,7 +73,7 @@ mod ai_library;
 mod context;
 mod playlist_import;
 mod remote_secrets;
-mod score_source;
+pub mod score_source;
 mod tonality_worker;
 
 use context::ContextService;
@@ -88,7 +88,8 @@ use playlist_import::{
 use remote_secrets::{
     merge_preserved_remote_secrets, redact_remote_target_for_ui, track_belongs_to_album_folder,
 };
-use tonality_worker::{build_metadata_hint_from_track, TonalityCoordinator};
+pub use tonality_worker::build_metadata_hint_from_track;
+use tonality_worker::TonalityCoordinator;
 
 static GLOBAL_PENDING_GDRIVE_AUTH: Mutex<Option<PendingAuthFlow>> = Mutex::const_new(None);
 static GLOBAL_LAST_COMPLETED_GDRIVE_TARGET: Mutex<Option<RemoteTarget>> = Mutex::const_new(None);

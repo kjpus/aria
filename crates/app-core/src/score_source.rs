@@ -64,9 +64,22 @@ fn now_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn load_or_fetch_when_in_rome_index_default(cancel: &AtomicBool) -> Option<Vec<String>> {
+    let cache_root = score_cache_root();
+    load_or_fetch_when_in_rome_index(&cache_root, cancel)
+}
+
+pub fn load_or_fetch_when_in_rome_analysis_default(
+    corpus_path: &str,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    let cache_root = score_cache_root();
+    load_or_fetch_when_in_rome_analysis(&cache_root, corpus_path, cancel)
+}
+
 /// Resolve a Tier 3 RomanText score source for the given track (local sidecar first, then
 /// cached/online When-in-Rome corpus). Returns `None` if no matching score source is available.
-pub(crate) fn resolve_score_source_blocking(
+pub fn resolve_score_source_blocking(
     audio_path: &Path,
     hint: &TonalityMetadataHint,
     cancel: &AtomicBool,
