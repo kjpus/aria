@@ -73,6 +73,7 @@ mod ai_library;
 mod context;
 mod playlist_import;
 mod remote_secrets;
+mod score_source;
 mod tonality_worker;
 
 use context::ContextService;

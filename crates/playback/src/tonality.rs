@@ -704,16 +704,10 @@ pub fn initial_snapshot(
     }
 
     let priors = parse_metadata_priors(hint);
-    let (effective_tier, stub_notice) = match mode {
-        TonalityAnalysisMode::Simple => (TonalityEffectiveTier::Simple, None),
-        TonalityAnalysisMode::Detailed => (
-            TonalityEffectiveTier::DetailedStub,
-            Some(
-                "Detailed (Tier 3) score-aligned analysis is a preview stub — using Simple (Tier 1+2) live audio & metadata analysis."
-                    .into(),
-            ),
-        ),
-        TonalityAnalysisMode::None => (TonalityEffectiveTier::None, None),
+    let effective_tier = match mode {
+        TonalityAnalysisMode::Simple => TonalityEffectiveTier::Simple,
+        TonalityAnalysisMode::Detailed => TonalityEffectiveTier::Detailed,
+        TonalityAnalysisMode::None => TonalityEffectiveTier::None,
     };
 
     let (initial_home_key, initial_home_source) =
@@ -736,19 +730,51 @@ pub fn initial_snapshot(
         tuning_cents: 0.0,
         tuning_hz: 440.0,
         tuning_label: None,
+        score_source: None,
         segments: Vec::new(),
-        stub_notice,
+        chord_events: Vec::new(),
+        stub_notice: None,
         error: None,
     }
 }
 
-/// Analyze an audio file in the requested mode, streaming progressive snapshots via `on_progress`.
+/// Analyze an audio file in the requested mode (without a score pack), streaming progressive snapshots.
 pub fn analyze_audio_file<F>(
     track_id: &str,
     path: &Path,
     duration_ms_hint: u64,
     mode: TonalityAnalysisMode,
     hint: &TonalityMetadataHint,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> TonalitySnapshot
+where
+    F: FnMut(TonalitySnapshot),
+{
+    analyze_audio_file_with_score(
+        track_id,
+        path,
+        duration_ms_hint,
+        mode,
+        hint,
+        None,
+        cancel,
+        on_progress,
+    )
+}
+
+/// Analyze an audio file in the requested mode.
+/// When `mode == Detailed` and `score_input` is provided, aligns decoded audio to the symbolic
+/// RomanText score via Banded DTW; if no score is available or alignment confidence is too low,
+/// falls back cleanly to Simple (Tier 1+2) analysis.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_audio_file_with_score<F>(
+    track_id: &str,
+    path: &Path,
+    duration_ms_hint: u64,
+    mode: TonalityAnalysisMode,
+    hint: &TonalityMetadataHint,
+    score_input: Option<&crate::score_align::ScoreSourceInput>,
     cancel: &AtomicBool,
     mut on_progress: F,
 ) -> TonalitySnapshot
@@ -760,17 +786,29 @@ where
     }
 
     let priors = parse_metadata_priors(hint);
-    let (effective_tier, stub_notice) = match mode {
+    let parsed_score = if mode == TonalityAnalysisMode::Detailed {
+        score_input.and_then(|src| {
+            crate::score_align::parse_romantext(&src.romantext)
+                .map(|parsed| (src.source_label.clone(), parsed))
+        })
+    } else {
+        None
+    };
+
+    let (fallback_tier, fallback_notice) = match mode {
         TonalityAnalysisMode::Simple => (TonalityEffectiveTier::Simple, None),
         TonalityAnalysisMode::Detailed => {
-            let _pack = try_load_detailed_score_pack_stub(hint);
-            (
-                TonalityEffectiveTier::DetailedStub,
-                Some(
-                    "Detailed (Tier 3) score-aligned analysis is a preview stub — using Simple (Tier 1+2) live audio & metadata analysis."
-                        .into(),
-                ),
-            )
+            if parsed_score.is_some() {
+                (TonalityEffectiveTier::Simple, None)
+            } else {
+                (
+                    TonalityEffectiveTier::Simple,
+                    Some(
+                        "No score analysis source found for this piece — using Simple (Tier 1+2) live analysis."
+                            .into(),
+                    ),
+                )
+            }
         }
         TonalityAnalysisMode::None => (TonalityEffectiveTier::None, None),
     };
@@ -782,9 +820,9 @@ where
                 track_id,
                 duration_ms_hint,
                 mode,
-                effective_tier,
+                fallback_tier,
                 &priors,
-                stub_notice,
+                fallback_notice,
                 format!("Could not open audio file for tonality analysis: {err}"),
             );
         }
@@ -810,9 +848,9 @@ where
                 track_id,
                 duration_ms_hint,
                 mode,
-                effective_tier,
+                fallback_tier,
                 &priors,
-                stub_notice,
+                fallback_notice,
                 format!("Unsupported audio container for tonality analysis: {err}"),
             );
         }
@@ -828,9 +866,9 @@ where
             track_id,
             duration_ms_hint,
             mode,
-            effective_tier,
+            fallback_tier,
             &priors,
-            stub_notice,
+            fallback_notice,
             "No decodable audio stream found.".into(),
         );
     };
@@ -859,9 +897,9 @@ where
                 track_id,
                 total_duration_ms,
                 mode,
-                effective_tier,
+                fallback_tier,
                 &priors,
-                stub_notice,
+                fallback_notice,
                 format!("Unsupported audio codec for tonality analysis: {err}"),
             );
         }
@@ -955,12 +993,12 @@ where
             let partial = build_snapshot_from_frames(
                 track_id,
                 mode,
-                effective_tier,
+                fallback_tier,
                 TonalityAnalysisStatus::Analyzing,
                 analyzed_ms,
                 effective_total,
                 &priors,
-                stub_notice.clone(),
+                fallback_notice.clone(),
                 &fine_frames,
                 &frame_energies,
                 tuning_cos_sum,
@@ -978,15 +1016,63 @@ where
     let analyzed_ms = ((fine_frames.len() as u64) * 1000) / (FRAMES_PER_SECOND as u64);
     let final_duration_ms = total_duration_ms.max(analyzed_ms);
 
+    // Attempt Tier 3 Banded DTW score alignment when Detailed mode has a parsed RomanText score
+    let mut final_fallback_notice = fallback_notice;
+    if let Some((source_label, parsed)) = parsed_score {
+        let fine_cents = if tuning_cos_sum.hypot(tuning_sin_sum) > 1e-6 {
+            let angle = tuning_sin_sum.atan2(tuning_cos_sum);
+            ((angle / (2.0 * std::f64::consts::PI)) * 100.0) as f32
+        } else {
+            0.0
+        };
+        let chroma_frames: Vec<[f32; 12]> = fine_frames
+            .iter()
+            .map(|fine| fold_fine_to_chroma(fine, fine_cents))
+            .collect();
+
+        if let Some(aligned) = crate::score_align::align_audio_to_score(
+            &chroma_frames,
+            &frame_energies,
+            final_duration_ms,
+            fine_cents,
+            priors.era == EraProfile::BaroqueClassical,
+            &parsed,
+        ) {
+            return TonalitySnapshot {
+                track_id: track_id.to_string(),
+                requested_mode: mode,
+                effective_tier: TonalityEffectiveTier::Detailed,
+                status: TonalityAnalysisStatus::Ready,
+                analyzed_ms: final_duration_ms,
+                duration_ms: final_duration_ms,
+                home_key: Some(aligned.home_key),
+                home_key_source: Some(format!("Score ({source_label})")),
+                era_profile: Some(priors.era.label().into()),
+                tuning_cents: aligned.tuning_cents,
+                tuning_hz: aligned.tuning_hz,
+                tuning_label: aligned.tuning_label,
+                score_source: Some(source_label),
+                segments: aligned.segments,
+                chord_events: aligned.chord_events,
+                stub_notice: None,
+                error: None,
+            };
+        }
+
+        final_fallback_notice = Some(format!(
+            "Score source ({source_label}) did not align confidently with this recording — using Simple (Tier 1+2) live analysis."
+        ));
+    }
+
     build_snapshot_from_frames(
         track_id,
         mode,
-        effective_tier,
+        fallback_tier,
         TonalityAnalysisStatus::Ready,
         final_duration_ms,
         final_duration_ms,
         &priors,
-        stub_notice,
+        final_fallback_notice,
         &fine_frames,
         &frame_energies,
         tuning_cos_sum,
@@ -1026,7 +1112,9 @@ fn error_snapshot(
         tuning_cents: 0.0,
         tuning_hz: 440.0,
         tuning_label: None,
+        score_source: None,
         segments: Vec::new(),
+        chord_events: Vec::new(),
         stub_notice,
         error: Some(error),
     }
@@ -1182,7 +1270,9 @@ fn build_snapshot_from_frames(
             tuning_cents: 0.0,
             tuning_hz: 440.0,
             tuning_label: None,
+            score_source: None,
             segments: Vec::new(),
+            chord_events: Vec::new(),
             stub_notice,
             error: None,
         };
@@ -1268,7 +1358,9 @@ fn build_snapshot_from_frames(
         tuning_cents,
         tuning_hz,
         tuning_label,
+        score_source: None,
         segments,
+        chord_events: Vec::new(),
         stub_notice,
         error: None,
     }
@@ -2043,8 +2135,8 @@ mod tests {
     }
 
     #[test]
-    fn detailed_mode_uses_stub_fallback_cleanly() {
-        let tmp = std::env::temp_dir().join("aria_tonality_detailed_stub_test.wav");
+    fn detailed_mode_falls_back_to_simple_when_no_score_available() {
+        let tmp = std::env::temp_dir().join("aria_tonality_detailed_fallback_test.wav");
         write_synth_wav(&tmp, 44_100, &[(5.0, &[48.0, 55.0, 60.0, 64.0, 67.0])], 440.0);
 
         let hint = TonalityMetadataHint {
@@ -2053,7 +2145,7 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let snap = analyze_audio_file(
-            "test-detailed-stub",
+            "test-detailed-fallback",
             &tmp,
             5_000,
             TonalityAnalysisMode::Detailed,
@@ -2065,8 +2157,75 @@ mod tests {
 
         assert_eq!(snap.status, TonalityAnalysisStatus::Ready);
         assert_eq!(snap.requested_mode, TonalityAnalysisMode::Detailed);
-        assert_eq!(snap.effective_tier, TonalityEffectiveTier::DetailedStub);
+        assert_eq!(snap.effective_tier, TonalityEffectiveTier::Simple);
         assert!(snap.stub_notice.is_some());
+    }
+
+    #[test]
+    fn detailed_mode_aligns_wav_to_romantext_score() {
+        let tmp = std::env::temp_dir().join("aria_tonality_detailed_aligned_test.wav");
+        write_synth_wav(
+            &tmp,
+            44_100,
+            &[
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C: I
+                (3.0, &[53.0, 60.0, 65.0, 69.0]), // C: IV
+                (3.0, &[55.0, 59.0, 62.0, 65.0]), // C: V7
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C: I
+                (3.0, &[55.0, 62.0, 67.0, 71.0]), // G: I
+                (3.0, &[50.0, 57.0, 62.0, 66.0]), // G: V
+                (3.0, &[55.0, 62.0, 67.0, 71.0]), // G: I
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C: I
+            ],
+            440.0,
+        );
+
+        let score = crate::score_align::ScoreSourceInput {
+            source_label: "When-in-Rome · Test K545".into(),
+            romantext: "\
+Composer: Mozart, Wolfgang Amadeus
+Title: K545-1
+Time Signature: 4/4
+m1 C: I
+m2 IV
+m3 V7
+m4 I
+m5 G: I
+m6 V
+m7 I
+m8 C: I
+"
+            .into(),
+        };
+
+        let hint = TonalityMetadataHint {
+            work: Some("Piano Sonata in C major, K. 545".into()),
+            composer: Some("Wolfgang Amadeus Mozart".into()),
+            catalog: Some("K. 545".into()),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let snap = analyze_audio_file_with_score(
+            "test-detailed-aligned",
+            &tmp,
+            24_000,
+            TonalityAnalysisMode::Detailed,
+            &hint,
+            Some(&score),
+            &cancel,
+            |_| {},
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(snap.status, TonalityAnalysisStatus::Ready);
+        assert_eq!(snap.effective_tier, TonalityEffectiveTier::Detailed);
+        assert_eq!(snap.score_source.as_deref(), Some("When-in-Rome · Test K545"));
+        assert!(snap.stub_notice.is_none());
+        assert_eq!(snap.home_key.as_ref().map(|k| k.label.as_str()), Some("C major"));
+        assert_eq!(snap.segments.len(), 3); // C -> G -> C
+        assert_eq!(snap.segments[1].key.as_ref().map(|k| k.label.as_str()), Some("G major"));
+        assert_eq!(snap.segments[1].measure.as_deref(), Some("m. 5–7"));
+        assert!(!snap.chord_events.is_empty());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use aria_domain::{
     AppEvent, PlaybackEvent, ScannedTrack, TonalityAnalysisMode, TonalityAnalysisStatus,
     TonalityEffectiveTier, TonalityMetadataHint, TonalitySnapshot,
 };
-use aria_playback::tonality::{analyze_audio_file, initial_snapshot};
+use aria_playback::tonality::{analyze_audio_file_with_score, initial_snapshot};
 use tokio::sync::broadcast;
 
 const TONALITY_CACHE_CAPACITY: usize = 16;
@@ -145,14 +145,23 @@ impl TonalityCoordinator {
                 .stack_size(2 * 1024 * 1024)
                 .spawn(move || {
                     let cancel_ref = cancel.as_ref();
+                    let score_input = if mode == TonalityAnalysisMode::Detailed {
+                        crate::score_source::resolve_score_source_blocking(&path, &hint, cancel_ref)
+                    } else {
+                        None
+                    };
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let events_prog = events.clone();
                     let coord_prog = Arc::clone(&coordinator);
-                    let final_snapshot = analyze_audio_file(
+                    let final_snapshot = analyze_audio_file_with_score(
                         &track_id,
                         &path,
                         duration_ms,
                         mode,
                         &hint,
+                        score_input.as_ref(),
                         cancel_ref,
                         |partial| {
                             if cancel_ref.load(Ordering::Relaxed) {
@@ -224,6 +233,7 @@ pub(crate) fn build_metadata_hint_from_track(track: &ScannedTrack) -> TonalityMe
         composer: first_field("composer"),
         genre: first_field("genre"),
         year: first_field("year"),
+        catalog: first_field("catalog"),
         key_tag,
     }
 }

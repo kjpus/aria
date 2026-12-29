@@ -12,6 +12,7 @@
     allow(dead_code)
 )]
 pub(crate) mod resample;
+pub mod score_align;
 mod service;
 pub mod tonality;
 

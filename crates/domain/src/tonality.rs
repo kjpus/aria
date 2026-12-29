@@ -85,6 +85,17 @@ pub struct TonalitySegment {
     pub chord: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TonalityChordEvent {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub measure: String,
+    pub chord: String,
+    #[serde(default)]
+    pub key_label: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TonalitySnapshot {
@@ -110,7 +121,11 @@ pub struct TonalitySnapshot {
     #[serde(default)]
     pub tuning_label: Option<String>,
     #[serde(default)]
+    pub score_source: Option<String>,
+    #[serde(default)]
     pub segments: Vec<TonalitySegment>,
+    #[serde(default)]
+    pub chord_events: Vec<TonalityChordEvent>,
     #[serde(default)]
     pub stub_notice: Option<String>,
     #[serde(default)]
@@ -128,6 +143,8 @@ pub struct TonalityMetadataHint {
     pub work: Option<String>,
     pub movement: Option<String>,
     pub composer: Option<String>,
+    #[serde(default)]
+    pub catalog: Option<String>,
     pub genre: Option<String>,
     pub year: Option<String>,
     pub key_tag: Option<String>,

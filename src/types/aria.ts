@@ -375,6 +375,14 @@ export type TonalitySegment = {
   chord?: string | null;
 };
 
+export type TonalityChordEvent = {
+  startMs: number;
+  endMs: number;
+  measure: string;
+  chord: string;
+  keyLabel?: string | null;
+};
+
 export type TonalitySnapshot = {
   trackId: string;
   requestedMode: TonalityAnalysisMode;
@@ -388,7 +396,9 @@ export type TonalitySnapshot = {
   tuningCents: number;
   tuningHz: number;
   tuningLabel?: string | null;
+  scoreSource?: string | null;
   segments: TonalitySegment[];
+  chordEvents?: TonalityChordEvent[];
   stubNotice?: string | null;
   error?: string | null;
 };

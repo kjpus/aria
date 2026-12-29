@@ -130,7 +130,7 @@ export function PlaybackSettingsPanel({
             >
               <option value="none">None (Off — hide tonality UI)</option>
               <option value="simple">Simple (Live audio + metadata priors)</option>
-              <option value="detailed">Detailed (Score-aligned — preview stub)</option>
+              <option value="detailed">Detailed (Score-aligned + Simple fallback)</option>
             </select>
           </div>
           <p className="dialog-section__note">
@@ -138,7 +138,7 @@ export function PlaybackSettingsPanel({
               ? 'Tonality analysis is turned off and all key/tonality UI elements are hidden.'
               : tonalityAnalysis === 'simple'
                 ? 'Tracks local keys and modulations in the background using classical metadata priors (home key, era, and historical pitch anchoring) without touching the real-time audio path.'
-                : 'Preview stub for Tier 3 score-aligned harmonic analysis. Until score packs are added, Aria falls back to Simple (Tier 1+2) live analysis.'}
+                : 'Aligns playback to human-annotated RomanText scores (local .rntxt sidecars or the When-in-Rome classical corpus, cached locally) for measure-synced keys and Roman-numeral chords. Automatically falls back to Simple (Tier 1+2) when no score matches.'}
           </p>
         </>
       ) : null}

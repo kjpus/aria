@@ -10,6 +10,7 @@ import type {
 import { buildPlayerSubtitle, formatDuration, joinField } from '../library/view-models';
 import { ChevronDownIcon, PlayerToggleIcon } from '../../components/Icons';
 import {
+  findActiveChordEvent,
   findActiveTonalitySegment,
   tonalityCategoryClass,
 } from '../now-playing/TonalityAnalysisCard';
@@ -127,6 +128,10 @@ export function PlayerBar({
     () => findActiveTonalitySegment(trackTonality, displayPositionMs)?.segment ?? null,
     [trackTonality, displayPositionMs],
   );
+  const activeChordEvent = useMemo(
+    () => findActiveChordEvent(trackTonality, displayPositionMs),
+    [trackTonality, displayPositionMs],
+  );
   const tonalityDurationMs = Math.max(
     duration,
     trackTonality?.durationMs ?? 0,
@@ -134,9 +139,18 @@ export function PlayerBar({
   );
   const tonalityPillTooltip = useMemo(() => {
     if (!trackTonality) return undefined;
-    const lines = [
-      `Tonality (${trackTonality.effectiveTier === 'detailed_stub' ? 'Detailed stub · Simple DSP' : 'Simple · Tier 1+2 DSP'})`,
-    ];
+    const tierDesc =
+      trackTonality.effectiveTier === 'detailed' && trackTonality.status === 'ready'
+        ? 'Detailed · Score-aligned'
+        : trackTonality.requestedMode === 'detailed' && trackTonality.status === 'analyzing'
+          ? 'Detailed · Matching score…'
+          : trackTonality.requestedMode === 'detailed'
+            ? 'Simple · Tier 1+2 fallback'
+            : 'Simple · Tier 1+2 DSP';
+    const lines = [`Tonality (${tierDesc})`];
+    if (trackTonality.scoreSource) {
+      lines.push(`Score: ${trackTonality.scoreSource}`);
+    }
     if (trackTonality.homeKey) {
       lines.push(`Home key: ${trackTonality.homeKey.label}`);
     }
@@ -148,12 +162,15 @@ export function PlayerBar({
     } else if (trackTonality.status === 'analyzing') {
       lines.push('Analyzing audio…');
     }
+    if (activeChordEvent) {
+      lines.push(`Chord: m. ${activeChordEvent.measure} · ${activeChordEvent.chord}`);
+    }
     if (trackTonality.tuningLabel) {
       lines.push(`Pitch: ${trackTonality.tuningLabel}`);
     }
     lines.push('Click to open Tonality Analysis');
     return lines.join('\n');
-  }, [trackTonality, activeTonalitySeg]);
+  }, [trackTonality, activeTonalitySeg, activeChordEvent]);
 
   useEffect(() => {
     setScrubPositionMs(null);

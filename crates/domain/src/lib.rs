@@ -59,8 +59,9 @@ pub use settings::{
     SettingsSnapshot, ThemePreference, TrackSortCriterion, TrackSortDirection, TrackTableSettings,
 };
 pub use tonality::{
-    TonalityAnalysisMode, TonalityAnalysisStatus, TonalityCategory, TonalityEffectiveTier,
-    TonalityKey, TonalityMetadataHint, TonalityMode, TonalitySegment, TonalitySnapshot,
+    TonalityAnalysisMode, TonalityAnalysisStatus, TonalityCategory, TonalityChordEvent,
+    TonalityEffectiveTier, TonalityKey, TonalityMetadataHint, TonalityMode, TonalitySegment,
+    TonalitySnapshot,
 };
 
 use serde::{Deserialize, Serialize};

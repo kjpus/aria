@@ -3,6 +3,7 @@ import { SectionCard } from '../../components/SectionCard';
 import type {
   TonalityAnalysisMode,
   TonalityCategory,
+  TonalityChordEvent,
   TonalitySegment,
   TonalitySnapshot,
 } from '../../types/aria';
@@ -29,6 +30,31 @@ export function findActiveTonalitySegment(
   }
   const last = tonality.segments.length - 1;
   return { segment: tonality.segments[last], index: last };
+}
+
+export function findActiveChordEvent(
+  tonality: TonalitySnapshot | null,
+  positionMs: number,
+): TonalityChordEvent | null {
+  const events = tonality?.chordEvents;
+  if (!events || events.length === 0) {
+    return null;
+  }
+  // Binary search for the active chord span
+  let lo = 0;
+  let hi = events.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const ev = events[mid];
+    if (positionMs < ev.startMs) {
+      hi = mid - 1;
+    } else if (positionMs >= ev.endMs && mid < events.length - 1) {
+      lo = mid + 1;
+    } else {
+      return ev;
+    }
+  }
+  return events[Math.max(0, Math.min(lo, events.length - 1))];
 }
 
 export function tonalityCategoryClass(category: TonalityCategory): string {
@@ -77,6 +103,11 @@ export function TonalityAnalysisCard({
   );
   const activeSeg = activeMatch?.segment ?? null;
   const activeIdx = activeMatch?.index ?? -1;
+
+  const activeChord = useMemo(
+    () => findActiveChordEvent(tonality, positionMs),
+    [tonality, positionMs],
+  );
 
   useEffect(() => {
     if (mode === 'none' || collapsed || activeIdx < 0) {
@@ -144,14 +175,27 @@ export function TonalityAnalysisCard({
   }
 
   const isAnalyzing = tonality?.status === 'analyzing';
-  const isDetailedStub =
-    mode === 'detailed' || tonality?.effectiveTier === 'detailed_stub';
-  const tierLabel = isDetailedStub
-    ? 'Detailed (Tier 3 stub → Simple DSP)'
-    : 'Simple (Tier 1+2 DSP)';
+  const isDetailedAligned =
+    tonality?.effectiveTier === 'detailed' && !isAnalyzing && Boolean(tonality?.scoreSource);
+  const tierLabel = isDetailedAligned
+    ? 'Detailed (Tier 3 · Score-aligned)'
+    : mode === 'detailed' && isAnalyzing
+      ? 'Detailed (Tier 3 · Matching score…)'
+      : mode === 'detailed'
+        ? 'Simple (Tier 1+2 fallback)'
+        : 'Simple (Tier 1+2 DSP)';
 
   const headerAction = (
     <div className="tonality-card__header-summary">
+      {activeChord ? (
+        <span
+          className="tonality-chord-chip"
+          title={`Measure ${activeChord.measure} · ${activeChord.chord} in ${activeChord.keyLabel}`}
+        >
+          <span className="tonality-chord-chip__measure">m. {activeChord.measure}</span>
+          <span>{activeChord.chord}</span>
+        </span>
+      ) : null}
       {activeSeg ? (
         <span
           className={`tonality-pill ${tonalityCategoryClass(activeSeg.category)}`}
@@ -197,7 +241,7 @@ export function TonalityAnalysisCard({
       <div className="tonality-card">
         {tonality?.stubNotice ? (
           <div className="tonality-card__stub-notice" role="status">
-            <strong>Detailed (Tier 3) Preview Stub:</strong> {tonality.stubNotice}
+            <strong>Tier 3 fallback:</strong> {tonality.stubNotice}
           </div>
         ) : null}
 
@@ -249,6 +293,16 @@ export function TonalityAnalysisCard({
                   </span>
                 </span>
               ) : null}
+
+              {activeChord ? (
+                <span
+                  className="tonality-chord-chip"
+                  title={`Score-aligned chord at measure ${activeChord.measure} (${activeChord.keyLabel})`}
+                >
+                  <span className="tonality-chord-chip__measure">m. {activeChord.measure}</span>
+                  <span>{activeChord.chord}</span>
+                </span>
+              ) : null}
             </div>
           </div>
 
@@ -262,6 +316,12 @@ export function TonalityAnalysisCard({
                 ) : null}
               </span>
             ) : null}
+            {tonality?.scoreSource ? (
+              <span className="tonality-meta-chip tonality-meta-chip--accent">
+                <span className="tonality-meta-chip__label">Score</span>
+                <strong>{tonality.scoreSource}</strong>
+              </span>
+            ) : null}
             {tonality?.tuningLabel ? (
               <span className="tonality-meta-chip tonality-meta-chip--accent">
                 {tonality.tuningLabel}
@@ -269,7 +329,9 @@ export function TonalityAnalysisCard({
             ) : null}
             {activeSeg ? (
               <span className="tonality-meta-chip">
-                <span className="tonality-meta-chip__label">Confidence</span>
+                <span className="tonality-meta-chip__label">
+                  {isDetailedAligned ? 'Alignment' : 'Confidence'}
+                </span>
                 <strong>{Math.round(activeSeg.confidence * 100)}%</strong>
               </span>
             ) : null}
@@ -282,7 +344,7 @@ export function TonalityAnalysisCard({
             <div className="tonality-ribbon-header">
               <span className="tonality-ribbon-caption">
                 {previewSeg
-                  ? `${hoveredIdx !== null ? 'Jump to' : 'Now'}: ${previewSeg.key?.label ?? 'Chromatic / ambiguous'} (${previewSeg.romanNumeral}) · ${formatDuration(previewSeg.startMs)}–${formatDuration(previewSeg.endMs)}`
+                  ? `${hoveredIdx !== null ? 'Jump to' : 'Now'}: ${previewSeg.key?.label ?? 'Chromatic / ambiguous'} (${previewSeg.romanNumeral})${previewSeg.measure ? ` · ${previewSeg.measure}` : ''} · ${formatDuration(previewSeg.startMs)}–${formatDuration(previewSeg.endMs)}`
                   : 'Click any tonal segment to seek'}
               </span>
               <div className="tonality-legend" aria-hidden="true">
@@ -329,7 +391,7 @@ export function TonalityAnalysisCard({
                       width: `${widthPct}%`,
                       opacity: isFutureInLive ? 0.28 : undefined,
                     }}
-                    title={`${seg.key?.label ?? 'Chromatic / ambiguous'} (${seg.romanNumeral}) · ${formatDuration(seg.startMs)}`}
+                    title={`${seg.key?.label ?? 'Chromatic / ambiguous'} (${seg.romanNumeral})${seg.measure ? ` · ${seg.measure}` : ''} · ${formatDuration(seg.startMs)}`}
                     type="button"
                   >
                     {widthPct >= 12 ? (
@@ -401,7 +463,9 @@ export function TonalityAnalysisCard({
 
             <div className="tonality-outline-card">
               <div className="tonality-outline-card__header">
-                <span>Detected Key Timeline</span>
+                <span>
+                  {isDetailedAligned ? 'Score-Aligned Key Timeline' : 'Detected Key Timeline'}
+                </span>
                 <small>Click to seek</small>
               </div>
               <div
@@ -416,12 +480,22 @@ export function TonalityAnalysisCard({
               >
                 {tonality.segments.map((seg, idx) => {
                   const isActive = idx === activeIdx;
+                  const detailText = seg.measure
+                    ? seg.chord
+                      ? `${seg.measure} · ${seg.chord}`
+                      : seg.section
+                        ? `${seg.measure} · ${seg.section}`
+                        : `${seg.measure} · ${seg.relationLabel}`
+                    : seg.section
+                      ? seg.section
+                      : seg.relationLabel;
                   return (
                     <button
                       className={`tonality-outline-row${isActive ? ' tonality-outline-row--active' : ''}`}
                       key={`${seg.startMs}-${idx}`}
                       onClick={() => void onSeek(seg.startMs)}
                       ref={isActive ? activeRowRef : null}
+                      title={detailText}
                       type="button"
                     >
                       <span
@@ -431,9 +505,7 @@ export function TonalityAnalysisCard({
                         {seg.key?.label ?? 'Chromatic'}
                       </span>
                       <span className="tonality-outline-row__roman">{seg.romanNumeral}</span>
-                      <span className="tonality-outline-row__rel">
-                        {seg.section ? `${seg.measure ? `${seg.measure} · ` : ''}${seg.section}` : seg.relationLabel}
-                      </span>
+                      <span className="tonality-outline-row__rel">{detailText}</span>
                       <span className="tonality-outline-row__time">
                         {formatDuration(seg.startMs)}
                       </span>
