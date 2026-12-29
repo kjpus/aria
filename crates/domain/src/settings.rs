@@ -399,6 +399,8 @@ pub struct SettingsSnapshot {
     pub ai_notes: AiNotesSettings,
     #[serde(default)]
     pub catalog_export: CatalogExportSettings,
+    #[serde(default)]
+    pub tonality_analysis: crate::TonalityAnalysisMode,
 }
 
 impl Default for SettingsSnapshot {
@@ -416,6 +418,7 @@ impl Default for SettingsSnapshot {
             logging: crate::logging::LoggingSettings::default(),
             ai_notes: AiNotesSettings::default(),
             catalog_export: CatalogExportSettings::default(),
+            tonality_analysis: crate::TonalityAnalysisMode::default(),
         }
     }
 }

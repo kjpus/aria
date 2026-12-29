@@ -1473,6 +1473,7 @@ mod tests {
             logging: Default::default(),
             ai_notes: Default::default(),
             catalog_export: Default::default(),
+            tonality_analysis: Default::default(),
         };
         let playback = PlaybackSessionSnapshot {
             queue: vec![PlayTrackRequest {

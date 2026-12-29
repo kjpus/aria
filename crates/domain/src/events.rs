@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     LibrarySnapshot, OutputDeviceSnapshot, PlaybackSnapshot, PlaylistSnapshot, ScanProgress,
-    SettingsSnapshot,
+    SettingsSnapshot, TonalitySnapshot,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +17,7 @@ pub enum LibraryEvent {
 pub enum PlaybackEvent {
     SnapshotChanged(PlaybackSnapshot),
     OutputDevicesChanged(Vec<OutputDeviceSnapshot>),
+    TonalityChanged(TonalitySnapshot),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

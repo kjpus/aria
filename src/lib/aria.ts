@@ -1598,6 +1598,29 @@ export async function updateRemoteStorageOnly(
   return invoke<SettingsSnapshot>('update_remote_storage_only', { enabled });
 }
 
+export async function updateTonalityAnalysisMode(
+  mode: import('../types/aria').TonalityAnalysisMode,
+): Promise<SettingsSnapshot> {
+  if (!isTauriRuntime) {
+    previewBootstrap = {
+      ...previewBootstrap,
+      settings: {
+        ...previewBootstrap.settings,
+        tonalityAnalysis: mode,
+      },
+    };
+    return previewBootstrap.settings;
+  }
+  return invoke<SettingsSnapshot>('update_tonality_analysis_mode', { mode });
+}
+
+export async function getTonalitySnapshot(): Promise<import('../types/aria').TonalitySnapshot | null> {
+  if (!isTauriRuntime) {
+    return null;
+  }
+  return invoke<import('../types/aria').TonalitySnapshot | null>('get_tonality_snapshot');
+}
+
 export async function updateAndroidAutoTitleScroll(
   enabled: boolean,
 ): Promise<SettingsSnapshot> {

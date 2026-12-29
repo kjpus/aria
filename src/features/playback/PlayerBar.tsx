@@ -1,9 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { HoverScrollText } from '../albums/HoverScrollText';
 import { toLocalImageSrc } from '../../lib/runtime';
-import type { PlaybackSnapshot, ScannedTrack } from '../../types/aria';
+import type {
+  PlaybackSnapshot,
+  ScannedTrack,
+  TonalityAnalysisMode,
+  TonalitySnapshot,
+} from '../../types/aria';
 import { buildPlayerSubtitle, formatDuration, joinField } from '../library/view-models';
 import { ChevronDownIcon, PlayerToggleIcon } from '../../components/Icons';
+import {
+  findActiveTonalitySegment,
+  tonalityCategoryClass,
+} from '../now-playing/TonalityAnalysisCard';
 
 const SLEEP_TIMER_PRESETS_MINUTES = [15, 30, 45, 60, 90] as const;
 
@@ -13,6 +22,8 @@ type PlayerBarProps = {
   volume: number;
   isFavorited: boolean;
   isPlayerPaneActive?: boolean;
+  tonalityMode?: TonalityAnalysisMode;
+  tonality?: TonalitySnapshot | null;
   onPrevious: () => void;
   onPlay: () => void;
   onStop: () => void;
@@ -22,6 +33,7 @@ type PlayerBarProps = {
   onFavorite: () => void;
   onUnfavorite: () => void;
   onTogglePlayerPane?: () => void;
+  onOpenTonality?: () => void;
 };
 
 export function PlayerBar({
@@ -30,6 +42,8 @@ export function PlayerBar({
   volume,
   isFavorited,
   isPlayerPaneActive = false,
+  tonalityMode = 'simple',
+  tonality = null,
   onPrevious,
   onPlay,
   onStop,
@@ -39,6 +53,7 @@ export function PlayerBar({
   onFavorite,
   onUnfavorite,
   onTogglePlayerPane,
+  onOpenTonality,
 }: PlayerBarProps) {
   const progressRef = useRef<HTMLDivElement>(null);
   const sleepMenuRef = useRef<HTMLDivElement>(null);
@@ -102,6 +117,43 @@ export function PlayerBar({
     playback.currentQueueIndex + 1 < playback.queue.length;
   const outputDeviceName = formatOutputDeviceName(playback.outputDevice.name);
   const outputMode = formatOutputMode(playback.outputDevice.backend);
+
+  const activeTrackId = currentTrack?.id ?? playback.currentTrack?.id ?? null;
+  const trackTonality =
+    tonalityMode !== 'none' && tonality && activeTrackId && tonality.trackId === activeTrackId
+      ? tonality
+      : null;
+  const activeTonalitySeg = useMemo(
+    () => findActiveTonalitySegment(trackTonality, displayPositionMs)?.segment ?? null,
+    [trackTonality, displayPositionMs],
+  );
+  const tonalityDurationMs = Math.max(
+    duration,
+    trackTonality?.durationMs ?? 0,
+    trackTonality?.analyzedMs ?? 0,
+  );
+  const tonalityPillTooltip = useMemo(() => {
+    if (!trackTonality) return undefined;
+    const lines = [
+      `Tonality (${trackTonality.effectiveTier === 'detailed_stub' ? 'Detailed stub · Simple DSP' : 'Simple · Tier 1+2 DSP'})`,
+    ];
+    if (trackTonality.homeKey) {
+      lines.push(`Home key: ${trackTonality.homeKey.label}`);
+    }
+    if (activeTonalitySeg) {
+      const localText = activeTonalitySeg.key
+        ? `${activeTonalitySeg.key.label} (${activeTonalitySeg.romanNumeral} · ${activeTonalitySeg.relationLabel})`
+        : activeTonalitySeg.relationLabel;
+      lines.push(`Current: ${localText}`);
+    } else if (trackTonality.status === 'analyzing') {
+      lines.push('Analyzing audio…');
+    }
+    if (trackTonality.tuningLabel) {
+      lines.push(`Pitch: ${trackTonality.tuningLabel}`);
+    }
+    lines.push('Click to open Tonality Analysis');
+    return lines.join('\n');
+  }, [trackTonality, activeTonalitySeg]);
 
   useEffect(() => {
     setScrubPositionMs(null);
@@ -381,64 +433,102 @@ export function PlayerBar({
 
         <div className="player-bar__timeline">
           <span>{formatDuration(displayPositionMs)}</span>
-          <div
-            className="player-progress"
-            onPointerLeave={handlePreviewLeave}
-            onPointerMove={(event) => handlePreviewMove(event.clientX)}
-            ref={progressRef}
-          >
-            <div className="player-progress__fill" style={{ width: `${progress}%` }} />
-            {previewMs !== null ? (
-              <div
-                className="player-progress__preview"
-                style={{ left: `${previewProgress}%` }}
-              >
-                {formatDuration(previewMs)}
+          <div className="player-progress-stack">
+            <div
+              className="player-progress"
+              onPointerLeave={handlePreviewLeave}
+              onPointerMove={(event) => handlePreviewMove(event.clientX)}
+              ref={progressRef}
+            >
+              <div className="player-progress__fill" style={{ width: `${progress}%` }} />
+              {previewMs !== null ? (
+                <div
+                  className="player-progress__preview"
+                  style={{ left: `${previewProgress}%` }}
+                >
+                  {formatDuration(previewMs)}
+                </div>
+              ) : null}
+              <input
+                aria-label="Seek playback position"
+                className="player-progress__range"
+                disabled={duration <= 0}
+                max={duration || 1}
+                min={0}
+                onBlur={(event) => {
+                  if (isScrubbing) {
+                    commitScrub(Number(event.currentTarget.value));
+                  }
+                }}
+                onChange={(event) => {
+                  updateScrub(Number(event.currentTarget.value));
+                }}
+                onKeyDown={() => beginScrub()}
+                onKeyUp={(event) => {
+                  updateScrub(Number(event.currentTarget.value));
+                  commitScrub(Number(event.currentTarget.value));
+                }}
+                onPointerDown={(event) => {
+                  beginScrub();
+                  handlePreviewMove(event.clientX);
+                }}
+                onPointerCancel={() => {
+                  setIsScrubbing(false);
+                  setScrubPositionMs(null);
+                  setPreviewPositionMs(null);
+                }}
+                onPointerUp={(event) => {
+                  updateScrub(Number(event.currentTarget.value));
+                  handlePreviewMove(event.clientX);
+                  commitScrub(Number(event.currentTarget.value));
+                }}
+                step={Math.max(100, Math.round(duration / 1000))}
+                type="range"
+                value={duration > 0 ? displayPositionMs : 0}
+              />
+            </div>
+            {trackTonality && trackTonality.segments.length > 0 && tonalityDurationMs > 0 ? (
+              <div aria-hidden="true" className="player-bar__tonality-ribbon">
+                {trackTonality.segments.map((seg, idx) => (
+                  <span
+                    className={`player-bar__tonality-seg ${tonalityCategoryClass(seg.category)}`}
+                    key={`${seg.startMs}-${idx}`}
+                    style={{
+                      width: `${Math.max(0.5, ((seg.endMs - seg.startMs) / tonalityDurationMs) * 100)}%`,
+                    }}
+                  />
+                ))}
               </div>
             ) : null}
-            <input
-              aria-label="Seek playback position"
-              className="player-progress__range"
-              disabled={duration <= 0}
-              max={duration || 1}
-              min={0}
-              onBlur={(event) => {
-                if (isScrubbing) {
-                  commitScrub(Number(event.currentTarget.value));
-                }
-              }}
-              onChange={(event) => {
-                updateScrub(Number(event.currentTarget.value));
-              }}
-              onKeyDown={() => beginScrub()}
-              onKeyUp={(event) => {
-                updateScrub(Number(event.currentTarget.value));
-                commitScrub(Number(event.currentTarget.value));
-              }}
-              onPointerDown={(event) => {
-                beginScrub();
-                handlePreviewMove(event.clientX);
-              }}
-              onPointerCancel={() => {
-                setIsScrubbing(false);
-                setScrubPositionMs(null);
-                setPreviewPositionMs(null);
-              }}
-              onPointerUp={(event) => {
-                updateScrub(Number(event.currentTarget.value));
-                handlePreviewMove(event.clientX);
-                commitScrub(Number(event.currentTarget.value));
-              }}
-              step={Math.max(100, Math.round(duration / 1000))}
-              type="range"
-              value={duration > 0 ? displayPositionMs : 0}
-            />
           </div>
           <span>{formatDuration(duration)}</span>
         </div>
       </div>
 
       <div className="player-bar__facts">
+        {tonalityMode !== 'none' && trackTonality && (activeTonalitySeg || trackTonality.homeKey || trackTonality.status === 'analyzing') ? (
+          <button
+            className={`tonality-pill tonality-pill--button player-bar__tonality-pill ${
+              activeTonalitySeg
+                ? tonalityCategoryClass(activeTonalitySeg.category)
+                : 'tonality-cat--home'
+            }`}
+            onClick={() => onOpenTonality?.()}
+            title={tonalityPillTooltip}
+            type="button"
+          >
+            <span className="tonality-pill__dot" />
+            <span>
+              {activeTonalitySeg
+                ? (activeTonalitySeg.key?.shortLabel ?? 'Chrom.')
+                : (trackTonality.homeKey?.shortLabel ?? 'Key…')}
+            </span>
+            {activeTonalitySeg && activeTonalitySeg.romanNumeral !== '—' ? (
+              <span className="tonality-pill__rel">· {activeTonalitySeg.romanNumeral}</span>
+            ) : null}
+          </button>
+        ) : null}
+
         {!isMobileOrTablet ? (
           <label
             className="player-bar__volume"
@@ -453,7 +543,7 @@ export function PlayerBar({
               max={100}
               min={0}
               onChange={(event) => {
-                const nextVolumePercent = Number(event.currentTarget.value);
+                const nextVolumePercent = Number(event.target.value);
                 setDraftVolumePercent(nextVolumePercent);
                 void onVolumeChange(nextVolumePercent / 100);
               }}

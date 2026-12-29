@@ -1,0 +1,1849 @@
+//! Real-time classical key and tonality analysis.
+//!
+//! - **Simple (Tier 1 + 2)**: Metadata-prior guided DSP using a Symphonia background
+//!   decoder, Hann-windowed `realfft` bass-weighted chromagram, circular-mean tuning
+//!   estimation (with Baroque A=415 Hz / transposition anchoring), Albrecht-Shanahan
+//!   classical key profiles, and a 24-state music-theoretic Viterbi HMM.
+//! - **Detailed (Tier 3)**: Stubbed score-alignment entry point that gracefully falls
+//!   back to Simple (Tier 1 + 2) until score alignment packs are added.
+//!
+//! This module always runs on background worker threads and never touches real-time
+//! audio render callbacks or SQLite.
+
+use std::{
+    f32::consts::PI,
+    fs::File,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+
+use aria_domain::{
+    TonalityAnalysisMode, TonalityAnalysisStatus, TonalityCategory, TonalityEffectiveTier,
+    TonalityKey, TonalityMetadataHint, TonalityMode, TonalitySegment, TonalitySnapshot,
+};
+use realfft::RealFftPlanner;
+use symphonia::{
+    core::{
+        audio::SampleBuffer,
+        codecs::{DecoderOptions, CODEC_TYPE_NULL},
+        errors::Error as SymphoniaError,
+        formats::FormatOptions,
+        io::MediaSourceStream,
+        meta::MetadataOptions,
+        probe::Hint,
+    },
+    default::{get_codecs, get_probe},
+};
+
+const FFT_SIZE: usize = 4096;
+const SUB_BINS_PER_SEMITONE: usize = 3;
+const CHROMA_FINE_BINS: usize = 12 * SUB_BINS_PER_SEMITONE;
+const FRAMES_PER_SECOND: usize = 4;
+const MIN_FREQ_HZ: f32 = 65.41; // C2
+const MAX_FREQ_HZ: f32 = 3520.0; // A7
+const BASS_CUTOFF_HZ: f32 = 261.63; // C4
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(300);
+const MIN_SEGMENT_DURATION_MS: u64 = 2_500;
+
+/// Albrecht & Shanahan (2013) classical major key profile (C..B).
+const MAJOR_PROFILE: [f32; 12] = [
+    0.238, 0.006, 0.111, 0.006, 0.137, 0.094, 0.016, 0.214, 0.009, 0.080, 0.008, 0.081,
+];
+
+/// Albrecht & Shanahan (2013) classical minor key profile (c..b).
+const MINOR_PROFILE: [f32; 12] = [
+    0.220, 0.006, 0.104, 0.123, 0.019, 0.103, 0.012, 0.214, 0.062, 0.022, 0.061, 0.052,
+];
+
+const MAJOR_NAMES: [&str; 12] = [
+    "C", "D♭", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B",
+];
+
+const MINOR_NAMES: [&str; 12] = [
+    "C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "G♯", "A", "B♭", "B",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EraProfile {
+    BaroqueClassical,
+    Romantic,
+    PostTonal,
+    Standard,
+}
+
+impl EraProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BaroqueClassical => "Baroque / Classical",
+            Self::Romantic => "Romantic / Impressionist",
+            Self::PostTonal => "20th-c / Post-tonal",
+            Self::Standard => "Standard tonal",
+        }
+    }
+
+    fn close_transition_penalty(self) -> f32 {
+        match self {
+            Self::BaroqueClassical => 0.56,
+            Self::Romantic => 0.40,
+            Self::PostTonal => 0.44,
+            Self::Standard => 0.48,
+        }
+    }
+
+    fn distant_transition_penalty(self) -> f32 {
+        match self {
+            Self::BaroqueClassical => 0.98,
+            Self::Romantic => 0.68,
+            Self::PostTonal => 0.72,
+            Self::Standard => 0.84,
+        }
+    }
+
+    fn ambiguity_corr_floor(self) -> f32 {
+        match self {
+            Self::BaroqueClassical => 0.34,
+            Self::Romantic => 0.36,
+            Self::PostTonal => 0.52,
+            Self::Standard => 0.36,
+        }
+    }
+
+    fn ambiguity_margin_floor(self) -> f32 {
+        match self {
+            Self::BaroqueClassical => 0.025,
+            Self::Romantic => 0.028,
+            Self::PostTonal => 0.060,
+            Self::Standard => 0.030,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeKeyConfidence {
+    /// Explicit track/movement tag or movement title key.
+    MovementOrTag,
+    /// Parent work title key (inner movements may be in a closely related key).
+    WorkLevel,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedMetadataPriors {
+    pub home_key: Option<TonalityKey>,
+    pub home_key_source: Option<String>,
+    pub home_key_confidence: Option<HomeKeyConfidence>,
+    pub era: EraProfile,
+}
+
+/// Reserved stub structure for future Tier 3 score-aligned packs (e.g., When-in-Rome / DCML).
+#[derive(Debug, Clone)]
+pub struct DetailedScorePackStub {
+    pub pack_id: String,
+}
+
+/// Construct a canonical `TonalityKey` with Unicode accidentals and Circle-of-Fifths index.
+pub fn make_key(pitch_class: u8, mode: TonalityMode) -> TonalityKey {
+    let pc = pitch_class % 12;
+    let circle_index = match mode {
+        TonalityMode::Major => ((pc as usize * 7) % 12) as u8,
+        TonalityMode::Minor => ((((pc as usize) + 3) * 7) % 12) as u8,
+    };
+    let (label, short_label) = match mode {
+        TonalityMode::Major => (
+            format!("{} major", MAJOR_NAMES[pc as usize]),
+            format!("{} maj", MAJOR_NAMES[pc as usize]),
+        ),
+        TonalityMode::Minor => (
+            format!("{} minor", MINOR_NAMES[pc as usize]),
+            format!("{} min", MINOR_NAMES[pc as usize]),
+        ),
+    };
+    TonalityKey {
+        pitch_class: pc,
+        mode,
+        circle_index,
+        label,
+        short_label,
+    }
+}
+
+fn state_to_key(state: usize) -> TonalityKey {
+    if state < 12 {
+        make_key(state as u8, TonalityMode::Major)
+    } else {
+        make_key((state - 12) as u8, TonalityMode::Minor)
+    }
+}
+
+fn key_to_state(key: &TonalityKey) -> usize {
+    match key.mode {
+        TonalityMode::Major => (key.pitch_class % 12) as usize,
+        TonalityMode::Minor => 12 + (key.pitch_class % 12) as usize,
+    }
+}
+
+fn signed_fifths_distance(from_idx: u8, to_idx: u8) -> i8 {
+    let mut diff = ((to_idx as i16 - from_idx as i16).rem_euclid(12)) as i8;
+    if diff > 6 {
+        diff -= 12;
+    }
+    diff
+}
+
+/// Compute Roman numeral, descriptive relation, and semantic color category relative to `home`.
+pub fn describe_key_relation(
+    home: &TonalityKey,
+    local: &TonalityKey,
+) -> (String, String, TonalityCategory) {
+    let semitones = (local.pitch_class + 12 - home.pitch_class) % 12;
+    let fifths = signed_fifths_distance(home.circle_index, local.circle_index);
+
+    if semitones == 0 && local.mode == home.mode {
+        let roman = if home.mode == TonalityMode::Major {
+            "I"
+        } else {
+            "i"
+        };
+        return (
+            roman.into(),
+            "Tonic (Home)".into(),
+            TonalityCategory::Home,
+        );
+    }
+
+    if semitones == 0 && local.mode != home.mode {
+        return match local.mode {
+            TonalityMode::Major => (
+                "I".into(),
+                "Parallel major".into(),
+                TonalityCategory::Parallel,
+            ),
+            TonalityMode::Minor => (
+                "i".into(),
+                "Parallel minor".into(),
+                TonalityCategory::Parallel,
+            ),
+        };
+    }
+
+    // Relative major / minor share circle_index
+    if fifths == 0 && local.mode != home.mode {
+        return match (home.mode, local.mode) {
+            (TonalityMode::Minor, TonalityMode::Major) => (
+                "III".into(),
+                "Relative major".into(),
+                TonalityCategory::Flat,
+            ),
+            (TonalityMode::Major, TonalityMode::Minor) => (
+                "vi".into(),
+                "Relative minor".into(),
+                TonalityCategory::Flat,
+            ),
+            _ => unreachable!(),
+        };
+    }
+
+    let roman = roman_numeral_for_interval(home.mode, semitones, local.mode);
+    let relation = match (home.mode, semitones, local.mode) {
+        (_, 7, TonalityMode::Major) => "Dominant",
+        (_, 7, TonalityMode::Minor) => "Dominant minor",
+        (_, 5, TonalityMode::Major) => "Subdominant",
+        (_, 5, TonalityMode::Minor) => "Subdominant minor",
+        (TonalityMode::Major, 2, TonalityMode::Minor) => "Supertonic",
+        (TonalityMode::Major, 4, TonalityMode::Minor) => "Mediant",
+        (TonalityMode::Minor, 8, TonalityMode::Major) => "Submediant",
+        (TonalityMode::Minor, 10, TonalityMode::Major) => "Subtonic",
+        (TonalityMode::Major, 8, TonalityMode::Major) => "Flat submediant",
+        (TonalityMode::Major, 3, TonalityMode::Major) => "Flat mediant",
+        (TonalityMode::Major, 10, TonalityMode::Major) => "Flat subtonic",
+        (_, 1, TonalityMode::Major) => "Neapolitan",
+        _ if fifths.abs() <= 2 => "Closely related",
+        _ => "Distant key",
+    };
+
+    let category = if fifths.abs() >= 3 {
+        TonalityCategory::Remote
+    } else if fifths > 0 {
+        TonalityCategory::Sharp
+    } else {
+        TonalityCategory::Flat
+    };
+
+    (roman.into(), relation.into(), category)
+}
+
+fn roman_numeral_for_interval(
+    home_mode: TonalityMode,
+    semitones: u8,
+    local_mode: TonalityMode,
+) -> &'static str {
+    let major = local_mode == TonalityMode::Major;
+    match (home_mode, semitones, major) {
+        (_, 0, true) => "I",
+        (_, 0, false) => "i",
+        (_, 1, true) => "♭II",
+        (_, 1, false) => "♭ii",
+        (_, 2, true) => "II",
+        (_, 2, false) => "ii",
+        (TonalityMode::Minor, 3, true) => "III",
+        (TonalityMode::Minor, 3, false) => "iii",
+        (TonalityMode::Major, 3, true) => "♭III",
+        (TonalityMode::Major, 3, false) => "♭iii",
+        (_, 4, true) => "III",
+        (_, 4, false) => "iii",
+        (_, 5, true) => "IV",
+        (_, 5, false) => "iv",
+        (_, 6, true) => "♯IV",
+        (_, 6, false) => "♯iv",
+        (_, 7, true) => "V",
+        (_, 7, false) => "v",
+        (TonalityMode::Minor, 8, true) => "VI",
+        (TonalityMode::Minor, 8, false) => "vi",
+        (TonalityMode::Major, 8, true) => "♭VI",
+        (TonalityMode::Major, 8, false) => "♭vi",
+        (_, 9, true) => "VI",
+        (_, 9, false) => "vi",
+        (TonalityMode::Minor, 10, true) => "VII",
+        (TonalityMode::Minor, 10, false) => "vii",
+        (TonalityMode::Major, 10, true) => "♭VII",
+        (TonalityMode::Major, 10, false) => "♭vii",
+        (_, 11, true) => "VII",
+        (_, 11, false) => "vii",
+        _ => "—",
+    }
+}
+
+/// Extract Tier 1 (home key) and Tier 2 (composer / era) priors from classical track metadata.
+pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPriors {
+    let era = classify_era(
+        hint.composer.as_deref(),
+        hint.year.as_deref(),
+        hint.genre.as_deref(),
+    );
+
+    if let Some(tag) = hint.key_tag.as_deref() {
+        if let Some(key) = parse_key_tag(tag) {
+            return ParsedMetadataPriors {
+                home_key: Some(key),
+                home_key_source: Some("Tag (KEY)".into()),
+                home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
+                era,
+            };
+        }
+    }
+
+    if let Some(movement) = hint.movement.as_deref() {
+        if let Some(key) = parse_key_from_classical_title(movement) {
+            return ParsedMetadataPriors {
+                home_key: Some(key),
+                home_key_source: Some("Movement metadata".into()),
+                home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
+                era,
+            };
+        }
+    }
+
+    if let Some(work) = hint.work.as_deref() {
+        if let Some(key) = parse_key_from_classical_title(work) {
+            return ParsedMetadataPriors {
+                home_key: Some(key),
+                home_key_source: Some("Work metadata".into()),
+                home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
+                era,
+            };
+        }
+    }
+
+    if let Some(title) = hint.title.as_deref() {
+        if let Some(key) = parse_key_from_classical_title(title) {
+            return ParsedMetadataPriors {
+                home_key: Some(key),
+                home_key_source: Some("Track metadata".into()),
+                home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
+                era,
+            };
+        }
+    }
+
+    ParsedMetadataPriors {
+        home_key: None,
+        home_key_source: None,
+        home_key_confidence: None,
+        era,
+    }
+}
+
+fn classify_era(composer: Option<&str>, year: Option<&str>, genre: Option<&str>) -> EraProfile {
+    let combined = format!(
+        "{} {}",
+        composer.unwrap_or_default().to_lowercase(),
+        genre.unwrap_or_default().to_lowercase()
+    );
+
+    const POST_TONAL: &[&str] = &[
+        "schoenberg",
+        "schönberg",
+        "webern",
+        "berg",
+        "boulez",
+        "stockhausen",
+        "xenakis",
+        "ligeti",
+        "penderecki",
+        "cage",
+        "babbitt",
+        "carter",
+        "ferneyhough",
+        "atonal",
+        "serial",
+    ];
+    if POST_TONAL.iter().any(|kw| combined.contains(kw)) {
+        return EraProfile::PostTonal;
+    }
+
+    const BAROQUE_CLASSICAL: &[&str] = &[
+        "bach",
+        "handel",
+        "händel",
+        "vivaldi",
+        "scarlatti",
+        "telemann",
+        "purcell",
+        "monteverdi",
+        "corelli",
+        "rameau",
+        "couperin",
+        "pergolesi",
+        "haydn",
+        "mozart",
+        "gluck",
+        "boccherini",
+        "clementi",
+        "beethoven",
+        "baroque",
+    ];
+    if BAROQUE_CLASSICAL.iter().any(|kw| combined.contains(kw)) {
+        return EraProfile::BaroqueClassical;
+    }
+
+    const ROMANTIC: &[&str] = &[
+        "schubert",
+        "schumann",
+        "chopin",
+        "brahms",
+        "mendelssohn",
+        "liszt",
+        "wagner",
+        "bruckner",
+        "mahler",
+        "tchaikovsky",
+        "dvorak",
+        "dvořák",
+        "rachmaninoff",
+        "rachmaninov",
+        "sibelius",
+        "elgar",
+        "strauss",
+        "debussy",
+        "ravel",
+        "scriabin",
+        "faure",
+        "fauré",
+        "franck",
+        "saint-saens",
+        "saint-saëns",
+        "berlioz",
+        "verdi",
+        "puccini",
+        "prokofiev",
+        "shostakovich",
+        "bartok",
+        "bartók",
+        "romantic",
+        "impressionist",
+    ];
+    if ROMANTIC.iter().any(|kw| combined.contains(kw)) {
+        return EraProfile::Romantic;
+    }
+
+    if let Some(y_str) = year {
+        if let Some(y) = extract_four_digit_year(y_str) {
+            if (1600..=1825).contains(&y) {
+                return EraProfile::BaroqueClassical;
+            }
+            if (1826..=1920).contains(&y) {
+                return EraProfile::Romantic;
+            }
+        }
+    }
+
+    EraProfile::Standard
+}
+
+fn extract_four_digit_year(raw: &str) -> Option<u32> {
+    let bytes = raw.as_bytes();
+    for window in bytes.windows(4) {
+        if window.iter().all(|b| b.is_ascii_digit()) {
+            if let Ok(s) = std::str::from_utf8(window) {
+                if let Ok(y) = s.parse::<u32>() {
+                    if (1500..=2100).contains(&y) {
+                        return Some(y);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Parse standalone key tag strings such as "Cm", "C minor", "Eb", "F# min", "A♭ major".
+pub fn parse_key_tag(raw: &str) -> Option<TonalityKey> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    parse_key_phrase(trimmed)
+}
+
+/// Parse classical title phrases containing "in C minor", "in E-flat major", "in F♯ minor", etc.
+pub fn parse_key_from_classical_title(title: &str) -> Option<TonalityKey> {
+    let lower = title.to_lowercase();
+    let markers = [" in ", " en ", " in\u{a0}"];
+    for marker in markers {
+        let mut search_start = 0;
+        while let Some(pos) = lower[search_start..].find(marker) {
+            let after_idx = search_start + pos + marker.len();
+            let slice = &title[after_idx..];
+            if let Some(key) = parse_key_phrase_prefix(slice) {
+                return Some(key);
+            }
+            search_start = after_idx;
+        }
+    }
+    None
+}
+
+fn parse_key_phrase(text: &str) -> Option<TonalityKey> {
+    parse_key_phrase_prefix(text)
+}
+
+fn parse_key_phrase_prefix(text: &str) -> Option<TonalityKey> {
+    let trimmed = text.trim_start();
+    let mut chars = trimmed.chars();
+    let letter = chars.next()?;
+    let base_pc: i8 = match letter {
+        'C' | 'c' => 0,
+        'D' | 'd' => 2,
+        'E' | 'e' => 4,
+        'F' | 'f' => 5,
+        'G' | 'g' => 7,
+        'A' | 'a' => 9,
+        'B' | 'b' => 11,
+        _ => return None,
+    };
+
+    let rest = chars.as_str();
+    let (accidental, rest_after_acc) = parse_accidental_prefix(rest);
+    let rest_trimmed = rest_after_acc.trim_start();
+
+    // Check mode token ("major", "maj", "minor", "min", "m", "dur", "moll")
+    let lower_rest = rest_trimmed.to_lowercase();
+    let mode = if starts_with_word(&lower_rest, "minor")
+        || starts_with_word(&lower_rest, "min")
+        || starts_with_word(&lower_rest, "moll")
+        || (rest_after_acc.starts_with('m')
+            && rest_after_acc
+                .chars()
+                .nth(1)
+                .is_none_or(|c| !c.is_ascii_alphabetic()))
+    {
+        TonalityMode::Minor
+    } else if starts_with_word(&lower_rest, "major")
+        || starts_with_word(&lower_rest, "maj")
+        || starts_with_word(&lower_rest, "dur")
+    {
+        TonalityMode::Major
+    } else if rest_trimmed.is_empty()
+        || rest_trimmed.starts_with(',')
+        || rest_trimmed.starts_with('(')
+        || rest_trimmed.starts_with('[')
+        || rest_trimmed.starts_with('-')
+    {
+        // Bare key tag like "Eb" or "c" (only accept bare key if standalone tag or uppercase)
+        if letter.is_ascii_lowercase() && accidental == 0 && !rest_trimmed.is_empty() {
+            return None;
+        }
+        if letter.is_ascii_lowercase() {
+            TonalityMode::Minor
+        } else {
+            TonalityMode::Major
+        }
+    } else {
+        return None;
+    };
+
+    let pc = (base_pc + accidental).rem_euclid(12) as u8;
+    Some(make_key(pc, mode))
+}
+
+fn parse_accidental_prefix(rest: &str) -> (i8, &str) {
+    if let Some(after) = rest.strip_prefix('♯').or_else(|| rest.strip_prefix('#')) {
+        return (1, after);
+    }
+    if let Some(after) = rest.strip_prefix('♭') {
+        return (-1, after);
+    }
+    let lower = rest.to_lowercase();
+    for (prefix, delta) in [
+        ("-sharp", 1),
+        (" sharp", 1),
+        ("sharp", 1),
+        ("-flat", -1),
+        (" flat", -1),
+        ("flat", -1),
+        ("is", 1), // German Fis/Cis in tags
+    ] {
+        if lower.starts_with(prefix) {
+            let after = &rest[prefix.len()..];
+            if after.chars().next().is_none_or(|c| !c.is_ascii_alphabetic()) {
+                return (delta, after);
+            }
+        }
+    }
+    // ASCII 'b' flat directly after note letter (e.g. "Eb major", "Bb min", "Ab")
+    if let Some(after) = rest.strip_prefix('b') {
+        if after
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == 'm' || c == ',' || c == '(' || c == '-')
+        {
+            return (-1, after);
+        }
+    }
+    (0, rest)
+}
+
+fn starts_with_word(lower: &str, word: &str) -> bool {
+    if !lower.starts_with(word) {
+        return false;
+    }
+    lower[word.len()..]
+        .chars()
+        .next()
+        .is_none_or(|c| !c.is_ascii_alphabetic())
+}
+
+/// Stubbed Tier 3 score-alignment pack resolver.
+/// Returns `None` until symbolic score alignment packs (e.g., When-in-Rome / DCML) are integrated.
+pub fn try_load_detailed_score_pack_stub(
+    _hint: &TonalityMetadataHint,
+) -> Option<DetailedScorePackStub> {
+    None
+}
+
+/// Build an initial immediate snapshot before audio decoding finishes (so UI can show parsed
+/// metadata home key and "Analyzing..." right away).
+pub fn initial_snapshot(
+    track_id: &str,
+    duration_ms: u64,
+    mode: TonalityAnalysisMode,
+    hint: &TonalityMetadataHint,
+) -> TonalitySnapshot {
+    if mode == TonalityAnalysisMode::None {
+        return TonalitySnapshot {
+            track_id: track_id.to_string(),
+            requested_mode: TonalityAnalysisMode::None,
+            effective_tier: TonalityEffectiveTier::None,
+            status: TonalityAnalysisStatus::Idle,
+            analyzed_ms: 0,
+            duration_ms,
+            ..Default::default()
+        };
+    }
+
+    let priors = parse_metadata_priors(hint);
+    let (effective_tier, stub_notice) = match mode {
+        TonalityAnalysisMode::Simple => (TonalityEffectiveTier::Simple, None),
+        TonalityAnalysisMode::Detailed => (
+            TonalityEffectiveTier::DetailedStub,
+            Some(
+                "Detailed (Tier 3) score-aligned analysis is a preview stub — using Simple (Tier 1+2) live audio & metadata analysis."
+                    .into(),
+            ),
+        ),
+        TonalityAnalysisMode::None => (TonalityEffectiveTier::None, None),
+    };
+
+    TonalitySnapshot {
+        track_id: track_id.to_string(),
+        requested_mode: mode,
+        effective_tier,
+        status: TonalityAnalysisStatus::Analyzing,
+        analyzed_ms: 0,
+        duration_ms,
+        home_key: priors.home_key,
+        home_key_source: priors.home_key_source,
+        era_profile: Some(priors.era.label().into()),
+        tuning_cents: 0.0,
+        tuning_hz: 440.0,
+        tuning_label: None,
+        segments: Vec::new(),
+        stub_notice,
+        error: None,
+    }
+}
+
+/// Analyze an audio file in the requested mode, streaming progressive snapshots via `on_progress`.
+pub fn analyze_audio_file<F>(
+    track_id: &str,
+    path: &Path,
+    duration_ms_hint: u64,
+    mode: TonalityAnalysisMode,
+    hint: &TonalityMetadataHint,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> TonalitySnapshot
+where
+    F: FnMut(TonalitySnapshot),
+{
+    if mode == TonalityAnalysisMode::None {
+        return initial_snapshot(track_id, duration_ms_hint, mode, hint);
+    }
+
+    let priors = parse_metadata_priors(hint);
+    let (effective_tier, stub_notice) = match mode {
+        TonalityAnalysisMode::Simple => (TonalityEffectiveTier::Simple, None),
+        TonalityAnalysisMode::Detailed => {
+            let _pack = try_load_detailed_score_pack_stub(hint);
+            (
+                TonalityEffectiveTier::DetailedStub,
+                Some(
+                    "Detailed (Tier 3) score-aligned analysis is a preview stub — using Simple (Tier 1+2) live audio & metadata analysis."
+                        .into(),
+                ),
+            )
+        }
+        TonalityAnalysisMode::None => (TonalityEffectiveTier::None, None),
+    };
+
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            return error_snapshot(
+                track_id,
+                duration_ms_hint,
+                mode,
+                effective_tier,
+                &priors,
+                stub_notice,
+                format!("Could not open audio file for tonality analysis: {err}"),
+            );
+        }
+    };
+
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut format_hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if !ext.is_empty() {
+            format_hint.with_extension(ext);
+        }
+    }
+
+    let probed = match get_probe().format(
+        &format_hint,
+        mss,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            return error_snapshot(
+                track_id,
+                duration_ms_hint,
+                mode,
+                effective_tier,
+                &priors,
+                stub_notice,
+                format!("Unsupported audio container for tonality analysis: {err}"),
+            );
+        }
+    };
+
+    let mut format_reader = probed.format;
+    let Some(track) = format_reader
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+    else {
+        return error_snapshot(
+            track_id,
+            duration_ms_hint,
+            mode,
+            effective_tier,
+            &priors,
+            stub_notice,
+            "No decodable audio stream found.".into(),
+        );
+    };
+
+    let track_id_num = track.id;
+    let source_sr = track.codec_params.sample_rate.unwrap_or(44_100).max(8_000);
+    let decimation = compute_decimation(source_sr);
+    let eff_sr = source_sr / decimation;
+    let hop_samples = (eff_sr as usize / FRAMES_PER_SECOND).max(512);
+
+    let probed_duration_ms = track
+        .codec_params
+        .n_frames
+        .map(|frames| ((frames as f64 / source_sr as f64) * 1000.0).round() as u64)
+        .unwrap_or(0);
+    let total_duration_ms = if duration_ms_hint > 0 {
+        duration_ms_hint
+    } else {
+        probed_duration_ms
+    };
+
+    let mut decoder = match get_codecs().make(&track.codec_params, &DecoderOptions::default()) {
+        Ok(d) => d,
+        Err(err) => {
+            return error_snapshot(
+                track_id,
+                total_duration_ms,
+                mode,
+                effective_tier,
+                &priors,
+                stub_notice,
+                format!("Unsupported audio codec for tonality analysis: {err}"),
+            );
+        }
+    };
+
+    let mut extractor = FrameExtractor::new(eff_sr);
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut dec_acc = 0.0f32;
+    let mut dec_count = 0usize;
+    let mut mono_ring: Vec<f32> = Vec::with_capacity(FFT_SIZE * 2);
+    let mut fine_frames: Vec<[f32; CHROMA_FINE_BINS]> = Vec::new();
+    let mut frame_energies: Vec<f32> = Vec::new();
+    let mut tuning_cos_sum = 0.0f64;
+    let mut tuning_sin_sum = 0.0f64;
+    let mut last_emit = Instant::now();
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return initial_snapshot(track_id, total_duration_ms, TonalityAnalysisMode::None, hint);
+        }
+
+        let packet = match format_reader.next_packet() {
+            Ok(pkt) => pkt,
+            Err(SymphoniaError::IoError(err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(_) => break,
+        };
+
+        if packet.track_id() != track_id_num {
+            continue;
+        }
+
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
+        };
+
+        let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1);
+        let frames = decoded.frames();
+        if frames == 0 {
+            continue;
+        }
+
+        let needed = frames * channels;
+        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        if buf.len() < needed {
+            *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+        let interleaved = &buf.samples()[..needed];
+
+        for frame_slice in interleaved.chunks_exact(channels) {
+            let mut mono = 0.0f32;
+            for &s in frame_slice {
+                mono += s;
+            }
+            mono /= channels as f32;
+
+            dec_acc += mono;
+            dec_count += 1;
+            if dec_count == decimation as usize {
+                mono_ring.push(dec_acc / decimation as f32);
+                dec_acc = 0.0;
+                dec_count = 0;
+            }
+        }
+
+        let step_needed = hop_samples.max(FFT_SIZE);
+        while mono_ring.len() >= step_needed {
+            let (fine, energy, t_cos, t_sin) = extractor.process_frame(&mono_ring[..FFT_SIZE]);
+            fine_frames.push(fine);
+            frame_energies.push(energy);
+            tuning_cos_sum += t_cos;
+            tuning_sin_sum += t_sin;
+            mono_ring.drain(..hop_samples);
+        }
+
+        if fine_frames.len() >= 12 && last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+            let analyzed_ms =
+                ((fine_frames.len() as u64) * 1000) / (FRAMES_PER_SECOND as u64);
+            let effective_total = total_duration_ms.max(analyzed_ms);
+            let partial = build_snapshot_from_frames(
+                track_id,
+                mode,
+                effective_tier,
+                TonalityAnalysisStatus::Analyzing,
+                analyzed_ms,
+                effective_total,
+                &priors,
+                stub_notice.clone(),
+                &fine_frames,
+                &frame_energies,
+                tuning_cos_sum,
+                tuning_sin_sum,
+            );
+            on_progress(partial);
+            last_emit = Instant::now();
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return initial_snapshot(track_id, total_duration_ms, TonalityAnalysisMode::None, hint);
+    }
+
+    let analyzed_ms = ((fine_frames.len() as u64) * 1000) / (FRAMES_PER_SECOND as u64);
+    let final_duration_ms = total_duration_ms.max(analyzed_ms);
+
+    build_snapshot_from_frames(
+        track_id,
+        mode,
+        effective_tier,
+        TonalityAnalysisStatus::Ready,
+        final_duration_ms,
+        final_duration_ms,
+        &priors,
+        stub_notice,
+        &fine_frames,
+        &frame_energies,
+        tuning_cos_sum,
+        tuning_sin_sum,
+    )
+}
+
+fn compute_decimation(sample_rate: u32) -> u32 {
+    if sample_rate > 140_000 {
+        4
+    } else if sample_rate > 64_000 {
+        2
+    } else {
+        1
+    }
+}
+
+fn error_snapshot(
+    track_id: &str,
+    duration_ms: u64,
+    requested_mode: TonalityAnalysisMode,
+    effective_tier: TonalityEffectiveTier,
+    priors: &ParsedMetadataPriors,
+    stub_notice: Option<String>,
+    error: String,
+) -> TonalitySnapshot {
+    TonalitySnapshot {
+        track_id: track_id.to_string(),
+        requested_mode,
+        effective_tier,
+        status: TonalityAnalysisStatus::Error,
+        analyzed_ms: 0,
+        duration_ms,
+        home_key: priors.home_key.clone(),
+        home_key_source: priors.home_key_source.clone(),
+        era_profile: Some(priors.era.label().into()),
+        tuning_cents: 0.0,
+        tuning_hz: 440.0,
+        tuning_label: None,
+        segments: Vec::new(),
+        stub_notice,
+        error: Some(error),
+    }
+}
+
+struct FrameExtractor {
+    fft: std::sync::Arc<dyn realfft::RealToComplex<f32>>,
+    window: Vec<f32>,
+    input: Vec<f32>,
+    spectrum: Vec<realfft::num_complex::Complex<f32>>,
+    scratch: Vec<realfft::num_complex::Complex<f32>>,
+    /// Precomputed (fft_bin, fine_bin_f32, weight) triples for fast chroma folding.
+    bin_map: Vec<(usize, usize, f32, usize, f32)>,
+    sample_rate: u32,
+}
+
+impl FrameExtractor {
+    fn new(sample_rate: u32) -> Self {
+        let mut planner = RealFftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let input = fft.make_input_vec();
+        let spectrum = fft.make_output_vec();
+        let scratch = fft.make_scratch_vec();
+
+        let window: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()))
+            .collect();
+
+        let mut bin_map = Vec::new();
+        let half = FFT_SIZE / 2;
+        for bin in 1..half {
+            let freq = (bin as f32) * (sample_rate as f32) / (FFT_SIZE as f32);
+            if !(MIN_FREQ_HZ..=MAX_FREQ_HZ).contains(&freq) {
+                continue;
+            }
+            // MIDI note relative to C (A4 = 440 Hz = MIDI 69)
+            let midi = 69.0 + 12.0 * (freq / 440.0).log2();
+            let fine_pos = (midi * SUB_BINS_PER_SEMITONE as f32).rem_euclid(CHROMA_FINE_BINS as f32);
+            let idx0 = (fine_pos.floor() as usize) % CHROMA_FINE_BINS;
+            let idx1 = (idx0 + 1) % CHROMA_FINE_BINS;
+            let frac = fine_pos - fine_pos.floor();
+
+            // Weight bass fundamentals higher to anchor tonic/root, taper high overtones
+            let bass_boost = if freq <= BASS_CUTOFF_HZ { 1.65 } else { 1.0 };
+            let high_taper = if freq > 1800.0 {
+                (1.0 - ((freq - 1800.0) / (MAX_FREQ_HZ - 1800.0)) * 0.55).max(0.45)
+            } else {
+                1.0
+            };
+            let w = bass_boost * high_taper;
+            bin_map.push((bin, idx0, w * (1.0 - frac), idx1, w * frac));
+        }
+
+        Self {
+            fft,
+            window,
+            input,
+            spectrum,
+            scratch,
+            bin_map,
+            sample_rate,
+        }
+    }
+
+    fn process_frame(&mut self, samples: &[f32]) -> ([f32; CHROMA_FINE_BINS], f32, f64, f64) {
+        let mut energy = 0.0f32;
+        for i in 0..FFT_SIZE {
+            let s = samples[i];
+            energy += s * s;
+            self.input[i] = s * self.window[i];
+        }
+        let rms = (energy / FFT_SIZE as f32).sqrt();
+
+        if self
+            .fft
+            .process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch)
+            .is_err()
+        {
+            return ([0.0; CHROMA_FINE_BINS], rms, 0.0, 0.0);
+        }
+
+        let mut fine = [0.0f32; CHROMA_FINE_BINS];
+        for &(bin, idx0, w0, idx1, w1) in &self.bin_map {
+            let c = self.spectrum[bin];
+            // Log-compressed magnitude reduces single-harmonic dominance
+            let mag = (1.0 + (c.re * c.re + c.im * c.im).sqrt()).ln();
+            fine[idx0] += mag * w0;
+            fine[idx1] += mag * w1;
+        }
+
+        // Accumulate tuning offset from local spectral peaks in [110 Hz, 1760 Hz]
+        let mut t_cos = 0.0f64;
+        let mut t_sin = 0.0f64;
+        let min_peak_bin = ((110.0 * FFT_SIZE as f32) / self.sample_rate as f32).ceil() as usize;
+        let max_peak_bin = (((1760.0 * FFT_SIZE as f32) / self.sample_rate as f32).floor() as usize)
+            .min(self.spectrum.len().saturating_sub(2));
+
+        if rms > 0.002 && max_peak_bin > min_peak_bin + 1 {
+            for b in (min_peak_bin.max(1))..max_peak_bin {
+                let m_prev = self.spectrum[b - 1].norm_sqr();
+                let m_curr = self.spectrum[b].norm_sqr();
+                let m_next = self.spectrum[b + 1].norm_sqr();
+                if m_curr > m_prev && m_curr > m_next && m_curr > 1e-4 {
+                    // Parabolic interpolation for sub-bin peak frequency accuracy
+                    let denom = m_prev - 2.0 * m_curr + m_next;
+                    let delta = if denom.abs() > 1e-12 {
+                        0.5 * (m_prev - m_next) / denom
+                    } else {
+                        0.0
+                    }
+                    .clamp(-0.5, 0.5);
+                    let freq = ((b as f64) + delta as f64) * (self.sample_rate as f64) / (FFT_SIZE as f64);
+                    let midi = 69.0 + 12.0 * (freq / 440.0).log2();
+                    let frac_semitone = midi - midi.round(); // in [-0.5, 0.5]
+                    let angle = frac_semitone * 2.0 * std::f64::consts::PI;
+                    let weight = (m_curr as f64).sqrt();
+                    t_cos += weight * angle.cos();
+                    t_sin += weight * angle.sin();
+                }
+            }
+        }
+
+        (fine, rms, t_cos, t_sin)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_snapshot_from_frames(
+    track_id: &str,
+    requested_mode: TonalityAnalysisMode,
+    effective_tier: TonalityEffectiveTier,
+    status: TonalityAnalysisStatus,
+    analyzed_ms: u64,
+    duration_ms: u64,
+    priors: &ParsedMetadataPriors,
+    stub_notice: Option<String>,
+    fine_frames: &[[f32; CHROMA_FINE_BINS]],
+    frame_energies: &[f32],
+    tuning_cos_sum: f64,
+    tuning_sin_sum: f64,
+) -> TonalitySnapshot {
+    if fine_frames.is_empty() {
+        return TonalitySnapshot {
+            track_id: track_id.to_string(),
+            requested_mode,
+            effective_tier,
+            status,
+            analyzed_ms,
+            duration_ms,
+            home_key: priors.home_key.clone(),
+            home_key_source: priors.home_key_source.clone(),
+            era_profile: Some(priors.era.label().into()),
+            tuning_cents: 0.0,
+            tuning_hz: 440.0,
+            tuning_label: None,
+            segments: Vec::new(),
+            stub_notice,
+            error: None,
+        };
+    }
+
+    // 1. Estimate fractional semitone tuning offset from circular mean
+    let fine_cents = if tuning_cos_sum.hypot(tuning_sin_sum) > 1e-6 {
+        let angle = tuning_sin_sum.atan2(tuning_cos_sum); // [-pi, pi]
+        ((angle / (2.0 * std::f64::consts::PI)) * 100.0) as f32
+    } else {
+        0.0
+    };
+
+    // 2. Fold 36-bin fine chroma -> tuned 12-bin chroma frames
+    let mut chroma_frames: Vec<[f32; 12]> = fine_frames
+        .iter()
+        .map(|fine| fold_fine_to_chroma(fine, fine_cents))
+        .collect();
+
+    // 3. Global energy-weighted average chroma
+    let mut global_chroma = [0.0f32; 12];
+    for (chroma, &rms) in chroma_frames.iter().zip(frame_energies.iter()) {
+        if rms > 0.002 {
+            for (g, &c) in global_chroma.iter_mut().zip(chroma.iter()) {
+                *g += c * rms;
+            }
+        }
+    }
+    normalize_chroma(&mut global_chroma);
+
+    // 4. Tier 1 tuning / Baroque pitch / transposition anchoring when home key is known
+    let profiles = normalized_key_profiles();
+    let (semitone_correction, tuning_cents, tuning_hz, tuning_label) = resolve_tuning_anchor(
+        &global_chroma,
+        &profiles,
+        priors,
+        fine_cents,
+    );
+
+    if semitone_correction != 0 {
+        for chroma in &mut chroma_frames {
+            rotate_chroma_in_place(chroma, semitone_correction);
+        }
+        rotate_chroma_in_place(&mut global_chroma, semitone_correction);
+    }
+
+    // 5. Resolve effective home key (metadata prior or global audio estimate)
+    let (resolved_home, home_source) = match &priors.home_key {
+        Some(k) => (k.clone(), priors.home_key_source.clone()),
+        None => {
+            let (best_state, _best_corr) = best_key_state(&global_chroma, &profiles);
+            (state_to_key(best_state), Some("Audio estimate".into()))
+        }
+    };
+
+    // 6. Smooth chroma frames with a 5-second triangular window (21 frames at 4 Hz)
+    let smoothed = smooth_chroma_frames(&chroma_frames, frame_energies, 10);
+
+    // 7. Run 24-state music-theoretic Viterbi HMM
+    let segments = infer_segments_viterbi(
+        &smoothed,
+        frame_energies,
+        &profiles,
+        &resolved_home,
+        priors.home_key_confidence,
+        priors.era,
+        analyzed_ms,
+    );
+
+    TonalitySnapshot {
+        track_id: track_id.to_string(),
+        requested_mode,
+        effective_tier,
+        status,
+        analyzed_ms,
+        duration_ms,
+        home_key: Some(resolved_home),
+        home_key_source: home_source,
+        era_profile: Some(priors.era.label().into()),
+        tuning_cents,
+        tuning_hz,
+        tuning_label,
+        segments,
+        stub_notice,
+        error: None,
+    }
+}
+
+fn fold_fine_to_chroma(fine: &[f32; CHROMA_FINE_BINS], fine_cents: f32) -> [f32; 12] {
+    let shift_bins = (fine_cents / 100.0) * (SUB_BINS_PER_SEMITONE as f32);
+    let mut chroma = [0.0f32; 12];
+    for (idx, &val) in fine.iter().enumerate() {
+        let adjusted = (idx as f32 - shift_bins).rem_euclid(CHROMA_FINE_BINS as f32);
+        let pc_f = adjusted / (SUB_BINS_PER_SEMITONE as f32);
+        let pc = (pc_f.round() as usize) % 12;
+        chroma[pc] += val;
+    }
+    normalize_chroma(&mut chroma);
+    chroma
+}
+
+fn normalize_chroma(chroma: &mut [f32; 12]) {
+    let norm = chroma.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-6 {
+        for v in chroma.iter_mut() {
+            *v /= norm;
+        }
+    }
+}
+
+fn rotate_chroma_in_place(chroma: &mut [f32; 12], semitones_up: i8) {
+    let shift = semitones_up.rem_euclid(12) as usize;
+    if shift == 0 {
+        return;
+    }
+    let copy = *chroma;
+    for i in 0..12 {
+        chroma[(i + shift) % 12] = copy[i];
+    }
+}
+
+fn normalized_key_profiles() -> [[f32; 12]; 24] {
+    let mut out = [[0.0f32; 12]; 24];
+    for root in 0..12 {
+        let mut maj = [0.0f32; 12];
+        let mut min = [0.0f32; 12];
+        for i in 0..12 {
+            maj[(root + i) % 12] = MAJOR_PROFILE[i];
+            min[(root + i) % 12] = MINOR_PROFILE[i];
+        }
+        out[root] = z_normalize(&maj);
+        out[12 + root] = z_normalize(&min);
+    }
+    out
+}
+
+fn z_normalize(v: &[f32; 12]) -> [f32; 12] {
+    let mean = v.iter().sum::<f32>() / 12.0;
+    let mut out = [0.0f32; 12];
+    let mut sq = 0.0f32;
+    for i in 0..12 {
+        let d = v[i] - mean;
+        out[i] = d;
+        sq += d * d;
+    }
+    let denom = sq.sqrt();
+    if denom > 1e-6 {
+        for x in &mut out {
+            *x /= denom;
+        }
+    }
+    out
+}
+
+fn pearson_corr(chroma: &[f32; 12], norm_profile: &[f32; 12]) -> f32 {
+    let z = z_normalize(chroma);
+    z.iter().zip(norm_profile.iter()).map(|(a, b)| a * b).sum()
+}
+
+fn best_key_state(chroma: &[f32; 12], profiles: &[[f32; 12]; 24]) -> (usize, f32) {
+    let mut best_idx = 0usize;
+    let mut best_score = f32::NEG_INFINITY;
+    for (i, prof) in profiles.iter().enumerate() {
+        let score = pearson_corr(chroma, prof);
+        if score > best_score {
+            best_score = score;
+            best_idx = i;
+        }
+    }
+    (best_idx, best_score)
+}
+
+fn resolve_tuning_anchor(
+    global_chroma: &[f32; 12],
+    profiles: &[[f32; 12]; 24],
+    priors: &ParsedMetadataPriors,
+    fine_cents: f32,
+) -> (i8, f32, f32, Option<String>) {
+    let base_hz = 440.0 * 2.0f32.powf(fine_cents / 1200.0);
+
+    if let Some(ref home_key) = priors.home_key {
+        let home_state = key_to_state(home_key);
+        let unshifted_corr = pearson_corr(global_chroma, &profiles[home_state]);
+
+        // Check Baroque pitch (~A=415 Hz, sounding 1 semitone flat -> shift chroma +1 to restore notated key)
+        let mut up1 = *global_chroma;
+        rotate_chroma_in_place(&mut up1, 1);
+        let baroque_corr = pearson_corr(&up1, &profiles[home_state]);
+        let baroque_margin = if priors.era == EraProfile::BaroqueClassical {
+            0.12
+        } else {
+            0.22
+        };
+
+        if baroque_corr > 0.58 && baroque_corr - unshifted_corr >= baroque_margin {
+            let total_cents = -100.0 + fine_cents;
+            let hz = 440.0 * 2.0f32.powf(total_cents / 1200.0);
+            return (
+                1,
+                total_cents,
+                hz,
+                Some(format!("A ≈ {:.0} Hz · Baroque pitch (notated key)", hz)),
+            );
+        }
+
+        // Check broader vocal/instrumental transposition (±2..±5 semitones) if movement/tag key is known
+        if priors.home_key_confidence == Some(HomeKeyConfidence::MovementOrTag) {
+            let mut best_shift = 0i8;
+            let mut best_corr = unshifted_corr;
+            for shift in [-5i8, -4, -3, -2, 2, 3, 4, 5] {
+                let mut shifted = *global_chroma;
+                rotate_chroma_in_place(&mut shifted, shift);
+                let corr = pearson_corr(&shifted, &profiles[home_state]);
+                if corr > best_corr {
+                    best_corr = corr;
+                    best_shift = shift;
+                }
+            }
+            if best_shift != 0 && best_corr > 0.64 && best_corr - unshifted_corr >= 0.22 {
+                // `best_shift` is how many semitones we shifted UP to reach notated key,
+                // so the recording sounds `-best_shift` semitones relative to notated key.
+                let sounding_delta = -best_shift;
+                let sounding_pc = (home_key.pitch_class as i8 + sounding_delta).rem_euclid(12) as u8;
+                let sounding_key = make_key(sounding_pc, home_key.mode);
+                return (
+                    best_shift,
+                    fine_cents,
+                    base_hz,
+                    Some(format!(
+                        "Transposed {:+} st · sounding {}",
+                        sounding_delta, sounding_key.short_label
+                    )),
+                );
+            }
+        }
+    }
+
+    let label = if fine_cents.abs() >= 10.0 {
+        Some(format!("A ≈ {:.0} Hz ({:+.0}¢)", base_hz, fine_cents))
+    } else {
+        None
+    };
+    (0, fine_cents, base_hz, label)
+}
+
+fn smooth_chroma_frames(
+    frames: &[[f32; 12]],
+    energies: &[f32],
+    radius: usize,
+) -> Vec<[f32; 12]> {
+    let n = frames.len();
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let start = i.saturating_sub(radius);
+        let end = (i + radius).min(n - 1);
+        let mut acc = [0.0f32; 12];
+        for j in start..=end {
+            let dist = i.abs_diff(j) as f32;
+            let tri = 1.0 - (dist / (radius as f32 + 1.0));
+            let e = energies[j].min(0.25);
+            let w = tri * (0.15 + e);
+            for k in 0..12 {
+                acc[k] += frames[j][k] * w;
+            }
+        }
+        normalize_chroma(&mut acc);
+        out.push(acc);
+    }
+    out
+}
+
+fn infer_segments_viterbi(
+    smoothed: &[[f32; 12]],
+    energies: &[f32],
+    profiles: &[[f32; 12]; 24],
+    home_key: &TonalityKey,
+    home_conf: Option<HomeKeyConfidence>,
+    era: EraProfile,
+    total_ms: u64,
+) -> Vec<TonalitySegment> {
+    let n = smoothed.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let home_state = key_to_state(home_key);
+    let close_pen = era.close_transition_penalty();
+    let distant_pen = era.distant_transition_penalty();
+
+    // Precompute 24x24 music-theoretic transition penalty matrix
+    let mut trans = [[0.0f32; 24]; 24];
+    for (prev, row) in trans.iter_mut().enumerate() {
+        let k_prev = state_to_key(prev);
+        for (curr, cell) in row.iter_mut().enumerate() {
+            if prev == curr {
+                *cell = 0.0;
+            } else {
+                let k_curr = state_to_key(curr);
+                let fifths = signed_fifths_distance(k_prev.circle_index, k_curr.circle_index).abs();
+                let is_parallel = k_prev.pitch_class == k_curr.pitch_class;
+                *cell = if fifths <= 1 || is_parallel {
+                    -close_pen
+                } else {
+                    -distant_pen
+                };
+            }
+        }
+    }
+
+    // Prior bias toward home key (stronger for movement/tag, gentler for work-level)
+    let home_bias = match home_conf {
+        Some(HomeKeyConfidence::MovementOrTag) => 0.075,
+        Some(HomeKeyConfidence::WorkLevel) => 0.035,
+        None => 0.0,
+    };
+    let related_bias = match home_conf {
+        Some(HomeKeyConfidence::MovementOrTag) => 0.02,
+        Some(HomeKeyConfidence::WorkLevel) => 0.025,
+        None => 0.0,
+    };
+
+    let mut dp = vec![[f32::NEG_INFINITY; 24]; n];
+    let mut back = vec![[0usize; 24]; n];
+    let mut frame_top1 = vec![0.0f32; n];
+    let mut frame_margin = vec![0.0f32; n];
+
+    for t in 0..n {
+        let is_silent = energies[t] < 0.0015;
+        let mut emissions = [0.0f32; 24];
+        let mut top1 = f32::NEG_INFINITY;
+        let mut top2 = f32::NEG_INFINITY;
+
+        if !is_silent {
+            for s in 0..24 {
+                let mut e = pearson_corr(&smoothed[t], &profiles[s]);
+                if s == home_state {
+                    e += home_bias;
+                } else {
+                    let ks = state_to_key(s);
+                    let fifths = signed_fifths_distance(home_key.circle_index, ks.circle_index).abs();
+                    if fifths <= 1 || ks.pitch_class == home_key.pitch_class {
+                        e += related_bias;
+                    }
+                }
+                emissions[s] = e;
+                if e > top1 {
+                    top2 = top1;
+                    top1 = e;
+                } else if e > top2 {
+                    top2 = e;
+                }
+            }
+        }
+        frame_top1[t] = if is_silent { 0.5 } else { top1 };
+        frame_margin[t] = if is_silent { 0.1 } else { (top1 - top2).max(0.0) };
+
+        if t == 0 {
+            for s in 0..24 {
+                let init_bonus = if s == home_state {
+                    home_bias * 1.5
+                } else {
+                    0.0
+                };
+                dp[0][s] = emissions[s] + init_bonus;
+            }
+        } else {
+            for s in 0..24 {
+                let mut best_prev = 0usize;
+                let mut best_val = f32::NEG_INFINITY;
+                for p in 0..24 {
+                    let val = dp[t - 1][p] + trans[p][s];
+                    if val > best_val {
+                        best_val = val;
+                        best_prev = p;
+                    }
+                }
+                dp[t][s] = best_val + emissions[s];
+                back[t][s] = best_prev;
+            }
+        }
+    }
+
+    // Backtrack best path
+    let mut path = vec![0usize; n];
+    let mut best_last = 0usize;
+    let mut best_last_val = f32::NEG_INFINITY;
+    for (s, &last_score) in dp[n - 1].iter().enumerate() {
+        let end_bonus = if s == home_state { home_bias } else { 0.0 };
+        if last_score + end_bonus > best_last_val {
+            best_last_val = last_score + end_bonus;
+            best_last = s;
+        }
+    }
+    path[n - 1] = best_last;
+    for t in (1..n).rev() {
+        path[t - 1] = back[t][path[t]];
+    }
+
+    // Tag frames as Some(state) or None (Ambiguous/chromatic/atonal)
+    let corr_floor = era.ambiguity_corr_floor();
+    let margin_floor = era.ambiguity_margin_floor();
+    let frame_states: Vec<Option<usize>> = (0..n)
+        .map(|t| {
+            if frame_top1[t] < corr_floor && frame_margin[t] < margin_floor {
+                None
+            } else {
+                Some(path[t])
+            }
+        })
+        .collect();
+
+    // Group contiguous runs
+    let frame_ms = 1000u64 / FRAMES_PER_SECOND as u64;
+    let mut raw_runs: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    let mut run_start = 0usize;
+    for t in 1..=n {
+        if t == n || frame_states[t] != frame_states[run_start] {
+            raw_runs.push((run_start, t, frame_states[run_start]));
+            run_start = t;
+        }
+    }
+
+    // Merge micro-blips shorter than MIN_SEGMENT_DURATION_MS into adjacent run
+    let min_frames = (MIN_SEGMENT_DURATION_MS / frame_ms).max(1) as usize;
+    let mut merged: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    for run in raw_runs {
+        if (run.1 - run.0) < min_frames {
+            if let Some(prev) = merged.last_mut() {
+                prev.1 = run.1;
+                continue;
+            }
+        }
+        if let Some(prev) = merged.last_mut() {
+            if prev.2 == run.2 {
+                prev.1 = run.1;
+                continue;
+            }
+        }
+        merged.push(run);
+    }
+
+    // Convert to TonalitySegment DTOs
+    merged
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (start_f, end_f, maybe_state))| {
+            let start_ms = (start_f as u64) * frame_ms;
+            let end_ms = if idx + 1 == n {
+                total_ms.max((end_f as u64) * frame_ms)
+            } else {
+                ((end_f as u64) * frame_ms).min(total_ms.max((end_f as u64) * frame_ms))
+            };
+
+            let avg_top1 = frame_top1[start_f..end_f].iter().sum::<f32>() / (end_f - start_f) as f32;
+            let avg_margin =
+                frame_margin[start_f..end_f].iter().sum::<f32>() / (end_f - start_f) as f32;
+            let confidence = ((avg_top1.clamp(0.0, 1.0) * 0.72) + (avg_margin.min(0.28))).clamp(0.15, 0.99);
+
+            match maybe_state {
+                Some(st) => {
+                    let local_key = state_to_key(st);
+                    let (roman_numeral, relation_label, category) =
+                        describe_key_relation(home_key, &local_key);
+                    TonalitySegment {
+                        start_ms,
+                        end_ms,
+                        key: Some(local_key),
+                        roman_numeral,
+                        relation_label,
+                        category,
+                        confidence,
+                        measure: None,
+                        section: None,
+                        chord: None,
+                    }
+                }
+                None => TonalitySegment {
+                    start_ms,
+                    end_ms,
+                    key: None,
+                    roman_numeral: "—".into(),
+                    relation_label: "Chromatic / ambiguous".into(),
+                    category: TonalityCategory::Ambiguous,
+                    confidence: confidence.min(0.49),
+                    measure: None,
+                    section: None,
+                    chord: None,
+                },
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Generate a temporary 16-bit PCM mono WAV file containing a sequence of chords
+    /// at a configurable tuning reference (e.g., 440.0 Hz or Baroque 415.3 Hz).
+    fn write_synth_wav(path: &Path, sample_rate: u32, sections: &[(f32, &[f32])], a4_hz: f32) {
+        let mut samples: Vec<i16> = Vec::new();
+        let mut sample_index: usize = 0;
+
+        for &(secs, midi_notes) in sections {
+            let count = (secs * sample_rate as f32) as usize;
+            for _ in 0..count {
+                let t = sample_index as f32 / sample_rate as f32;
+                let mut sum = 0.0f32;
+                for &midi in midi_notes {
+                    let freq = a4_hz * 2.0f32.powf((midi - 69.0) / 12.0);
+                    // Include fundamental + gentle 2nd & 3rd harmonics like orchestral/piano tones
+                    sum += 0.65 * (2.0 * PI * freq * t).sin()
+                        + 0.25 * (2.0 * PI * (2.0 * freq) * t).sin()
+                        + 0.10 * (2.0 * PI * (3.0 * freq) * t).sin();
+                }
+                let scaled = (sum / (midi_notes.len().max(1) as f32) * 0.65).clamp(-1.0, 1.0);
+                samples.push((scaled * i16::MAX as f32) as i16);
+                sample_index += 1;
+            }
+        }
+
+        let data_bytes = (samples.len() * 2) as u32;
+        let mut f = File::create(path).expect("create temp wav");
+        f.write_all(b"RIFF").unwrap();
+        f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+        f.write_all(b"WAVE").unwrap();
+        f.write_all(b"fmt ").unwrap();
+        f.write_all(&16u32.to_le_bytes()).unwrap(); // PCM chunk size
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // PCM format
+        f.write_all(&1u16.to_le_bytes()).unwrap(); // mono
+        f.write_all(&sample_rate.to_le_bytes()).unwrap();
+        f.write_all(&(sample_rate * 2).to_le_bytes()).unwrap(); // byte rate
+        f.write_all(&2u16.to_le_bytes()).unwrap(); // block align
+        f.write_all(&16u16.to_le_bytes()).unwrap(); // bits per sample
+        f.write_all(b"data").unwrap();
+        f.write_all(&data_bytes.to_le_bytes()).unwrap();
+        for s in samples {
+            f.write_all(&s.to_le_bytes()).unwrap();
+        }
+    }
+
+    #[test]
+    fn parses_classical_keys_from_titles_and_tags() {
+        let beethoven = parse_key_from_classical_title("Symphony No. 5 in C minor, Op. 67")
+            .expect("C minor");
+        assert_eq!(beethoven.label, "C minor");
+        assert_eq!(beethoven.circle_index, 9);
+
+        let eb = parse_key_from_classical_title("Piano Concerto No. 5 in E-flat major, Op. 73")
+            .expect("E♭ major");
+        assert_eq!(eb.label, "E♭ major");
+        assert_eq!(eb.circle_index, 9);
+
+        let fsharp = parse_key_tag("F# min").expect("F♯ minor");
+        assert_eq!(fsharp.label, "F♯ minor");
+        assert_eq!(fsharp.mode, TonalityMode::Minor);
+    }
+
+    #[test]
+    fn computes_roman_numeral_relations() {
+        let c_min = make_key(0, TonalityMode::Minor);
+        let eb_maj = make_key(3, TonalityMode::Major);
+        let c_maj = make_key(0, TonalityMode::Major);
+
+        let (roman, rel, cat) = describe_key_relation(&c_min, &eb_maj);
+        assert_eq!(roman, "III");
+        assert_eq!(rel, "Relative major");
+        assert_eq!(cat, TonalityCategory::Flat);
+
+        let (roman_p, rel_p, cat_p) = describe_key_relation(&c_min, &c_maj);
+        assert_eq!(roman_p, "I");
+        assert_eq!(rel_p, "Parallel major");
+        assert_eq!(cat_p, TonalityCategory::Parallel);
+    }
+
+    #[test]
+    fn detects_modulation_from_c_minor_to_eb_major() {
+        let tmp = std::env::temp_dir().join("aria_tonality_mod_test.wav");
+        // 12s C minor cadence (i -> iv -> V7 -> i) -> 12s E♭ major cadence (I -> IV -> V7 -> I)
+        write_synth_wav(
+            &tmp,
+            44_100,
+            &[
+                (3.0, &[48.0, 60.0, 63.0, 67.0]), // Cm
+                (3.0, &[53.0, 60.0, 65.0, 68.0]), // Fm
+                (3.0, &[55.0, 59.0, 62.0, 65.0]), // G7
+                (3.0, &[48.0, 60.0, 63.0, 67.0]), // Cm
+                (3.0, &[51.0, 63.0, 67.0, 70.0]), // Eb
+                (3.0, &[56.0, 63.0, 68.0, 72.0]), // Ab
+                (3.0, &[58.0, 62.0, 65.0, 68.0]), // Bb7
+                (3.0, &[51.0, 63.0, 67.0, 70.0]), // Eb
+            ],
+            440.0,
+        );
+
+        let hint = TonalityMetadataHint {
+            work: Some("Symphony No. 5 in C minor, Op. 67".into()),
+            composer: Some("Ludwig van Beethoven".into()),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let snap = analyze_audio_file(
+            "test-mod",
+            &tmp,
+            24_000,
+            TonalityAnalysisMode::Simple,
+            &hint,
+            &cancel,
+            |_| {},
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(snap.status, TonalityAnalysisStatus::Ready);
+        assert_eq!(snap.effective_tier, TonalityEffectiveTier::Simple);
+        assert_eq!(snap.home_key.as_ref().unwrap().label, "C minor");
+        assert!(
+            snap.segments
+                .iter()
+                .any(|s| s.key.as_ref().is_some_and(|k| k.label == "C minor")),
+            "expected C minor segment, got {:?}",
+            snap.segments
+        );
+        assert!(
+            snap.segments
+                .iter()
+                .any(|s| s.key.as_ref().is_some_and(|k| k.label == "E♭ major")),
+            "expected E♭ major modulation segment, got {:?}",
+            snap.segments
+        );
+    }
+
+    #[test]
+    fn anchors_baroque_415hz_pitch_to_notated_key() {
+        let tmp = std::env::temp_dir().join("aria_tonality_baroque_test.wav");
+        // D minor chords played at Baroque pitch A = 415.3 Hz (~1 semitone flat)
+        write_synth_wav(
+            &tmp,
+            44_100,
+            &[
+                (4.0, &[50.0, 57.0, 62.0, 65.0, 69.0]), // Dm
+                (3.0, &[57.0, 61.0, 64.0, 67.0, 69.0]), // A7
+                (4.0, &[50.0, 57.0, 62.0, 65.0, 69.0]), // Dm
+            ],
+            415.3,
+        );
+
+        let hint = TonalityMetadataHint {
+            work: Some("Partita No. 2 in D minor, BWV 1004".into()),
+            composer: Some("Johann Sebastian Bach".into()),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let snap = analyze_audio_file(
+            "test-baroque",
+            &tmp,
+            11_000,
+            TonalityAnalysisMode::Simple,
+            &hint,
+            &cancel,
+            |_| {},
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(snap.status, TonalityAnalysisStatus::Ready);
+        assert!(
+            snap.tuning_hz < 425.0,
+            "expected Baroque tuning near 415 Hz, got {}",
+            snap.tuning_hz
+        );
+        assert!(
+            snap.tuning_label
+                .as_deref()
+                .is_some_and(|l| l.contains("Baroque")),
+            "expected Baroque pitch label, got {:?}",
+            snap.tuning_label
+        );
+        assert_eq!(
+            snap.segments
+                .first()
+                .and_then(|s| s.key.as_ref())
+                .map(|k| k.label.as_str()),
+            Some("D minor")
+        );
+    }
+
+    #[test]
+    fn detailed_mode_uses_stub_fallback_cleanly() {
+        let tmp = std::env::temp_dir().join("aria_tonality_detailed_stub_test.wav");
+        write_synth_wav(&tmp, 44_100, &[(5.0, &[48.0, 55.0, 60.0, 64.0, 67.0])], 440.0);
+
+        let hint = TonalityMetadataHint {
+            work: Some("Sonata in C major".into()),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let snap = analyze_audio_file(
+            "test-detailed-stub",
+            &tmp,
+            5_000,
+            TonalityAnalysisMode::Detailed,
+            &hint,
+            &cancel,
+            |_| {},
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(snap.status, TonalityAnalysisStatus::Ready);
+        assert_eq!(snap.requested_mode, TonalityAnalysisMode::Detailed);
+        assert_eq!(snap.effective_tier, TonalityEffectiveTier::DetailedStub);
+        assert!(snap.stub_notice.is_some());
+    }
+}

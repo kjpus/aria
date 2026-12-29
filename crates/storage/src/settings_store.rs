@@ -97,4 +97,13 @@ impl SettingsStore {
         state.catalog_export = catalog_export;
         state.clone()
     }
+
+    pub async fn update_tonality_analysis(
+        &self,
+        mode: aria_domain::TonalityAnalysisMode,
+    ) -> SettingsSnapshot {
+        let mut state = self.state.write().await;
+        state.tonality_analysis = mode;
+        state.clone()
+    }
 }

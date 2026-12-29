@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 aria-domain = { path = "../domain" }
 rand = "0.8"
+realfft = "3.5"
 rodio = "0.22"
 rubato = "5.0.1"
 symphonia = "0.5.5"

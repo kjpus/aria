@@ -124,6 +124,7 @@ type SettingsPaneProps = {
   remoteStorageOnly?: boolean;
   onRemoteStorageOnlyChange?: (enabled: boolean) => void;
   onAndroidAutoTitleScrollChange?: (enabled: boolean) => void;
+  onTonalityAnalysisChange?: (mode: import('../../types/aria').TonalityAnalysisMode) => void;
   onLoggingSettingsChange?: (settings: import('../../types/aria').LoggingSettings) => void;
   onAiNotesSettingsChange?: (settings: import('../../types/aria').AiNotesSettings) => void;
   onCatalogExportSettingsChange?: (
@@ -171,6 +172,7 @@ export function SettingsPane({
   remoteStorageOnly,
   onRemoteStorageOnlyChange,
   onAndroidAutoTitleScrollChange,
+  onTonalityAnalysisChange,
   onLoggingSettingsChange,
   onAiNotesSettingsChange,
   onCatalogExportSettingsChange,
@@ -325,8 +327,10 @@ export function SettingsPane({
           onAndroidAutoTitleScrollChange={onAndroidAutoTitleScrollChange}
           onChange={onPlaybackPreferencesChange}
           onCollapsedChange={(isCollapsed) => setCardCollapsed('playback', isCollapsed)}
+          onTonalityAnalysisChange={onTonalityAnalysisChange}
           outputDevices={outputDevices}
           playback={settings.playback}
+          tonalityAnalysis={settings.tonalityAnalysis ?? 'simple'}
         />
 
         <SettingsPanel

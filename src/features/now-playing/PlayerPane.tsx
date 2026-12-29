@@ -2,6 +2,11 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshIcon } from '../../components/RefreshIcon';
 import { SectionCard } from '../../components/SectionCard';
 import { TrackRawTagsDialog } from '../../components/TrackRawTagsDialog';
+import {
+  TonalityAnalysisCard,
+  findActiveTonalitySegment,
+  tonalityCategoryClass,
+} from './TonalityAnalysisCard';
 import { WikipediaArticleSections } from './WikipediaArticleSections';
 import {
   AI_DEPTH_OPTIONS,
@@ -20,6 +25,8 @@ import type {
   LibraryFieldMapping,
   PlaybackSnapshot,
   ScannedTrack,
+  TonalityAnalysisMode,
+  TonalitySnapshot,
   TrackRawTags,
 } from '../../types/aria';
 import {
@@ -40,6 +47,9 @@ type PlayerPaneProps = {
   currentTrack: ScannedTrack | null;
   mappings: LibraryFieldMapping[];
   aiNotesSettings?: AiNotesSettings;
+  tonalityMode?: TonalityAnalysisMode;
+  tonality?: TonalitySnapshot | null;
+  tonalityExpandNonce?: number;
   isMobile?: boolean;
   onClose: () => void;
   onOpenAlbum?: (albumId: string) => void;
@@ -55,15 +65,30 @@ function PlayerPaneImpl({
   currentTrack,
   mappings: _mappings,
   aiNotesSettings,
+  tonalityMode = 'simple',
+  tonality = null,
+  tonalityExpandNonce = 0,
   isMobile: isMobileProp,
   onClose,
   onOpenAlbum,
+  onSeek,
 }: PlayerPaneProps) {
   const isMobile =
     isMobileProp ??
     (typeof window !== 'undefined' &&
       (Boolean((window as any).AriaAndroid) ||
         /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)));
+
+  const [isBackgroundCollapsed, setIsBackgroundCollapsed] = useState(true);
+  const [isTonalityCollapsed, setIsTonalityCollapsed] = useState(true);
+  const lastExpandNonceRef = useRef(tonalityExpandNonce);
+
+  useEffect(() => {
+    if (tonalityExpandNonce > lastExpandNonceRef.current) {
+      lastExpandNonceRef.current = tonalityExpandNonce;
+      setIsTonalityCollapsed(false);
+    }
+  }, [tonalityExpandNonce]);
 
   const [rawTags, setRawTags] = useState<TrackRawTags | null>(null);
   const [rawTagsError, setRawTagsError] = useState<string | null>(null);
@@ -814,6 +839,50 @@ function PlayerPaneImpl({
                   <span className="player-pane__info-value">{trackDiskDisplay}</span>
                 </div>
               )}
+              {tonalityMode !== 'none' &&
+                (() => {
+                  const activeTrackId = currentTrack?.id ?? playback.currentTrack?.id ?? null;
+                  const trackTonality =
+                    tonality && activeTrackId && tonality.trackId === activeTrackId ? tonality : null;
+                  const activeSeg = findActiveTonalitySegment(
+                    trackTonality,
+                    playback.positionMs,
+                  )?.segment;
+                  if (!trackTonality?.homeKey && !activeSeg && trackTonality?.status !== 'analyzing') {
+                    return null;
+                  }
+                  return (
+                    <div className="player-pane__info-row">
+                      <span className="player-pane__info-label">Key / Tonality</span>
+                      <span className="player-pane__info-value player-pane__tonality-inline">
+                        {trackTonality?.homeKey ? (
+                          <span>{trackTonality.homeKey.label}</span>
+                        ) : null}
+                        {activeSeg ? (
+                          <button
+                            className={`tonality-pill tonality-pill--button ${tonalityCategoryClass(activeSeg.category)}`}
+                            onClick={() => setIsTonalityCollapsed(false)}
+                            title="Expand Tonality Analysis"
+                            type="button"
+                          >
+                            <span className="tonality-pill__dot" />
+                            <span>
+                              Now: {activeSeg.key?.shortLabel ?? 'Chromatic'}
+                              {activeSeg.romanNumeral !== '—' ? ` (${activeSeg.romanNumeral})` : ''}
+                            </span>
+                          </button>
+                        ) : trackTonality?.status === 'analyzing' ? (
+                          <span className="tonality-card__status-text">Analyzing…</span>
+                        ) : null}
+                        {trackTonality?.tuningLabel ? (
+                          <span className="tonality-meta-chip tonality-meta-chip--accent">
+                            {trackTonality.tuningLabel}
+                          </span>
+                        ) : null}
+                      </span>
+                    </div>
+                  );
+                })()}
               {playbackSummary && (
                 <div className="player-pane__info-row">
                   <span className="player-pane__info-label">Playback</span>
@@ -853,7 +922,13 @@ function PlayerPaneImpl({
         </div>
       </SectionCard>
 
-      <SectionCard eyebrow="Notes & Context" title="Background Information">
+      <SectionCard
+        collapsed={isBackgroundCollapsed}
+        collapsible
+        eyebrow="Notes & Context"
+        onCollapsedChange={setIsBackgroundCollapsed}
+        title="Background Information"
+      >
         <div className="player-pane__notes-grid">
           <div className="player-pane__note-card">
             <div className="player-pane__note-header">
@@ -1405,6 +1480,27 @@ function PlayerPaneImpl({
         </div>
       </SectionCard>
 
+      {tonalityMode !== 'none' ? (
+        <TonalityAnalysisCard
+          collapsed={isTonalityCollapsed}
+          durationMs={
+            (playback.currentTrack?.durationMs ?? 0) > 0
+              ? playback.currentTrack!.durationMs
+              : (currentTrack?.audio.durationMs ?? 0)
+          }
+          mode={tonalityMode}
+          onCollapsedChange={setIsTonalityCollapsed}
+          onSeek={(ms) => onSeek?.(ms)}
+          positionMs={playback.positionMs}
+          tonality={
+            tonality &&
+            tonality.trackId === (currentTrack?.id ?? playback.currentTrack?.id ?? '')
+              ? tonality
+              : null
+          }
+        />
+      ) : null}
+
       <TrackRawTagsDialog
         error={rawTagsError}
         isLoading={isLoadingTags}
@@ -1421,6 +1517,20 @@ function arePlayerPanePropsEqual(
   prev: PlayerPaneProps,
   next: PlayerPaneProps,
 ): boolean {
+  const mode = next.tonalityMode ?? 'simple';
+  if (
+    prev.tonalityMode !== next.tonalityMode ||
+    prev.tonality !== next.tonality ||
+    prev.tonalityExpandNonce !== next.tonalityExpandNonce
+  ) {
+    return false;
+  }
+  if (
+    mode !== 'none' &&
+    Math.floor(prev.playback.positionMs / 1000) !== Math.floor(next.playback.positionMs / 1000)
+  ) {
+    return false;
+  }
   return (
     prev.currentTrack === next.currentTrack &&
     prev.mappings === next.mappings &&

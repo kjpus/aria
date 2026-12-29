@@ -12,6 +12,7 @@ pub mod playback;
 pub mod playlist;
 pub mod remote;
 pub mod settings;
+pub mod tonality;
 
 pub use ai_library::{
     AiLibraryRequest, AiLibraryResponse, AiLibraryTaskMode, AiLibraryTrackPick,
@@ -56,6 +57,10 @@ pub use settings::{
     AiNotesMode, AiNotesProvider, AiNotesSettings, AiNotesSettingsUpdate, AiNotesTransport,
     AiNotesTrigger, CatalogExportResult, CatalogExportSettings, PlaybackPreferences,
     SettingsSnapshot, ThemePreference, TrackSortCriterion, TrackSortDirection, TrackTableSettings,
+};
+pub use tonality::{
+    TonalityAnalysisMode, TonalityAnalysisStatus, TonalityCategory, TonalityEffectiveTier,
+    TonalityKey, TonalityMetadataHint, TonalityMode, TonalitySegment, TonalitySnapshot,
 };
 
 use serde::{Deserialize, Serialize};

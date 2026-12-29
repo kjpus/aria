@@ -18,8 +18,8 @@ use aria_domain::{
     PlaylistImportPreview, PlaylistSnapshot, PortableIndexProbe, PreviewTrack, RemoteBackendType,
     RemoteEvent, RemotePlaylistTrack, RemoteSyncCompletedEvent, RemoteSyncProgressEvent,
     RemoteSyncedItem, RemoteTarget, ScannedTrack, SettingsSnapshot, ThemePreference,
-    TrackTableSettings, TrackTagEditRequest, UploadCompletedEvent, UploadFailedItem,
-    UploadProgressEvent,
+    TonalityAnalysisMode, TonalitySnapshot, TrackTableSettings, TrackTagEditRequest,
+    UploadCompletedEvent, UploadFailedItem, UploadProgressEvent,
 };
 use aria_library::manifest::{
     album_id_for_track, build_album_manifest_with_path, derive_album_relative_path,
@@ -73,6 +73,7 @@ mod ai_library;
 mod context;
 mod playlist_import;
 mod remote_secrets;
+mod tonality_worker;
 
 use context::ContextService;
 
@@ -86,6 +87,7 @@ use playlist_import::{
 use remote_secrets::{
     merge_preserved_remote_secrets, redact_remote_target_for_ui, track_belongs_to_album_folder,
 };
+use tonality_worker::{build_metadata_hint_from_track, TonalityCoordinator};
 
 static GLOBAL_PENDING_GDRIVE_AUTH: Mutex<Option<PendingAuthFlow>> = Mutex::const_new(None);
 static GLOBAL_LAST_COMPLETED_GDRIVE_TARGET: Mutex<Option<RemoteTarget>> = Mutex::const_new(None);
@@ -101,6 +103,7 @@ pub struct AppCore {
     context: ContextService,
     cache_manager: Arc<RemoteCacheManager>,
     prefetcher: Arc<PlaybackPrefetcher>,
+    tonality: Arc<TonalityCoordinator>,
 }
 
 impl AppCore {
@@ -163,6 +166,7 @@ impl AppCore {
             context: ContextService::new(database.clone()),
             cache_manager,
             prefetcher,
+            tonality: Arc::new(TonalityCoordinator::new()),
         };
 
         let current_library = core.library.snapshot_now();
@@ -180,6 +184,7 @@ impl AppCore {
         core.spawn_remote_sync_worker();
         core.spawn_portable_playlist_sync_worker();
         core.spawn_catalog_export_worker();
+        core.spawn_tonality_worker();
         Ok(core)
     }
 
@@ -218,11 +223,16 @@ impl AppCore {
     }
 
     pub fn shutdown(&self) {
+        self.tonality.cancel_and_clear(&self.events);
         self.playback.shutdown();
     }
 
     pub async fn playback_snapshot(&self) -> PlaybackSnapshot {
         self.playback.snapshot().await
+    }
+
+    pub fn tonality_snapshot(&self) -> Option<TonalitySnapshot> {
+        self.tonality.current_snapshot()
     }
 
     pub async fn fetch_context_notes(
@@ -1757,6 +1767,15 @@ impl AppCore {
         snapshot
     }
 
+    pub async fn update_tonality_analysis_mode(
+        &self,
+        mode: TonalityAnalysisMode,
+    ) -> SettingsSnapshot {
+        let snapshot = self.settings.update_tonality_analysis(mode).await;
+        self.emit(AppEvent::Settings(Box::new(snapshot.clone())));
+        snapshot
+    }
+
     pub fn get_diagnostic_logs(
         &self,
         subsystem: Option<aria_domain::DiagnosticSubsystem>,
@@ -1782,6 +1801,114 @@ impl AppCore {
 
     fn emit(&self, event: AppEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn trigger_tonality_for_current_track(&self, mode: TonalityAnalysisMode) {
+        if mode == TonalityAnalysisMode::None {
+            self.tonality.cancel_and_clear(&self.events);
+            return;
+        }
+
+        let session = self.playback.persisted_session();
+        let current_req = session
+            .current_queue_index
+            .and_then(|idx| session.queue.get(idx))
+            .or_else(|| session.queue.first());
+
+        let Some(req) = current_req else {
+            self.tonality.cancel_and_clear(&self.events);
+            return;
+        };
+
+        let track_id = req.queue_item.id.clone();
+        let library = self.library.snapshot_now();
+        let track_details = library.tracks.iter().find(|t| t.id == track_id);
+
+        let duration_ms = if req.queue_item.duration_ms > 0 {
+            req.queue_item.duration_ms
+        } else {
+            track_details.map(|t| t.audio.duration_ms).unwrap_or(0)
+        };
+
+        let audio_path = if !req.path.is_empty() && !req.path.starts_with("remote://") {
+            Some(std::path::PathBuf::from(&req.path))
+        } else {
+            track_details
+                .filter(|t| !t.path.starts_with("remote://"))
+                .map(|t| std::path::PathBuf::from(&t.path))
+        };
+
+        let hint = track_details
+            .map(build_metadata_hint_from_track)
+            .unwrap_or_else(|| aria_domain::TonalityMetadataHint {
+                title: Some(req.queue_item.title.clone()),
+                ..Default::default()
+            });
+
+        self.tonality.ensure_track_analysis(
+            track_id,
+            audio_path,
+            duration_ms,
+            mode,
+            hint,
+            self.events.clone(),
+        );
+    }
+
+    fn spawn_tonality_worker(&self) {
+        let core = self.clone();
+        let mut events = self.events.subscribe();
+
+        std::thread::Builder::new()
+            .name("aria-tonality-coord".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut current_mode = TonalityAnalysisMode::default();
+                let mut last_track_id: Option<String> = None;
+
+                // Seed initial mode from persisted settings via a tiny single-shot check
+                if let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() {
+                    current_mode = rt.block_on(core.settings.snapshot()).tonality_analysis;
+                }
+
+                // Trigger immediately if a restored session track is already loaded
+                if current_mode != TonalityAnalysisMode::None {
+                    let session = core.playback.persisted_session();
+                    if let Some(req) = session
+                        .current_queue_index
+                        .and_then(|idx| session.queue.get(idx))
+                    {
+                        last_track_id = Some(req.queue_item.id.clone());
+                        core.trigger_tonality_for_current_track(current_mode);
+                    }
+                }
+
+                loop {
+                    match events.blocking_recv() {
+                        Ok(AppEvent::Settings(settings)) => {
+                            if settings.tonality_analysis != current_mode {
+                                current_mode = settings.tonality_analysis;
+                                core.trigger_tonality_for_current_track(current_mode);
+                            }
+                        }
+                        Ok(AppEvent::Playback(PlaybackEvent::SnapshotChanged(snapshot))) => {
+                            let next_track_id = snapshot.current_track.as_ref().map(|t| t.id.clone());
+                            let track_changed = next_track_id != last_track_id;
+                            let active_playing = snapshot.status == PlaybackStatus::Playing;
+                            if track_changed || (active_playing && current_mode != TonalityAnalysisMode::None) {
+                                last_track_id = next_track_id;
+                                core.trigger_tonality_for_current_track(current_mode);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            core.trigger_tonality_for_current_track(current_mode);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })
+            .expect("failed to spawn aria-tonality-coord worker");
     }
 
     fn spawn_catalog_export_worker(&self) {

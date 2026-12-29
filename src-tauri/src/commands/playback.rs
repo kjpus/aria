@@ -1,4 +1,4 @@
-use aria_domain::{PlayTrackRequest, PlaybackSnapshot};
+use aria_domain::{PlayTrackRequest, PlaybackSnapshot, TonalitySnapshot};
 use tauri::State;
 
 use crate::{error::CommandError, AppState};
@@ -8,6 +8,13 @@ pub async fn get_playback_snapshot(
     state: State<'_, AppState>,
 ) -> Result<PlaybackSnapshot, CommandError> {
     Ok(state.core.playback_snapshot().await)
+}
+
+#[tauri::command]
+pub fn get_tonality_snapshot(
+    state: State<'_, AppState>,
+) -> Result<Option<TonalitySnapshot>, CommandError> {
+    Ok(state.core.tonality_snapshot())
 }
 
 #[tauri::command]

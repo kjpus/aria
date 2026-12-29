@@ -2,6 +2,7 @@ import { SectionCard } from '../../components/SectionCard';
 import type {
   OutputDeviceSnapshot,
   PlaybackPreferences,
+  TonalityAnalysisMode,
 } from '../../types/aria';
 
 type PlaybackSettingsPanelProps = {
@@ -11,6 +12,8 @@ type PlaybackSettingsPanelProps = {
   onChange: (playback: PlaybackPreferences) => void;
   androidAutoTitleScroll?: boolean;
   onAndroidAutoTitleScrollChange?: (enabled: boolean) => void;
+  tonalityAnalysis?: TonalityAnalysisMode;
+  onTonalityAnalysisChange?: (mode: TonalityAnalysisMode) => void;
   collapsible?: boolean;
   collapsed?: boolean;
   onCollapsedChange?: (collapsed: boolean) => void;
@@ -23,6 +26,8 @@ export function PlaybackSettingsPanel({
   onChange,
   androidAutoTitleScroll = true,
   onAndroidAutoTitleScrollChange,
+  tonalityAnalysis = 'simple',
+  onTonalityAnalysisChange,
   collapsible = false,
   collapsed,
   onCollapsedChange,
@@ -109,6 +114,34 @@ export function PlaybackSettingsPanel({
           ? 'Aria will use a dedicated bit-accurate path for the selected device (WASAPI exclusive on Windows, direct bit-perfect routing for USB DACs, or direct HD audio routing for Bluetooth on Android) and prefer track-native PCM layouts first. If exclusive playback cannot be opened, Aria will not fall back to shared mode while this setting is enabled. The player-strip volume control is software attenuation, so leave it at 100% if you want an unchanged digital stream.'
           : 'Exclusive mode / bit-accurate path is available for supported endpoints that Aria can address directly (such as external USB DACs or Bluetooth HD headsets on Android, or WASAPI devices on Windows).'}
       </p>
+
+      {onTonalityAnalysisChange ? (
+        <>
+          <div className="field-stack">
+            <label className="field-label" htmlFor="tonality-analysis-select">
+              Tonality analysis
+            </label>
+            <select
+              id="tonality-analysis-select"
+              onChange={(event) =>
+                onTonalityAnalysisChange(event.target.value as TonalityAnalysisMode)
+              }
+              value={tonalityAnalysis}
+            >
+              <option value="none">None (Off — hide tonality UI)</option>
+              <option value="simple">Simple (Live audio + metadata priors)</option>
+              <option value="detailed">Detailed (Score-aligned — preview stub)</option>
+            </select>
+          </div>
+          <p className="dialog-section__note">
+            {tonalityAnalysis === 'none'
+              ? 'Tonality analysis is turned off and all key/tonality UI elements are hidden.'
+              : tonalityAnalysis === 'simple'
+                ? 'Tracks local keys and modulations in the background using classical metadata priors (home key, era, and historical pitch anchoring) without touching the real-time audio path.'
+                : 'Preview stub for Tier 3 score-aligned harmonic analysis. Until score packs are added, Aria falls back to Simple (Tier 1+2) live analysis.'}
+          </p>
+        </>
+      ) : null}
 
       {onAndroidAutoTitleScrollChange ? (
         <>

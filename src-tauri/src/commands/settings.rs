@@ -99,6 +99,14 @@ pub async fn update_logging_settings(
 }
 
 #[tauri::command]
+pub async fn update_tonality_analysis_mode(
+    state: State<'_, AppState>,
+    mode: aria_domain::TonalityAnalysisMode,
+) -> Result<SettingsSnapshot, CommandError> {
+    Ok(state.core.update_tonality_analysis_mode(mode).await)
+}
+
+#[tauri::command]
 pub fn get_diagnostic_logs(
     state: State<'_, AppState>,
     subsystem: Option<String>,

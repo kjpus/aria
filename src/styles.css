@@ -48,6 +48,18 @@
   --body-background: #0c0f14;
   --shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
   --player-strip-height: 76px;
+  --tonal-home: #d4af65;
+  --tonal-home-bg: rgba(212, 175, 101, 0.18);
+  --tonal-sharp: #d98254;
+  --tonal-sharp-bg: rgba(217, 130, 84, 0.2);
+  --tonal-flat: #6b9bc4;
+  --tonal-flat-bg: rgba(107, 155, 196, 0.22);
+  --tonal-parallel: #6fb39a;
+  --tonal-parallel-bg: rgba(111, 179, 154, 0.2);
+  --tonal-remote: #a285c7;
+  --tonal-remote-bg: rgba(162, 133, 199, 0.22);
+  --tonal-ambiguous: #6e7b8a;
+  --tonal-ambiguous-bg: rgba(110, 123, 138, 0.2);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", sans-serif;
   line-height: 1.5;
   font-weight: 400;
@@ -94,6 +106,18 @@
   --player-progress-rail-border: rgba(0, 0, 0, 0.06);
   --body-background: #f8f6f0;
   --shadow: 0 16px 40px rgba(0, 0, 0, 0.08);
+  --tonal-home: #b08533;
+  --tonal-home-bg: rgba(176, 133, 51, 0.16);
+  --tonal-sharp: #c46535;
+  --tonal-sharp-bg: rgba(196, 101, 53, 0.16);
+  --tonal-flat: #3c75a6;
+  --tonal-flat-bg: rgba(60, 117, 166, 0.16);
+  --tonal-parallel: #338569;
+  --tonal-parallel-bg: rgba(51, 133, 105, 0.16);
+  --tonal-remote: #7d5da6;
+  --tonal-remote-bg: rgba(125, 93, 166, 0.16);
+  --tonal-ambiguous: #64748b;
+  --tonal-ambiguous-bg: rgba(100, 116, 139, 0.16);
 }
 
 /* UI Density */
@@ -5270,6 +5294,518 @@ button:disabled {
   .player-progress__preview {
     bottom: calc(100% + 0.45rem);
     font-size: 0.7rem;
+  }
+}
+
+/* ============================================================================
+   Real-Time Classical Key & Tonality Analysis UI
+   ============================================================================ */
+
+.tonality-cat--home {
+  --tonal-color: var(--tonal-home);
+  --tonal-bg: var(--tonal-home-bg);
+}
+
+.tonality-cat--sharp {
+  --tonal-color: var(--tonal-sharp);
+  --tonal-bg: var(--tonal-sharp-bg);
+}
+
+.tonality-cat--flat {
+  --tonal-color: var(--tonal-flat);
+  --tonal-bg: var(--tonal-flat-bg);
+}
+
+.tonality-cat--parallel {
+  --tonal-color: var(--tonal-parallel);
+  --tonal-bg: var(--tonal-parallel-bg);
+}
+
+.tonality-cat--remote {
+  --tonal-color: var(--tonal-remote);
+  --tonal-bg: var(--tonal-remote-bg);
+}
+
+.tonality-cat--ambiguous {
+  --tonal-color: var(--tonal-ambiguous);
+  --tonal-bg: var(--tonal-ambiguous-bg);
+}
+
+.player-pane__tonality-inline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.tonality-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.16rem 0.55rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text);
+  background: var(--tonal-bg, var(--control-surface));
+  border: 1px solid var(--tonal-color, var(--panel-border));
+  transition: background-color 0.25s ease, border-color 0.25s ease, opacity 0.25s ease;
+  white-space: nowrap;
+}
+
+.tonality-pill--button {
+  cursor: pointer;
+}
+
+.tonality-pill--button:hover {
+  filter: brightness(1.08);
+}
+
+.tonality-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tonal-color, var(--accent));
+  flex-shrink: 0;
+}
+
+.tonality-pill__rel {
+  opacity: 0.78;
+}
+
+.tonality-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.tonality-card__header-summary {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.tonality-card__status-text {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.tonality-card__stub-notice {
+  font-size: 0.8rem;
+  line-height: 1.45;
+  padding: 0.55rem 0.75rem;
+  border-radius: 10px;
+  background: var(--accent-soft);
+  border: 1px solid var(--panel-border);
+  color: var(--text);
+}
+
+.tonality-card__error {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.tonality-card__readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.tonality-card__readout-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.tonality-card__source-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.tonality-card__key-headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.tonality-card__key-name {
+  font-size: 1.35rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  transition: opacity 0.25s ease;
+}
+
+.tonality-card__key-name--dim {
+  opacity: 0.72;
+}
+
+.tonality-card__meta-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.tonality-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.2rem 0.55rem;
+  border-radius: 8px;
+  font-size: 0.76rem;
+  background: var(--control-surface);
+  border: 1px solid var(--panel-border);
+  color: var(--text);
+}
+
+.tonality-meta-chip__label {
+  color: var(--muted);
+}
+
+.tonality-meta-chip small {
+  color: var(--muted);
+  font-size: 0.74rem;
+}
+
+.tonality-meta-chip--accent {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.tonality-ribbon-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.tonality-ribbon-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.tonality-ribbon-caption {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tonality-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
+.tonality-legend__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.tonality-legend__swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: var(--tonal-color);
+}
+
+.tonality-legend__swatch.tonality-cat--ambiguous {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--tonal-ambiguous) 0px,
+    var(--tonal-ambiguous) 3px,
+    transparent 3px,
+    transparent 6px
+  );
+  background-color: transparent;
+  border: 1px solid var(--panel-border);
+}
+
+.tonality-ribbon {
+  position: relative;
+  display: flex;
+  height: 22px;
+  border-radius: 7px;
+  overflow: hidden;
+  border: 1px solid var(--panel-border);
+  background: var(--bg-soft);
+}
+
+.tonality-ribbon__seg {
+  position: relative;
+  height: 100%;
+  border: 0;
+  border-right: 1px solid var(--panel);
+  padding: 0;
+  margin: 0;
+  cursor: pointer;
+  background: var(--tonal-color);
+  opacity: 0.62;
+  transition: opacity 0.16s ease;
+  overflow: hidden;
+}
+
+.tonality-ribbon__seg:last-of-type {
+  border-right: 0;
+}
+
+.tonality-ribbon__seg:hover,
+.tonality-ribbon__seg--active {
+  opacity: 0.94;
+}
+
+.tonality-ribbon__seg.tonality-cat--ambiguous {
+  background-color: transparent;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--tonal-ambiguous) 0px,
+    var(--tonal-ambiguous) 4px,
+    transparent 4px,
+    transparent 8px
+  );
+}
+
+.tonality-ribbon__seg-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--bg);
+  pointer-events: none;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tonality-ribbon__playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--text);
+  box-shadow: 0 0 6px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.tonality-inspector-grid {
+  display: grid;
+  grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.tonality-compass-card,
+.tonality-outline-card {
+  background: var(--bg-soft);
+  border: 1px solid var(--panel-border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.tonality-compass-card {
+  padding: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.tonality-compass-card__header,
+.tonality-outline-card__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.tonality-compass-card__header span,
+.tonality-outline-card__header span {
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.tonality-outline-card__header {
+  padding: 0.6rem 0.85rem;
+  border-bottom: 1px solid var(--panel-border);
+}
+
+.tonality-compass-svg {
+  width: 100%;
+  max-width: 248px;
+  height: auto;
+  margin: 0 auto;
+  display: block;
+}
+
+.tonality-trail {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--panel-border);
+  font-size: 0.75rem;
+}
+
+.tonality-trail__label,
+.tonality-trail__arrow {
+  color: var(--muted);
+}
+
+.tonality-trail__item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.tonality-trail__chip {
+  padding: 0.1rem 0.42rem;
+  border-radius: 6px;
+  background: var(--control-surface);
+  border: 1px solid var(--panel-border);
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.tonality-trail__chip--active {
+  background: var(--tonal-bg);
+  border-color: var(--tonal-color);
+  color: var(--text);
+}
+
+.tonality-outline-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.tonality-outline-row {
+  display: grid;
+  grid-template-columns: 10px 88px 40px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.45rem 0.85rem;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
+  font-size: 0.78rem;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease;
+}
+
+.tonality-outline-row:last-child {
+  border-bottom: 0;
+}
+
+.tonality-outline-row:hover {
+  background: var(--hover-surface);
+}
+
+.tonality-outline-row--active {
+  background: var(--accent-soft);
+}
+
+.tonality-outline-row__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--tonal-color);
+}
+
+.tonality-outline-row__key {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.tonality-outline-row__roman {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--muted);
+}
+
+.tonality-outline-row__rel {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tonality-outline-row--active .tonality-outline-row__rel {
+  color: var(--text);
+}
+
+.tonality-outline-row__time {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* PlayerBar micro harmonic ribbon & glanceable live key pill */
+.player-progress-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.player-bar__tonality-ribbon {
+  display: flex;
+  height: 3px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--control-surface);
+  pointer-events: none;
+}
+
+.player-bar__tonality-seg {
+  display: block;
+  height: 100%;
+  background: var(--tonal-color);
+  opacity: 0.72;
+}
+
+.player-bar__tonality-seg.tonality-cat--ambiguous {
+  opacity: 0.35;
+}
+
+.player-bar__tonality-pill {
+  padding: 0.2rem 0.55rem;
+  font-size: 0.74rem;
+}
+
+@media (max-width: 820px) {
+  .tonality-inspector-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .player-bar__tonality-pill {
+    display: none;
   }
 }
 

@@ -44,6 +44,7 @@ import {
   exportLibraryRootIndex,
   exportPlaylistM3u,
   getPlaybackSnapshot,
+  getTonalitySnapshot,
   importLibraryFolder,
   inspectLibraryRootIndex,
   listOutputDevices,
@@ -82,6 +83,7 @@ import {
   updateAutoSyncOnStartup,
   updateRemoteStorageOnly,
   updateAndroidAutoTitleScroll,
+  updateTonalityAnalysisMode,
   updateTrackTableSettings,
   pickPlaylistFile,
   syncAllRemoteTargets,
@@ -121,6 +123,8 @@ import type {
   RemoteSyncProgressEvent,
   ScannedTrack,
   ThemePreference,
+  TonalityAnalysisMode,
+  TonalitySnapshot,
   TrackTagEditUpdate,
   TrackTableSettings,
   UploadFailedItem,
@@ -234,6 +238,19 @@ export function App() {
       setActivePane('player');
     }
   }
+
+  const [tonality, setTonality] = useState<TonalitySnapshot | null>(null);
+  const [tonalityExpandNonce, setTonalityExpandNonce] = useState(0);
+
+  const handleOpenTonality = useCallback(() => {
+    setActivePane((current) => {
+      if (current !== 'player') {
+        setPreviousPane(current);
+      }
+      return 'player';
+    });
+    setTonalityExpandNonce((n) => n + 1);
+  }, []);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [highlightTrackId, setHighlightTrackId] = useState<string | null>(null);
   const [sessionExportTags, setSessionExportTags] = useState<string[]>([]);
@@ -372,12 +389,29 @@ export function App() {
 
     window.addEventListener('aria-audio-devices-changed', handleAudioDevicesChanged);
 
+    void getTonalitySnapshot()
+      .then((initialTonality) => {
+        if (active && initialTonality && initialTonality.requestedMode !== 'none') {
+          setTonality(initialTonality);
+        }
+      })
+      .catch(() => {});
+
     const unlistenPromise = listenToAppEvents((event) => {
       if (
         event.topic === 'playback' &&
         event.payload.kind === 'output_devices_changed'
       ) {
         setOutputDevices(event.payload.payload);
+        return;
+      }
+
+      if (
+        event.topic === 'playback' &&
+        event.payload.kind === 'tonality_changed'
+      ) {
+        const nextTonality = event.payload.payload;
+        setTonality(nextTonality.requestedMode === 'none' ? null : nextTonality);
         return;
       }
 
@@ -1568,6 +1602,19 @@ export function App() {
     }
   }
 
+  async function handleTonalityAnalysisChange(mode: TonalityAnalysisMode) {
+    try {
+      if (mode === 'none') {
+        setTonality(null);
+      }
+      const settings = await updateTonalityAnalysisMode(mode);
+      setBootstrap((current) => (current ? { ...current, settings } : current));
+      setError(null);
+    } catch (reason) {
+      setError(String(reason));
+    }
+  }
+
   function handleVolumeChange(volume: number) {
     if (!bootstrap) {
       return;
@@ -2470,6 +2517,9 @@ export function App() {
                 onSeek={handleSeek}
                 onStop={handleStop}
                 playback={bootstrap.playback}
+                tonality={tonality}
+                tonalityExpandNonce={tonalityExpandNonce}
+                tonalityMode={bootstrap.settings.tonalityAnalysis ?? 'simple'}
               />
             ) : null}
 
@@ -2567,6 +2617,7 @@ export function App() {
                 remoteStorageOnly={remoteStorageOnly}
                 onRemoteStorageOnlyChange={handleRemoteStorageOnlyChange}
                 onAndroidAutoTitleScrollChange={handleAndroidAutoTitleScrollChange}
+                onTonalityAnalysisChange={handleTonalityAnalysisChange}
                 onRefreshRoot={(path) => void handleRefreshRoot(path, false)}
                 onRemoveCatalogRule={handleRemoveCatalogRule}
                 onRemoveField={handleRemoveField}
@@ -2631,6 +2682,7 @@ export function App() {
         isPlayerPaneActive={activePane === 'player'}
         onFavorite={handleFavoriteCurrentTrack}
         onNext={handleNextTrack}
+        onOpenTonality={handleOpenTonality}
         onPlay={handlePlay}
         onPrevious={handlePreviousTrack}
         onSeek={handleSeek}
@@ -2639,6 +2691,8 @@ export function App() {
         onUnfavorite={handleUnfavoriteCurrentTrack}
         onVolumeChange={handleVolumeChange}
         playback={bootstrap.playback}
+        tonality={tonality}
+        tonalityMode={bootstrap.settings.tonalityAnalysis ?? 'simple'}
         volume={bootstrap.settings.playback.volume}
       />
 

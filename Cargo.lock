@@ -168,6 +168,7 @@ dependencies = [
  "jni",
  "ndk-context",
  "rand 0.8.5",
+ "realfft",
  "rodio",
  "rubato",
  "symphonia",

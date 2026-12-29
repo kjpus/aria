@@ -13,6 +13,7 @@
 )]
 pub(crate) mod resample;
 mod service;
+pub mod tonality;
 
 pub use service::{PlaybackError, PlaybackPreferencesUpdate, PlaybackService};
 #[cfg(target_os = "android")]

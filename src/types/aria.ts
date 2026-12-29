@@ -348,6 +348,51 @@ export type PlaybackSnapshot = {
   outputDevice: OutputDeviceSnapshot;
 };
 
+export type TonalityAnalysisMode = 'none' | 'simple' | 'detailed';
+export type TonalityEffectiveTier = 'none' | 'simple' | 'detailed_stub' | 'detailed';
+export type TonalityAnalysisStatus = 'idle' | 'analyzing' | 'ready' | 'error';
+export type TonalityMode = 'major' | 'minor';
+export type TonalityCategory = 'home' | 'sharp' | 'flat' | 'parallel' | 'remote' | 'ambiguous';
+
+export type TonalityKey = {
+  pitchClass: number;
+  mode: TonalityMode;
+  circleIndex: number;
+  label: string;
+  shortLabel: string;
+};
+
+export type TonalitySegment = {
+  startMs: number;
+  endMs: number;
+  key?: TonalityKey | null;
+  romanNumeral: string;
+  relationLabel: string;
+  category: TonalityCategory;
+  confidence: number;
+  measure?: string | null;
+  section?: string | null;
+  chord?: string | null;
+};
+
+export type TonalitySnapshot = {
+  trackId: string;
+  requestedMode: TonalityAnalysisMode;
+  effectiveTier: TonalityEffectiveTier;
+  status: TonalityAnalysisStatus;
+  analyzedMs: number;
+  durationMs: number;
+  homeKey?: TonalityKey | null;
+  homeKeySource?: string | null;
+  eraProfile?: string | null;
+  tuningCents: number;
+  tuningHz: number;
+  tuningLabel?: string | null;
+  segments: TonalitySegment[];
+  stubNotice?: string | null;
+  error?: string | null;
+};
+
 export type SettingsSnapshot = {
   theme: ThemePreference;
   accentColor: string;
@@ -361,6 +406,7 @@ export type SettingsSnapshot = {
   logging?: LoggingSettings;
   aiNotes?: AiNotesSettings;
   catalogExport?: CatalogExportSettings;
+  tonalityAnalysis?: TonalityAnalysisMode;
 };
 
 export type DiagnosticLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'off';
@@ -549,6 +595,10 @@ export type PlaybackEvent =
   | {
       kind: 'output_devices_changed';
       payload: OutputDeviceSnapshot[];
+    }
+  | {
+      kind: 'tonality_changed';
+      payload: TonalitySnapshot;
     };
 
 export type PlaylistEvent = {
