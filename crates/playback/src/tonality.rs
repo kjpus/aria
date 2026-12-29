@@ -333,13 +333,43 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
     }
 
     if let Some(movement) = hint.movement.as_deref() {
-        if let Some(key) = parse_key_from_classical_title(movement) {
+        if let Some((after_colon, before_colon)) = split_work_and_movement_title(movement) {
+            if let Some(key) = parse_key_from_classical_title(after_colon) {
+                return ParsedMetadataPriors {
+                    home_key: Some(key),
+                    home_key_source: Some("Movement metadata".into()),
+                    home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
+                    era,
+                };
+            }
+            if let Some(key) = parse_key_from_classical_title(before_colon) {
+                return ParsedMetadataPriors {
+                    home_key: Some(key),
+                    home_key_source: Some("Work metadata".into()),
+                    home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
+                    era,
+                };
+            }
+        } else if let Some(key) = parse_key_from_classical_title(movement) {
             return ParsedMetadataPriors {
                 home_key: Some(key),
                 home_key_source: Some("Movement metadata".into()),
                 home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                 era,
             };
+        }
+    }
+
+    if let Some(title) = hint.title.as_deref() {
+        if let Some((after_colon, _before_colon)) = split_work_and_movement_title(title) {
+            if let Some(key) = parse_key_from_classical_title(after_colon) {
+                return ParsedMetadataPriors {
+                    home_key: Some(key),
+                    home_key_source: Some("Movement metadata".into()),
+                    home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
+                    era,
+                };
+            }
         }
     }
 
@@ -358,7 +388,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
         if let Some(key) = parse_key_from_classical_title(title) {
             return ParsedMetadataPriors {
                 home_key: Some(key),
-                home_key_source: Some("Track metadata".into()),
+                home_key_source: Some("Work metadata".into()),
                 home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
                 era,
             };
@@ -371,6 +401,18 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
         home_key_confidence: None,
         era,
     }
+}
+
+/// If a classical track string combines work and movement with `:` (e.g.,
+/// `"Serenade in G, K. 525: II. Romance (Andante)"`), return `(movement_part, work_part)`.
+fn split_work_and_movement_title(text: &str) -> Option<(&str, &str)> {
+    let idx = text.rfind(':')?;
+    let before = text[..idx].trim();
+    let after = text[idx + 1..].trim();
+    if before.is_empty() || after.is_empty() {
+        return None;
+    }
+    Some((after, before))
 }
 
 fn classify_era(composer: Option<&str>, year: Option<&str>, genre: Option<&str>) -> EraProfile {
@@ -674,6 +716,13 @@ pub fn initial_snapshot(
         TonalityAnalysisMode::None => (TonalityEffectiveTier::None, None),
     };
 
+    let (initial_home_key, initial_home_source) =
+        if priors.home_key_confidence == Some(HomeKeyConfidence::MovementOrTag) {
+            (priors.home_key, priors.home_key_source)
+        } else {
+            (None, None)
+        };
+
     TonalitySnapshot {
         track_id: track_id.to_string(),
         requested_mode: mode,
@@ -681,8 +730,8 @@ pub fn initial_snapshot(
         status: TonalityAnalysisStatus::Analyzing,
         analyzed_ms: 0,
         duration_ms,
-        home_key: priors.home_key,
-        home_key_source: priors.home_key_source,
+        home_key: initial_home_key,
+        home_key_source: initial_home_source,
         era_profile: Some(priors.era.label().into()),
         tuning_cents: 0.0,
         tuning_hz: 440.0,
@@ -1180,25 +1229,28 @@ fn build_snapshot_from_frames(
         rotate_chroma_in_place(&mut global_chroma, semitone_correction);
     }
 
-    // 5. Resolve effective home key (metadata prior or global audio estimate)
-    let (resolved_home, home_source) = match &priors.home_key {
-        Some(k) => (k.clone(), priors.home_key_source.clone()),
-        None => {
-            let (best_state, _best_corr) = best_key_state(&global_chroma, &profiles);
-            (state_to_key(best_state), Some("Audio estimate".into()))
-        }
-    };
+    // 5. Resolve effective movement home key from boundary-weighted audio chroma + metadata priors.
+    //    For multi-movement works (WorkLevel key), never force the parent work key onto an inner
+    //    movement (e.g., Mozart K. 525 II Romance in C major inside a G major Serenade).
+    let (resolved_home, home_source, effective_home_conf) = resolve_movement_home_key(
+        &chroma_frames,
+        frame_energies,
+        &global_chroma,
+        &profiles,
+        priors,
+        status == TonalityAnalysisStatus::Ready,
+    );
 
     // 6. Smooth chroma frames with a 5-second triangular window (21 frames at 4 Hz)
     let smoothed = smooth_chroma_frames(&chroma_frames, frame_energies, 10);
 
-    // 7. Run 24-state music-theoretic Viterbi HMM
+    // 7. Run 24-state music-theoretic Viterbi HMM anchored on this movement's home key
     let segments = infer_segments_viterbi(
         &smoothed,
         frame_energies,
         &profiles,
         &resolved_home,
-        priors.home_key_confidence,
+        effective_home_conf,
         priors.era,
         analyzed_ms,
     );
@@ -1219,6 +1271,144 @@ fn build_snapshot_from_frames(
         segments,
         stub_notice,
         error: None,
+    }
+}
+
+fn weighted_chroma_slice(
+    frames: &[[f32; 12]],
+    energies: &[f32],
+    start: usize,
+    end: usize,
+) -> Option<[f32; 12]> {
+    let mut acc = [0.0f32; 12];
+    let mut total_w = 0.0f32;
+    for (chroma, &rms) in frames[start..end].iter().zip(energies[start..end].iter()) {
+        if rms > 0.002 {
+            for (g, &c) in acc.iter_mut().zip(chroma.iter()) {
+                *g += c * rms;
+            }
+            total_w += rms;
+        }
+    }
+    if total_w <= 1e-6 {
+        return None;
+    }
+    normalize_chroma(&mut acc);
+    Some(acc)
+}
+
+fn resolve_movement_home_key(
+    chroma_frames: &[[f32; 12]],
+    frame_energies: &[f32],
+    global_chroma: &[f32; 12],
+    profiles: &[[f32; 12]; 24],
+    priors: &ParsedMetadataPriors,
+    is_complete: bool,
+) -> (TonalityKey, Option<String>, Option<HomeKeyConfidence>) {
+    let n = chroma_frames.len();
+    let boundary_len = (n / 5).clamp(16, 96).min(n); // ~20% up to 24 s
+    let opening = weighted_chroma_slice(chroma_frames, frame_energies, 0, boundary_len);
+    let closing = if is_complete && n >= 24 {
+        weighted_chroma_slice(chroma_frames, frame_energies, n - boundary_len, n)
+    } else {
+        None
+    };
+
+    // Combine global + opening + closing chroma to strongly anchor the movement's actual tonic
+    let mut movement_chroma = [0.0f32; 12];
+    match (opening, closing) {
+        (Some(open), Some(close)) => {
+            for i in 0..12 {
+                movement_chroma[i] = 0.50 * global_chroma[i] + 0.25 * open[i] + 0.25 * close[i];
+            }
+        }
+        (Some(open), None) => {
+            for i in 0..12 {
+                movement_chroma[i] = 0.65 * global_chroma[i] + 0.35 * open[i];
+            }
+        }
+        _ => {
+            movement_chroma = *global_chroma;
+        }
+    }
+    normalize_chroma(&mut movement_chroma);
+
+    let (audio_best_state, audio_best_corr) = best_key_state(&movement_chroma, profiles);
+
+    match (&priors.home_key, priors.home_key_confidence) {
+        // Explicit movement key or per-track KEY tag: trust it unless audio overwhelmingly contradicts it
+        // (guards against rippers that stamp the work's key into TKEY on every movement).
+        (Some(meta_key), Some(HomeKeyConfidence::MovementOrTag)) => {
+            let meta_state = key_to_state(meta_key);
+            let meta_corr = pearson_corr(&movement_chroma, &profiles[meta_state]);
+            if audio_best_state != meta_state
+                && audio_best_corr - meta_corr >= 0.20
+                && meta_corr < 0.45
+            {
+                let audio_key = state_to_key(audio_best_state);
+                (
+                    audio_key,
+                    Some("Audio (movement)".into()),
+                    Some(HomeKeyConfidence::MovementOrTag),
+                )
+            } else {
+                (
+                    meta_key.clone(),
+                    priors.home_key_source.clone(),
+                    Some(HomeKeyConfidence::MovementOrTag),
+                )
+            }
+        }
+
+        // Work-level key (e.g. "Serenade in G, K. 525: Romance"): use the work's key family as a
+        // gentle classical prior, letting the movement's own audio determine the movement home key.
+        // If the movement *opens* in the work's key (typical for outer movements, including minor
+        // movements whose relative major has similar global chroma), give the work key a stronger
+        // tie-break bonus; if it opens in a different key (typical for inner movements like K. 525
+        // Romance in C major), keep the prior light so the movement's own tonic wins cleanly.
+        (Some(work_key), Some(HomeKeyConfidence::WorkLevel)) => {
+            let work_state = key_to_state(work_key);
+            let opening_matches_work = opening.is_some_and(|open| {
+                let (_, open_best_corr) = best_key_state(&open, profiles);
+                let open_work_corr = pearson_corr(&open, &profiles[work_state]);
+                open_work_corr >= open_best_corr - 0.08 && open_work_corr > 0.45
+            });
+            let work_bonus = if opening_matches_work { 0.095 } else { 0.025 };
+
+            let mut best_state = 0usize;
+            let mut best_score = f32::NEG_INFINITY;
+            for (s, prof) in profiles.iter().enumerate() {
+                let mut score = pearson_corr(&movement_chroma, prof);
+                if s == work_state {
+                    score += work_bonus;
+                } else {
+                    let ks = state_to_key(s);
+                    let fifths = signed_fifths_distance(work_key.circle_index, ks.circle_index).abs();
+                    if fifths <= 2 || ks.pitch_class == work_key.pitch_class {
+                        score += 0.020;
+                    }
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_state = s;
+                }
+            }
+
+            let resolved = state_to_key(best_state);
+            let source = if best_state == work_state {
+                Some("Audio + Work metadata".into())
+            } else {
+                let (roman, _rel, _cat) = describe_key_relation(work_key, &resolved);
+                Some(format!("Audio · {} of {}", roman, work_key.short_label))
+            };
+            (resolved, source, Some(HomeKeyConfidence::MovementOrTag))
+        }
+
+        _ => (
+            state_to_key(audio_best_state),
+            Some("Audio estimate".into()),
+            Some(HomeKeyConfidence::WorkLevel),
+        ),
     }
 }
 
@@ -1306,6 +1496,22 @@ fn best_key_state(chroma: &[f32; 12], profiles: &[[f32; 12]; 24]) -> (usize, f32
     (best_idx, best_score)
 }
 
+fn best_related_key_corr(
+    chroma: &[f32; 12],
+    profiles: &[[f32; 12]; 24],
+    work_key: &TonalityKey,
+) -> f32 {
+    let mut best = f32::NEG_INFINITY;
+    for (s, prof) in profiles.iter().enumerate() {
+        let ks = state_to_key(s);
+        let fifths = signed_fifths_distance(work_key.circle_index, ks.circle_index).abs();
+        if fifths <= 1 || ks.pitch_class == work_key.pitch_class {
+            best = best.max(pearson_corr(chroma, prof));
+        }
+    }
+    best
+}
+
 fn resolve_tuning_anchor(
     global_chroma: &[f32; 12],
     profiles: &[[f32; 12]; 24],
@@ -1316,12 +1522,27 @@ fn resolve_tuning_anchor(
 
     if let Some(ref home_key) = priors.home_key {
         let home_state = key_to_state(home_key);
-        let unshifted_corr = pearson_corr(global_chroma, &profiles[home_state]);
 
-        // Check Baroque pitch (~A=415 Hz, sounding 1 semitone flat -> shift chroma +1 to restore notated key)
-        let mut up1 = *global_chroma;
-        rotate_chroma_in_place(&mut up1, 1);
-        let baroque_corr = pearson_corr(&up1, &profiles[home_state]);
+        // Compare unshifted vs Baroque (+1 st) against the movement key (or work's closely-related
+        // key family for multi-movement works, so an inner movement in IV/III at A=440 is never
+        // falsely treated as a Baroque pitch shift).
+        let (unshifted_corr, baroque_corr) =
+            if priors.home_key_confidence == Some(HomeKeyConfidence::WorkLevel) {
+                let mut up1 = *global_chroma;
+                rotate_chroma_in_place(&mut up1, 1);
+                (
+                    best_related_key_corr(global_chroma, profiles, home_key),
+                    best_related_key_corr(&up1, profiles, home_key),
+                )
+            } else {
+                let mut up1 = *global_chroma;
+                rotate_chroma_in_place(&mut up1, 1);
+                (
+                    pearson_corr(global_chroma, &profiles[home_state]),
+                    pearson_corr(&up1, &profiles[home_state]),
+                )
+            };
+
         let baroque_margin = if priors.era == EraProfile::BaroqueClassical {
             0.12
         } else {
@@ -1576,12 +1797,13 @@ fn infer_segments_viterbi(
     }
 
     // Convert to TonalitySegment DTOs
+    let merged_len = merged.len();
     merged
         .into_iter()
         .enumerate()
         .map(|(idx, (start_f, end_f, maybe_state))| {
             let start_ms = (start_f as u64) * frame_ms;
-            let end_ms = if idx + 1 == n {
+            let end_ms = if idx + 1 == merged_len {
                 total_ms.max((end_f as u64) * frame_ms)
             } else {
                 ((end_f as u64) * frame_ms).min(total_ms.max((end_f as u64) * frame_ms))
@@ -1845,5 +2067,64 @@ mod tests {
         assert_eq!(snap.requested_mode, TonalityAnalysisMode::Detailed);
         assert_eq!(snap.effective_tier, TonalityEffectiveTier::DetailedStub);
         assert!(snap.stub_notice.is_some());
+    }
+
+    #[test]
+    fn inner_movement_uses_movement_key_instead_of_parent_work_key() {
+        let tmp = std::env::temp_dir().join("aria_tonality_inner_movement_test.wav");
+        // Mozart K. 525 II Romance: work is in G major, but this movement is in C major
+        // (with a brief dominant excursion to G major in the middle, returning to C major).
+        write_synth_wav(
+            &tmp,
+            44_100,
+            &[
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C
+                (3.0, &[53.0, 60.0, 65.0, 69.0]), // F
+                (3.0, &[55.0, 59.0, 62.0, 65.0]), // G7
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C
+                (3.0, &[55.0, 62.0, 67.0, 71.0]), // G
+                (3.0, &[50.0, 62.0, 66.0, 69.0]), // D
+                (3.0, &[55.0, 62.0, 67.0, 71.0]), // G
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C
+                (3.0, &[53.0, 60.0, 65.0, 69.0]), // F
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C
+            ],
+            440.0,
+        );
+
+        let hint = TonalityMetadataHint {
+            title: Some("Serenade in G, A Little Night Music, K. 525: Romance (Andante)".into()),
+            work: Some("Serenade in G, A Little Night Music, K. 525".into()),
+            movement: Some("Romance (Andante)".into()),
+            composer: Some("Wolfgang Amadeus Mozart".into()),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let snap = analyze_audio_file(
+            "test-k525-romanze",
+            &tmp,
+            30_000,
+            TonalityAnalysisMode::Simple,
+            &hint,
+            &cancel,
+            |_| {},
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(snap.status, TonalityAnalysisStatus::Ready);
+        assert_eq!(
+            snap.home_key.as_ref().map(|k| k.label.as_str()),
+            Some("C major"),
+            "expected movement home key C major, got {:?}",
+            snap.home_key
+        );
+        assert_eq!(
+            snap.home_key_source.as_deref(),
+            Some("Audio · IV of G maj")
+        );
+        let first = snap.segments.first().expect("at least one segment");
+        assert_eq!(first.key.as_ref().map(|k| k.label.as_str()), Some("C major"));
+        assert_eq!(first.roman_numeral, "I");
+        assert_eq!(first.category, TonalityCategory::Home);
     }
 }
