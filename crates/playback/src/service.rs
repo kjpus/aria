@@ -391,7 +391,7 @@ impl PlaybackService {
                 {
                     fallback_preferences.exclusive_mode = false;
                 }
-                rebind_output(&mut backend, fallback_preferences, false)?;
+                rebind_output(&mut backend, fallback_preferences, false, Some(devices))?;
                 if backend.preferences != previous_preferences {
                     updated_preferences = Some(backend.preferences.clone());
                 }
@@ -452,7 +452,7 @@ impl PlaybackService {
         let canonical_preferences = {
             let mut backend = self.backend.lock().expect("playback backend poisoned");
             if output_binding_changed(&backend.preferences, &next) {
-                rebind_output(&mut backend, next, true)?;
+                rebind_output(&mut backend, next, true, None)?;
             } else {
                 let current_device = backend.output_device.clone();
                 apply_device_volume_transition(
@@ -1764,6 +1764,7 @@ fn rebind_output(
     backend: &mut PlaybackBackend,
     preferences: PlaybackPreferences,
     strict_selected: bool,
+    fallback_devices: Option<&[OutputDeviceSnapshot]>,
 ) -> Result<(), PlaybackError> {
     let mut preferences = normalize_playback_preferences(preferences);
 
@@ -1785,7 +1786,16 @@ fn rebind_output(
         || backend.output_device.name.to_lowercase().contains("buds")
         || backend.output_device.name.to_lowercase().contains("headphones");
 
-    let resolved_snapshot = resolve_output_snapshot(&preferences, strict_selected)?;
+    let resolved_snapshot = match resolve_output_snapshot(&preferences, strict_selected) {
+        Ok(snapshot) => snapshot,
+        Err(PlaybackError::NoOutputDevice) => match fallback_devices {
+            Some(devices) => {
+                resolve_output_snapshot_from_devices(&preferences, strict_selected, devices)?
+            }
+            None => return Err(PlaybackError::NoOutputDevice),
+        },
+        Err(err) => return Err(err),
+    };
     apply_device_volume_transition(
         &backend.preferences,
         &backend.output_device,
@@ -1825,6 +1835,47 @@ fn rebind_output(
     }
 
     Ok(())
+}
+
+fn resolve_output_snapshot_from_devices(
+    preferences: &PlaybackPreferences,
+    strict_selected: bool,
+    devices: &[OutputDeviceSnapshot],
+) -> Result<OutputDeviceSnapshot, PlaybackError> {
+    if let Some(requested_id) = preferences.output_device_id.as_ref() {
+        if let Some(device) = devices.iter().find(|device| device.id == *requested_id) {
+            return Ok(snapshot_with_backend_label(
+                device.clone(),
+                output_backend_label(
+                    preferences.exclusive_mode,
+                    device.is_usb,
+                    device.is_bluetooth,
+                ),
+            ));
+        }
+
+        if strict_selected {
+            return Err(PlaybackError::UnknownOutputDevice {
+                id: requested_id.clone(),
+            });
+        }
+    }
+
+    let fallback = devices
+        .iter()
+        .find(|device| device.is_default)
+        .or_else(|| devices.first())
+        .cloned()
+        .ok_or(PlaybackError::NoOutputDevice)?;
+
+    Ok(snapshot_with_backend_label(
+        fallback.clone(),
+        output_backend_label(
+            preferences.exclusive_mode,
+            fallback.is_usb,
+            fallback.is_bluetooth,
+        ),
+    ))
 }
 
 fn apply_active_volume(backend: &PlaybackBackend) {
@@ -3404,5 +3455,48 @@ mod tests {
             Some(false)
         );
         assert!(!service.preferences().exclusive_mode);
+    }
+
+    #[test]
+    fn test_resolve_output_snapshot_from_devices_handles_selected_default_and_empty_lists() {
+        let speaker = make_output_device("speaker-1", "Built-in Speaker", true);
+        let dac = make_output_device("dac-1", "USB DAC", false);
+        let devices = [dac.clone(), speaker.clone()];
+
+        let default_prefs = PlaybackPreferences {
+            output_device_id: None,
+            exclusive_mode: false,
+            volume: 1.0,
+            device_volumes: std::collections::BTreeMap::new(),
+        };
+        let resolved_default = resolve_output_snapshot_from_devices(&default_prefs, false, &devices)
+            .expect("should resolve default device");
+        assert_eq!(resolved_default.id, speaker.id);
+
+        let selected_prefs = PlaybackPreferences {
+            output_device_id: Some(dac.id.clone()),
+            ..default_prefs.clone()
+        };
+        let resolved_selected =
+            resolve_output_snapshot_from_devices(&selected_prefs, true, &devices)
+                .expect("should resolve explicitly selected device");
+        assert_eq!(resolved_selected.id, dac.id);
+
+        let missing_prefs = PlaybackPreferences {
+            output_device_id: Some("missing-id".into()),
+            ..default_prefs.clone()
+        };
+        assert!(matches!(
+            resolve_output_snapshot_from_devices(&missing_prefs, true, &devices),
+            Err(PlaybackError::UnknownOutputDevice { .. })
+        ));
+        let non_strict = resolve_output_snapshot_from_devices(&missing_prefs, false, &devices)
+            .expect("non-strict missing device should fall back to default");
+        assert_eq!(non_strict.id, speaker.id);
+
+        assert!(matches!(
+            resolve_output_snapshot_from_devices(&default_prefs, false, &[]),
+            Err(PlaybackError::NoOutputDevice)
+        ));
     }
 }
