@@ -44,7 +44,9 @@ const MIN_FREQ_HZ: f32 = 65.41; // C2
 const MAX_FREQ_HZ: f32 = 3520.0; // A7
 const BASS_CUTOFF_HZ: f32 = 261.63; // C4
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(300);
-const MIN_SEGMENT_DURATION_MS: u64 = 2_500;
+const MIN_SEGMENT_DURATION_MS: u64 = 5_000;
+const BRIEF_RETURN_MERGE_MS: u64 = 8_500;
+const CHROMA_SMOOTH_RADIUS_FRAMES: usize = 18; // 9s triangular window (~4.5s FWHM) at 4 Hz
 
 /// Albrecht & Shanahan (2013) classical major key profile (C..B).
 const MAJOR_PROFILE: [f32; 12] = [
@@ -84,19 +86,19 @@ impl EraProfile {
 
     fn close_transition_penalty(self) -> f32 {
         match self {
-            Self::BaroqueClassical => 0.56,
-            Self::Romantic => 0.40,
-            Self::PostTonal => 0.44,
-            Self::Standard => 0.48,
+            Self::BaroqueClassical => 2.10,
+            Self::Romantic => 1.65,
+            Self::PostTonal => 1.75,
+            Self::Standard => 1.85,
         }
     }
 
     fn distant_transition_penalty(self) -> f32 {
         match self {
-            Self::BaroqueClassical => 0.98,
-            Self::Romantic => 0.68,
-            Self::PostTonal => 0.72,
-            Self::Standard => 0.84,
+            Self::BaroqueClassical => 3.60,
+            Self::Romantic => 2.75,
+            Self::PostTonal => 2.90,
+            Self::Standard => 3.20,
         }
     }
 
@@ -1082,11 +1084,11 @@ where
             }
 
             final_fallback_notice = Some(format!(
-                "Score source ({source_label}) did not align confidently with this recording — using Simple (Tier 1+2) live analysis."
+                "Score source ({source_label}) did not align confidently with this recording — using Simple live analysis."
             ));
         } else {
             final_fallback_notice = Some(
-                "No score analysis source found for this piece — using Simple (Tier 1+2) live analysis."
+                "No score analysis source found for this piece — using Simple live analysis."
                     .into(),
             );
         }
@@ -1359,8 +1361,9 @@ fn build_snapshot_from_frames(
         status == TonalityAnalysisStatus::Ready,
     );
 
-    // 6. Smooth chroma frames with a 5-second triangular window (21 frames at 4 Hz)
-    let smoothed = smooth_chroma_frames(&chroma_frames, frame_energies, 10);
+    // 6. Smooth chroma frames with a 9-second triangular window (~4.5s FWHM at 4 Hz)
+    //    so multi-chord phrases aggregate into stable key areas rather than flipping per chord
+    let smoothed = smooth_chroma_frames(&chroma_frames, frame_energies, CHROMA_SMOOTH_RADIUS_FRAMES);
 
     // 7. Run 24-state music-theoretic Viterbi HMM anchored on this movement's home key
     let segments = infer_segments_viterbi(
@@ -1897,7 +1900,7 @@ fn infer_segments_viterbi(
         }
     }
 
-    // Merge micro-blips shorter than MIN_SEGMENT_DURATION_MS into adjacent run
+    // 1. Merge micro-blips shorter than MIN_SEGMENT_DURATION_MS into adjacent run
     let min_frames = (MIN_SEGMENT_DURATION_MS / frame_ms).max(1) as usize;
     let mut merged: Vec<(usize, usize, Option<usize>)> = Vec::new();
     for run in raw_runs {
@@ -1914,6 +1917,38 @@ fn infer_segments_viterbi(
             }
         }
         merged.push(run);
+    }
+    // If the very first run was a short leading blip, absorb it into the second run
+    if merged.len() >= 2 && (merged[0].1 - merged[0].0) < min_frames {
+        let lead_start = merged[0].0;
+        merged.remove(0);
+        merged[0].0 = lead_start;
+    }
+
+    // 2. Absorb brief A -> B -> A oscillations (passing chords / brief tonicizations < 8.5s)
+    //    unless B has very strong margin confidence.
+    let brief_return_frames = (BRIEF_RETURN_MERGE_MS / frame_ms).max(min_frames as u64) as usize;
+    loop {
+        let mut collapsed = false;
+        let mut i = 1usize;
+        while i + 1 < merged.len() {
+            let (b_start, b_end, _) = merged[i];
+            let b_len = b_end - b_start;
+            if merged[i - 1].2 == merged[i + 1].2 && b_len < brief_return_frames {
+                let avg_margin = frame_margin[b_start..b_end].iter().sum::<f32>() / b_len as f32;
+                if avg_margin < 0.14 {
+                    let right_end = merged[i + 1].1;
+                    merged[i - 1].1 = right_end;
+                    merged.drain(i..=i + 1);
+                    collapsed = true;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if !collapsed {
+            break;
+        }
     }
 
     // Convert to TonalitySegment DTOs
@@ -2313,5 +2348,71 @@ m8 C: I
         assert_eq!(first.key.as_ref().map(|k| k.label.as_str()), Some("C major"));
         assert_eq!(first.roman_numeral, "I");
         assert_eq!(first.category, TonalityCategory::Home);
+    }
+
+    #[test]
+    fn simple_mode_merges_brief_chord_excursions_into_stable_phrase_segments() {
+        let tmp = std::env::temp_dir().join("aria_tonality_phrase_stability_test.wav");
+        // Phrase 1 (15s in D minor): i -> VI -> iiø65 -> V -> i (should stay ONE D minor segment)
+        // Phrase 2 (12s in F major): V7 -> I -> IV -> V7 -> I (genuine modulation -> F major)
+        // Phrase 3 (9s in D minor): V7 -> i -> i (clean return -> D minor)
+        write_synth_wav(
+            &tmp,
+            44_100,
+            &[
+                (3.0, &[50.0, 57.0, 62.0, 65.0]), // Dm (i)
+                (3.0, &[46.0, 58.0, 62.0, 65.0]), // Bb (VI)
+                (3.0, &[52.0, 55.0, 58.0, 62.0]), // Em7b5 (iiø65)
+                (3.0, &[45.0, 57.0, 61.0, 64.0]), // A (V)
+                (3.0, &[50.0, 57.0, 62.0, 65.0]), // Dm (i)
+                (2.5, &[48.0, 55.0, 60.0, 64.0, 67.0, 70.0]), // C7 (V7/III)
+                (3.0, &[53.0, 57.0, 60.0, 65.0]), // F (I of III)
+                (2.0, &[46.0, 53.0, 58.0, 62.0]), // Bb (IV of III)
+                (2.0, &[48.0, 55.0, 60.0, 64.0, 70.0]), // C7
+                (2.5, &[53.0, 57.0, 60.0, 65.0]), // F
+                (3.0, &[45.0, 55.0, 57.0, 61.0, 64.0]), // A7 (V7)
+                (6.0, &[50.0, 57.0, 62.0, 65.0]), // Dm (i)
+            ],
+            440.0,
+        );
+
+        let hint = TonalityMetadataHint {
+            work: Some("Sonata in D minor".into()),
+            composer: Some("Ludwig van Beethoven".into()),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let snap = analyze_audio_file(
+            "test-phrase-stability",
+            &tmp,
+            36_000,
+            TonalityAnalysisMode::Simple,
+            &hint,
+            &cancel,
+            |_| {},
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(snap.status, TonalityAnalysisStatus::Ready);
+        assert_eq!(snap.home_key.as_ref().map(|k| k.label.as_str()), Some("D minor"));
+        assert_eq!(
+            snap.segments.len(),
+            3,
+            "expected clean 3-segment D minor -> F major -> D minor, got {} segments: {:?}",
+            snap.segments.len(),
+            snap.segments
+        );
+        assert_eq!(
+            snap.segments[0].key.as_ref().map(|k| k.label.as_str()),
+            Some("D minor")
+        );
+        assert_eq!(
+            snap.segments[1].key.as_ref().map(|k| k.label.as_str()),
+            Some("F major")
+        );
+        assert_eq!(
+            snap.segments[2].key.as_ref().map(|k| k.label.as_str()),
+            Some("D minor")
+        );
     }
 }

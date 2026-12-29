@@ -178,12 +178,12 @@ export function TonalityAnalysisCard({
   const isDetailedAligned =
     tonality?.effectiveTier === 'detailed' && !isAnalyzing && Boolean(tonality?.scoreSource);
   const tierLabel = isDetailedAligned
-    ? 'Detailed (Tier 3 · Score-aligned)'
+    ? 'Detailed (Score-aligned)'
     : mode === 'detailed' && isAnalyzing
-      ? 'Detailed (Tier 3 · Matching score…)'
+      ? 'Detailed (Matching score…)'
       : mode === 'detailed'
-        ? 'Simple (Tier 1+2 fallback)'
-        : 'Simple (Tier 1+2 DSP)';
+        ? 'Simple (Fallback)'
+        : 'Simple (Live analysis)';
 
   const headerAction = (
     <div className="tonality-card__header-summary">
@@ -241,7 +241,7 @@ export function TonalityAnalysisCard({
       <div className="tonality-card">
         {tonality?.stubNotice ? (
           <div className="tonality-card__stub-notice" role="status">
-            <strong>Tier 3 fallback:</strong> {tonality.stubNotice}
+            <strong>Detailed fallback:</strong> {tonality.stubNotice}
           </div>
         ) : null}
 
@@ -528,11 +528,11 @@ type CircleOfFifthsSvgProps = {
 };
 
 function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSvgProps) {
-  const cx = 190;
-  const cy = 190;
-  const rOuter = 144;
-  const rInner = 92;
-  const rHub = 48;
+  const cx = 260;
+  const cy = 260;
+  const rOuter = 198;
+  const rInner = 126;
+  const rHub = 64;
 
   function nodePos(idx: number, mode: 'major' | 'minor') {
     const angle = (idx * 30 - 90) * (Math.PI / 180);
@@ -552,8 +552,8 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
 
   // Collect all 24 nodes and paint tonic / active nodes last so rings & badges stay on top
   const allNodes = MAJOR_CIRCLE_LABELS.flatMap((majorLabel, i) => [
-    { idx: i, label: majorLabel, mode: 'major' as const, baseR: 20 },
-    { idx: i, label: MINOR_CIRCLE_LABELS[i], mode: 'minor' as const, baseR: 16.5 },
+    { idx: i, label: majorLabel, mode: 'major' as const, baseR: 30 },
+    { idx: i, label: MINOR_CIRCLE_LABELS[i], mode: 'minor' as const, baseR: 24.5 },
   ]).sort((a, b) => {
     const aHome = homeKey?.circleIndex === a.idx && homeKey?.mode === a.mode ? 1 : 0;
     const bHome = homeKey?.circleIndex === b.idx && homeKey?.mode === b.mode ? 1 : 0;
@@ -567,7 +567,7 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
       aria-label="Circle of Fifths tonality compass"
       className="tonality-compass-svg"
       role="img"
-      viewBox="0 0 380 380"
+      viewBox="0 0 520 520"
     >
       <circle
         cx={cx}
@@ -575,8 +575,8 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
         fill="none"
         r={rOuter}
         stroke="var(--panel-border)"
-        strokeDasharray="2 4"
-        strokeWidth="1.1"
+        strokeDasharray="3 5"
+        strokeWidth="1.4"
       />
       <circle
         cx={cx}
@@ -584,8 +584,8 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
         fill="none"
         r={rInner}
         stroke="var(--panel-border)"
-        strokeDasharray="2 4"
-        strokeWidth="1.1"
+        strokeDasharray="3 5"
+        strokeWidth="1.4"
       />
 
       {MAJOR_CIRCLE_LABELS.map((_, i) => {
@@ -595,9 +595,9 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
         return (
           <line
             key={`spoke-${i}`}
-            opacity={isHomeSpoke ? '0.85' : '0.55'}
+            opacity={isHomeSpoke ? '0.88' : '0.55'}
             stroke={isHomeSpoke ? 'var(--tonal-home)' : 'var(--panel-border)'}
-            strokeWidth={isHomeSpoke ? '1.8' : '1'}
+            strokeWidth={isHomeSpoke ? '2.4' : '1.2'}
             x1={p1.x}
             x2={p2.x}
             y1={p1.y}
@@ -609,11 +609,11 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
       {/* Radial tonic anchor ray from hub to home key */}
       {homePos ? (
         <line
-          opacity="0.72"
+          opacity="0.75"
           stroke="var(--tonal-home)"
-          strokeDasharray="4 3"
+          strokeDasharray="6 4"
           strokeLinecap="round"
-          strokeWidth="2.4"
+          strokeWidth="3.2"
           x1={cx + rHub * Math.cos(homePos.angle)}
           x2={homePos.x}
           y1={cy + rHub * Math.sin(homePos.angle)}
@@ -629,10 +629,10 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
         return (
           <line
             key={`trail-${idx}`}
-            opacity={0.4 + ((idx + 1) / recentTrail.length) * 0.55}
+            opacity={0.42 + ((idx + 1) / recentTrail.length) * 0.55}
             stroke={`var(--tonal-${curr.category})`}
             strokeLinecap="round"
-            strokeWidth="2.6"
+            strokeWidth="3.5"
             x1={p1.x}
             x2={p2.x}
             y1={p1.y}
@@ -647,37 +647,37 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
         fill="var(--bg-soft)"
         r={rHub}
         stroke={homeKey ? 'var(--tonal-home)' : 'var(--panel-border)'}
-        strokeOpacity={homeKey ? 0.7 : 1}
-        strokeWidth={homeKey ? 1.8 : 1}
+        strokeOpacity={homeKey ? 0.78 : 1}
+        strokeWidth={homeKey ? 2.4 : 1.4}
       />
       <text
         fill="var(--muted)"
-        fontSize="10"
-        fontWeight="600"
-        letterSpacing="0.08em"
+        fontSize="13"
+        fontWeight="700"
+        letterSpacing="0.09em"
         textAnchor="middle"
         x={cx}
-        y={cy - 15}
+        y={cy - 22}
       >
         TONIC
       </text>
       <text
         fill="var(--text)"
-        fontSize="16"
-        fontWeight="700"
+        fontSize="24"
+        fontWeight="800"
         textAnchor="middle"
         x={cx}
-        y={cy + 6}
+        y={cy + 8}
       >
         {homeKey?.shortLabel ?? '—'}
       </text>
       <text
         fill={activeCategoryVar}
-        fontSize="13"
+        fontSize="19"
         fontWeight="700"
         textAnchor="middle"
         x={cx}
-        y={cy + 25}
+        y={cy + 34}
       >
         {activeSeg ? (activeSeg.romanNumeral === '—' ? 'Chrom.' : activeSeg.romanNumeral) : ''}
       </text>
@@ -691,7 +691,7 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
           (t) => t.key?.circleIndex === item.idx && t.key?.mode === item.mode,
         );
 
-        const rNode = isHome ? item.baseR + 2.5 : item.baseR;
+        const rNode = isHome ? item.baseR + 3 : item.baseR;
         const fill = isActive
           ? activeCategoryVar
           : isHome
@@ -711,9 +711,11 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
             : 'var(--muted)';
 
         // Place the I / i tonic badge along the radial ray away from adjacent rings
-        const badgeRadius = item.mode === 'major' ? rOuter + rNode + 4 : rInner - rNode - 4;
+        const badgeRadius = item.mode === 'major' ? rOuter + rNode + 5 : rInner - rNode - 6;
         const badgeX = cx + badgeRadius * Math.cos(p.angle);
         const badgeY = cy + badgeRadius * Math.sin(p.angle);
+        const fontSize =
+          item.mode === 'major' ? (isHome ? 28 : 26) : isHome ? 24 : 22;
 
         return (
           <g key={`${item.mode}-${item.idx}`}>
@@ -724,15 +726,15 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
                   cy={p.y}
                   fill="var(--tonal-home)"
                   opacity={isActive ? '0.32' : '0.2'}
-                  r={rNode + 9}
+                  r={rNode + 11}
                 />
                 <circle
                   cx={p.x}
                   cy={p.y}
                   fill="none"
-                  r={rNode + 4.5}
+                  r={rNode + 5.5}
                   stroke="var(--tonal-home)"
-                  strokeWidth="2.2"
+                  strokeWidth="2.8"
                 />
               </>
             ) : isActive ? (
@@ -741,7 +743,7 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
                 cy={p.y}
                 fill={activeCategoryVar}
                 opacity="0.26"
-                r={rNode + 6.5}
+                r={rNode + 8}
               />
             ) : null}
 
@@ -751,15 +753,15 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
               fill={fill}
               r={rNode}
               stroke={stroke}
-              strokeWidth={isHome ? 3 : isActive ? 2.2 : 1}
+              strokeWidth={isHome ? 3.8 : isActive ? 2.8 : 1.3}
             />
             <text
               fill={textFill}
-              fontSize={isHome ? '14' : item.mode === 'major' ? '13.5' : '12.5'}
-              fontWeight={isHome || isActive ? 800 : 500}
+              fontSize={fontSize}
+              fontWeight={isHome || isActive ? 800 : 600}
               textAnchor="middle"
               x={p.x}
-              y={p.y + 4.5}
+              y={p.y + Math.round(fontSize * 0.34)}
             >
               {item.label}
             </text>
@@ -770,17 +772,17 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
                   cx={badgeX}
                   cy={badgeY}
                   fill="var(--tonal-home)"
-                  r={8.5}
+                  r={12}
                   stroke="var(--bg-soft)"
-                  strokeWidth="1.5"
+                  strokeWidth="2"
                 />
                 <text
                   fill="#11151e"
-                  fontSize="10"
+                  fontSize="14"
                   fontWeight="800"
                   textAnchor="middle"
                   x={badgeX}
-                  y={badgeY + 3.5}
+                  y={badgeY + 5}
                 >
                   {item.mode === 'major' ? 'I' : 'i'}
                 </text>

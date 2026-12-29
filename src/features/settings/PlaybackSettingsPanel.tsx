@@ -138,7 +138,7 @@ export function PlaybackSettingsPanel({
               ? 'Tonality analysis is turned off and all key/tonality UI elements are hidden.'
               : tonalityAnalysis === 'simple'
                 ? 'Tracks local keys and modulations in the background using classical metadata priors (home key, era, and historical pitch anchoring) without touching the real-time audio path.'
-                : 'Aligns playback to human-annotated RomanText scores (local .rntxt sidecars or the When-in-Rome classical corpus, cached locally) for measure-synced keys and Roman-numeral chords. Automatically falls back to Simple (Tier 1+2) when no score matches.'}
+                : 'Aligns playback to human-annotated RomanText scores (local .rntxt sidecars or the When-in-Rome classical corpus, cached locally) for measure-synced keys and Roman-numeral chords. Automatically falls back to Simple when no score matches.'}
           </p>
         </>
       ) : null}

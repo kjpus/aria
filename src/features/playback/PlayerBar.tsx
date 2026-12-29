@@ -145,8 +145,8 @@ export function PlayerBar({
         : trackTonality.requestedMode === 'detailed' && trackTonality.status === 'analyzing'
           ? 'Detailed · Matching score…'
           : trackTonality.requestedMode === 'detailed'
-            ? 'Simple · Tier 1+2 fallback'
-            : 'Simple · Tier 1+2 DSP';
+            ? 'Simple · Fallback'
+            : 'Simple · Live analysis';
     const lines = [`Tonality (${tierDesc})`];
     if (trackTonality.scoreSource) {
       lines.push(`Score: ${trackTonality.scoreSource}`);
