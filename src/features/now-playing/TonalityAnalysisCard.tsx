@@ -259,9 +259,9 @@ export function TonalityAnalysisCard({
   return (
     <SectionCard
       actions={headerAction}
+      alignActions="inline"
       collapsed={collapsed}
       collapsible
-      eyebrow="Harmonic Context"
       onCollapsedChange={onCollapsedChange}
       title="Tonality Analysis"
     >

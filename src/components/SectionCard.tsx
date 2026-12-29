@@ -5,6 +5,7 @@ type SectionCardProps = PropsWithChildren<{
   eyebrow?: string;
   title?: string;
   actions?: ReactNode;
+  alignActions?: 'end' | 'inline';
   hideHeader?: boolean;
   collapsible?: boolean;
   collapsed?: boolean;
@@ -16,6 +17,7 @@ export function SectionCard({
   eyebrow,
   title,
   actions,
+  alignActions = 'end',
   hideHeader = false,
   collapsible = false,
   collapsed,
@@ -47,7 +49,9 @@ export function SectionCard({
     >
       {!hideHeader ? (
         isCollapsible ? (
-          <header className="section-card__header section-card__header--collapsible">
+          <header
+            className={`section-card__header section-card__header--collapsible${alignActions === 'inline' ? ' section-card__header--inline-actions' : ''}`}
+          >
             <h2 className="section-card__heading">
               <button
                 aria-controls={bodyId}

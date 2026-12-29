@@ -1,7 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { RefreshIcon } from '../../components/RefreshIcon';
 import { SectionCard } from '../../components/SectionCard';
-import { TrackRawTagsDialog } from '../../components/TrackRawTagsDialog';
 import {
   TonalityAnalysisCard,
   findActiveTonalitySegment,
@@ -15,7 +14,7 @@ import {
   getAiDepthOption,
   togglePromptPreset,
 } from '../../lib/aiAnalysis';
-import { cancelContextNotes, fetchContextNotes, openUrl, readTrackRawTags } from '../../lib/aria';
+import { cancelContextNotes, fetchContextNotes, openUrl } from '../../lib/aria';
 import { toLocalImageSrc } from '../../lib/runtime';
 import type {
   AiAnalysisDepth,
@@ -27,7 +26,6 @@ import type {
   ScannedTrack,
   TonalityAnalysisMode,
   TonalitySnapshot,
-  TrackRawTags,
 } from '../../types/aria';
 import {
   albumIdForTrack,
@@ -68,17 +66,11 @@ function PlayerPaneImpl({
   tonalityMode = 'simple',
   tonality = null,
   tonalityExpandNonce = 0,
-  isMobile: isMobileProp,
+  isMobile: _isMobile,
   onClose,
   onOpenAlbum,
   onSeek,
 }: PlayerPaneProps) {
-  const isMobile =
-    isMobileProp ??
-    (typeof window !== 'undefined' &&
-      (Boolean((window as any).AriaAndroid) ||
-        /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)));
-
   const [isBackgroundCollapsed, setIsBackgroundCollapsed] = useState(true);
   const [isTonalityCollapsed, setIsTonalityCollapsed] = useState(true);
   const lastExpandNonceRef = useRef(tonalityExpandNonce);
@@ -89,12 +81,6 @@ function PlayerPaneImpl({
       setIsTonalityCollapsed(false);
     }
   }, [tonalityExpandNonce]);
-
-  const [rawTags, setRawTags] = useState<TrackRawTags | null>(null);
-  const [rawTagsError, setRawTagsError] = useState<string | null>(null);
-  const [isRawTagsOpen, setIsRawTagsOpen] = useState(false);
-  const [isLoadingTags, setIsLoadingTags] = useState(false);
-  const rawTagsRequestIdRef = useRef(0);
 
   const [compositionNotes, setCompositionNotes] = useState<ContextNotesResponse | null>(null);
   const [compositionLoading, setCompositionLoading] = useState(false);
@@ -214,32 +200,6 @@ function PlayerPaneImpl({
     const diskNum = rawDisk ? cleanNumber(rawDisk) : '1';
     trackDiskDisplay = `${trackNum}/${diskNum}`;
   }
-
-  const audio = currentTrack?.audio;
-  const audioParts: string[] = [];
-  if (audio) {
-    let spec = audio.format.toUpperCase();
-    if (audio.bitDepth && audio.sampleRate) {
-      spec += ` ${audio.bitDepth}-bit / ${(audio.sampleRate / 1000).toFixed(1)} kHz`;
-    } else if (audio.sampleRate) {
-      spec += ` ${(audio.sampleRate / 1000).toFixed(1)} kHz`;
-    } else if (audio.bitDepth) {
-      spec += ` ${audio.bitDepth}-bit`;
-    }
-    audioParts.push(spec);
-    if (audio.channels) {
-      audioParts.push(audio.channels === 1 ? 'Mono' : audio.channels === 2 ? 'Stereo' : `${audio.channels} ch`);
-    }
-  }
-  const audioSummary = audioParts.join(' • ');
-
-  const deviceName = playback.outputDevice?.name;
-  const deviceBackend = playback.outputDevice?.backend;
-  const deviceSummary = deviceName
-    ? `${deviceName}${deviceBackend ? ` (${deviceBackend})` : ''}`
-    : null;
-
-  const playbackSummary = [audioSummary, deviceSummary].filter(Boolean).join(' — ') || null;
 
   const primaryTitle = titleValues[0] ?? '';
   const secondaryTitle = titleValues.slice(1).join(' / ');
@@ -628,55 +588,6 @@ function PlayerPaneImpl({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeArtistEntity?.key, activeArtistEntity?.musicbrainzId]);
 
-  useEffect(() => {
-    rawTagsRequestIdRef.current += 1;
-    setRawTags(null);
-    setRawTagsError(null);
-    setIsLoadingTags(false);
-    setIsRawTagsOpen(false);
-  }, [currentTrack?.id]);
-
-  useEffect(() => {
-    if (!isRawTagsOpen) {
-      return undefined;
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        setIsRawTagsOpen(false);
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isRawTagsOpen]);
-
-  async function handleOpenRawTags() {
-    if (!currentTrack) return;
-    setIsRawTagsOpen(true);
-    if (rawTags && !rawTagsError) {
-      return;
-    }
-    const requestId = ++rawTagsRequestIdRef.current;
-    setRawTagsError(null);
-    setIsLoadingTags(true);
-    try {
-      const tags = await readTrackRawTags(currentTrack.path, currentTrack.rawTags);
-      if (rawTagsRequestIdRef.current !== requestId) {
-        return;
-      }
-      setRawTags(tags);
-    } catch (err) {
-      if (rawTagsRequestIdRef.current !== requestId) {
-        return;
-      }
-      setRawTagsError(String(err));
-    } finally {
-      if (rawTagsRequestIdRef.current === requestId) {
-        setIsLoadingTags(false);
-      }
-    }
-  }
-
   if (!currentTrack && !playback.currentTrack) {
     return (
       <div className="pane-stack player-pane">
@@ -883,40 +794,6 @@ function PlayerPaneImpl({
                     </div>
                   );
                 })()}
-              {playbackSummary && (
-                <div className="player-pane__info-row">
-                  <span className="player-pane__info-label">Playback</span>
-                  <span
-                    className="player-pane__info-value"
-                    title="Audio format, sample rate, and output device"
-                  >
-                    {playbackSummary}
-                  </span>
-                </div>
-              )}
-              {!isMobile && currentTrack?.path && (
-                <div className="player-pane__info-row">
-                  <span className="player-pane__info-label">File</span>
-                  <span className="player-pane__info-value player-pane__info-path">
-                    {currentTrack.path}
-                  </span>
-                </div>
-              )}
-              {!isMobile && currentTrack && (
-                <div className="player-pane__info-row">
-                  <span className="player-pane__info-label">Raw Tags</span>
-                  <span className="player-pane__info-value">
-                    <button
-                      className="ghost-button player-pane__raw-tags-link"
-                      disabled={isLoadingTags}
-                      onClick={() => void handleOpenRawTags()}
-                      type="button"
-                    >
-                      <span>{isLoadingTags ? 'Loading Tags...' : 'Inspect Raw File Tags'}</span>
-                    </button>
-                  </span>
-                </div>
-              )}
             </div>
           </div>
         </div>
@@ -925,7 +802,6 @@ function PlayerPaneImpl({
       <SectionCard
         collapsed={isBackgroundCollapsed}
         collapsible
-        eyebrow="Notes & Context"
         onCollapsedChange={setIsBackgroundCollapsed}
         title="Background Information"
       >
@@ -1500,15 +1376,6 @@ function PlayerPaneImpl({
           }
         />
       ) : null}
-
-      <TrackRawTagsDialog
-        error={rawTagsError}
-        isLoading={isLoadingTags}
-        isOpen={isRawTagsOpen}
-        onClose={() => setIsRawTagsOpen(false)}
-        tags={rawTags ?? {}}
-        track={currentTrack}
-      />
     </div>
   );
 }
