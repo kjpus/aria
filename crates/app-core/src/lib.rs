@@ -236,6 +236,23 @@ impl AppCore {
         self.tonality.current_snapshot()
     }
 
+    pub async fn set_tonality_home_key(
+        &self,
+        track_id: String,
+        pitch_class: Option<u8>,
+        mode: Option<aria_domain::TonalityMode>,
+    ) -> Option<TonalitySnapshot> {
+        let key = pitch_class
+            .zip(mode)
+            .map(|(pc, m)| aria_playback::tonality::make_key(pc, m));
+        if let Some(snapshot) = self.tonality.set_manual_home_key(&track_id, key, &self.events) {
+            return Some(snapshot);
+        }
+        let analysis_mode = self.settings.snapshot().await.tonality_analysis;
+        self.trigger_tonality_for_current_track(analysis_mode);
+        self.tonality.current_snapshot()
+    }
+
     pub async fn fetch_context_notes(
         &self,
         request: ContextLookupRequest,

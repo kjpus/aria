@@ -1,9 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
+import { ContextMenu } from '../../components/ContextMenu';
 import { SectionCard } from '../../components/SectionCard';
+import { setTonalityHomeKey } from '../../lib/aria';
 import type {
   TonalityAnalysisMode,
   TonalityCategory,
   TonalityChordEvent,
+  TonalityMode,
   TonalitySegment,
   TonalitySnapshot,
 } from '../../types/aria';
@@ -11,6 +14,17 @@ import { formatDuration } from '../library/view-models';
 
 const MAJOR_CIRCLE_LABELS = ['C', 'G', 'D', 'A', 'E', 'B', 'F♯', 'D♭', 'A♭', 'E♭', 'B♭', 'F'] as const;
 const MINOR_CIRCLE_LABELS = ['a', 'e', 'b', 'f♯', 'c♯', 'g♯', 'd♯', 'b♭', 'f', 'c', 'g', 'd'] as const;
+const MINOR_CIRCLE_FULL_NAMES = ['A', 'E', 'B', 'F♯', 'C♯', 'G♯', 'E♭', 'B♭', 'F', 'C', 'G', 'D'] as const;
+
+function circleNodePitchClass(circleIndex: number, mode: TonalityMode): number {
+  return mode === 'major' ? (circleIndex * 7) % 12 : (circleIndex * 7 + 9) % 12;
+}
+
+function circleNodeFullLabel(circleIndex: number, mode: TonalityMode): string {
+  return mode === 'major'
+    ? `${MAJOR_CIRCLE_LABELS[circleIndex]} major`
+    : `${MINOR_CIRCLE_FULL_NAMES[circleIndex]} minor`;
+}
 
 export function findActiveTonalitySegment(
   tonality: TonalitySnapshot | null,
@@ -87,9 +101,22 @@ export function TonalityAnalysisCard({
   onSeek,
 }: TonalityAnalysisCardProps) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [keyContextMenu, setKeyContextMenu] = useState<{
+    x: number;
+    y: number;
+    target: CircleKeyTarget;
+  } | null>(null);
   const outlineListRef = useRef<HTMLDivElement>(null);
   const activeRowRef = useRef<HTMLButtonElement>(null);
   const isOutlineHoveredRef = useRef(false);
+
+  const canSetHomeKey = Boolean(
+    tonality && tonality.trackId && (mode === 'simple' || tonality.effectiveTier === 'simple'),
+  );
+
+  useEffect(() => {
+    setKeyContextMenu(null);
+  }, [tonality?.trackId, canSetHomeKey, collapsed]);
 
   const effectiveDurationMs = Math.max(
     durationMs,
@@ -442,6 +469,17 @@ export function TonalityAnalysisCard({
               <CircleOfFifthsSvg
                 activeSeg={activeSeg}
                 homeKey={tonality.homeKey ?? null}
+                onKeyContextMenu={
+                  canSetHomeKey
+                    ? (event, target) => {
+                        setKeyContextMenu({
+                          x: event.clientX,
+                          y: event.clientY,
+                          target,
+                        });
+                      }
+                    : undefined
+                }
                 recentTrail={recentTrail}
               />
               {recentTrail.length > 0 ? (
@@ -517,17 +555,61 @@ export function TonalityAnalysisCard({
           </div>
         ) : null}
       </div>
+
+      {keyContextMenu && canSetHomeKey && tonality?.trackId ? (
+        <ContextMenu
+          anchorX={keyContextMenu.x}
+          anchorY={keyContextMenu.y}
+          onClose={() => setKeyContextMenu(null)}
+        >
+          <button
+            onClick={() => {
+              const { pitchClass, mode: keyMode } = keyContextMenu.target;
+              const trackId = tonality.trackId;
+              setKeyContextMenu(null);
+              void setTonalityHomeKey(trackId, pitchClass, keyMode);
+            }}
+            type="button"
+          >
+            Set home key ({keyContextMenu.target.label})
+          </button>
+          {tonality.homeKeySource === 'Manual' ? (
+            <button
+              onClick={() => {
+                const trackId = tonality.trackId;
+                setKeyContextMenu(null);
+                void setTonalityHomeKey(trackId, null, null);
+              }}
+              type="button"
+            >
+              Reset home key (Auto)
+            </button>
+          ) : null}
+        </ContextMenu>
+      ) : null}
     </SectionCard>
   );
 }
+
+type CircleKeyTarget = {
+  pitchClass: number;
+  mode: TonalityMode;
+  label: string;
+};
 
 type CircleOfFifthsSvgProps = {
   homeKey: TonalitySnapshot['homeKey'];
   activeSeg: TonalitySegment | null;
   recentTrail: TonalitySegment[];
+  onKeyContextMenu?: (event: MouseEvent<SVGGElement>, target: CircleKeyTarget) => void;
 };
 
-function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSvgProps) {
+function CircleOfFifthsSvg({
+  homeKey,
+  activeSeg,
+  recentTrail,
+  onKeyContextMenu,
+}: CircleOfFifthsSvgProps) {
   const cx = 260;
   const cy = 260;
   const rOuter = 198;
@@ -717,8 +799,32 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
         const fontSize =
           item.mode === 'major' ? (isHome ? 28 : 26) : isHome ? 24 : 22;
 
+        const fullLabel = circleNodeFullLabel(item.idx, item.mode);
+        const pitchClass = circleNodePitchClass(item.idx, item.mode);
+
         return (
-          <g key={`${item.mode}-${item.idx}`}>
+          <g
+            className={onKeyContextMenu ? 'tonality-compass-node--interactive' : undefined}
+            key={`${item.mode}-${item.idx}`}
+            onContextMenu={
+              onKeyContextMenu
+                ? (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    onKeyContextMenu(event, {
+                      pitchClass,
+                      mode: item.mode,
+                      label: fullLabel,
+                    });
+                  }
+                : undefined
+            }
+          >
+            <title>
+              {onKeyContextMenu
+                ? `${fullLabel} — right-click to set home key`
+                : fullLabel}
+            </title>
             {isHome ? (
               <>
                 <circle
@@ -748,6 +854,7 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
             ) : null}
 
             <circle
+              className="tonality-compass-node__disc"
               cx={p.x}
               cy={p.y}
               fill={fill}
@@ -759,6 +866,7 @@ function CircleOfFifthsSvg({ homeKey, activeSeg, recentTrail }: CircleOfFifthsSv
               fill={textFill}
               fontSize={fontSize}
               fontWeight={isHome || isActive ? 800 : 600}
+              pointerEvents="none"
               textAnchor="middle"
               x={p.x}
               y={p.y + Math.round(fontSize * 0.34)}

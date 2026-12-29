@@ -123,10 +123,21 @@ impl EraProfile {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeKeyConfidence {
+    /// Explicit user-selected home key override from the Circle of Fifths.
+    Manual,
     /// Explicit track/movement tag or movement title key.
     MovementOrTag,
     /// Parent work title key (inner movements may be in a closely related key).
     WorkLevel,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedTonalityFeatures {
+    pub(crate) fine_frames: Vec<[f32; CHROMA_FINE_BINS]>,
+    pub(crate) frame_energies: Vec<f32>,
+    pub(crate) tuning_cos_sum: f64,
+    pub(crate) tuning_sin_sum: f64,
+    pub(crate) duration_ms: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -322,6 +333,15 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
         hint.year.as_deref(),
         hint.genre.as_deref(),
     );
+
+    if let Some(ref manual_key) = hint.manual_home_key {
+        return ParsedMetadataPriors {
+            home_key: Some(manual_key.clone()),
+            home_key_source: Some("Manual".into()),
+            home_key_confidence: Some(HomeKeyConfidence::Manual),
+            era,
+        };
+    }
 
     if let Some(tag) = hint.key_tag.as_deref() {
         if let Some(key) = parse_key_tag(tag) {
@@ -712,12 +732,14 @@ pub fn initial_snapshot(
         TonalityAnalysisMode::None => TonalityEffectiveTier::None,
     };
 
-    let (initial_home_key, initial_home_source) =
-        if priors.home_key_confidence == Some(HomeKeyConfidence::MovementOrTag) {
-            (priors.home_key, priors.home_key_source)
-        } else {
-            (None, None)
-        };
+    let (initial_home_key, initial_home_source) = if matches!(
+        priors.home_key_confidence,
+        Some(HomeKeyConfidence::Manual | HomeKeyConfidence::MovementOrTag)
+    ) {
+        (priors.home_key, priors.home_key_source)
+    } else {
+        (None, None)
+    };
 
     TonalitySnapshot {
         track_id: track_id.to_string(),
@@ -796,8 +818,8 @@ where
     )
 }
 
-/// Analyze an audio file while resolving the optional Tier 3 score source concurrently.
-/// Audio decoding and live Simple DSP progress start immediately at `t = 0`, and `resolve_score`
+/// Analyze an audio file while resolving the optional Detailed score source concurrently.
+/// Audio decoding and live Simple progress start immediately at `t = 0`, and `resolve_score`
 /// is invoked once frames are decoded so network lookups never freeze the UI at `0:00`.
 #[allow(clippy::too_many_arguments)]
 pub fn analyze_audio_file_with_score_provider<S, F>(
@@ -808,14 +830,44 @@ pub fn analyze_audio_file_with_score_provider<S, F>(
     hint: &TonalityMetadataHint,
     resolve_score: S,
     cancel: &AtomicBool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> TonalitySnapshot
 where
     S: FnOnce() -> Option<crate::score_align::ScoreSourceInput>,
     F: FnMut(TonalitySnapshot),
 {
+    analyze_audio_file_with_score_provider_and_features(
+        track_id,
+        path,
+        duration_ms_hint,
+        mode,
+        hint,
+        resolve_score,
+        cancel,
+        on_progress,
+    )
+    .0
+}
+
+/// Same as `analyze_audio_file_with_score_provider`, also returning the decoded chroma features
+/// so manual home-key overrides can recompute Simple analysis instantaneously without re-decoding.
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_audio_file_with_score_provider_and_features<S, F>(
+    track_id: &str,
+    path: &Path,
+    duration_ms_hint: u64,
+    mode: TonalityAnalysisMode,
+    hint: &TonalityMetadataHint,
+    resolve_score: S,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> (TonalitySnapshot, Option<CachedTonalityFeatures>)
+where
+    S: FnOnce() -> Option<crate::score_align::ScoreSourceInput>,
+    F: FnMut(TonalitySnapshot),
+{
     if mode == TonalityAnalysisMode::None {
-        return initial_snapshot(track_id, duration_ms_hint, mode, hint);
+        return (initial_snapshot(track_id, duration_ms_hint, mode, hint), None);
     }
 
     let priors = parse_metadata_priors(hint);
@@ -830,14 +882,17 @@ where
     let file = match File::open(path) {
         Ok(f) => f,
         Err(err) => {
-            return error_snapshot(
-                track_id,
-                duration_ms_hint,
-                mode,
-                fallback_tier,
-                &priors,
-                fallback_notice,
-                format!("Could not open audio file for tonality analysis: {err}"),
+            return (
+                error_snapshot(
+                    track_id,
+                    duration_ms_hint,
+                    mode,
+                    fallback_tier,
+                    &priors,
+                    fallback_notice,
+                    format!("Could not open audio file for tonality analysis: {err}"),
+                ),
+                None,
             );
         }
     };
@@ -858,14 +913,17 @@ where
     ) {
         Ok(p) => p,
         Err(err) => {
-            return error_snapshot(
-                track_id,
-                duration_ms_hint,
-                mode,
-                fallback_tier,
-                &priors,
-                fallback_notice,
-                format!("Unsupported audio container for tonality analysis: {err}"),
+            return (
+                error_snapshot(
+                    track_id,
+                    duration_ms_hint,
+                    mode,
+                    fallback_tier,
+                    &priors,
+                    fallback_notice,
+                    format!("Unsupported audio container for tonality analysis: {err}"),
+                ),
+                None,
             );
         }
     };
@@ -876,14 +934,17 @@ where
         .iter()
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
     else {
-        return error_snapshot(
-            track_id,
-            duration_ms_hint,
-            mode,
-            fallback_tier,
-            &priors,
-            fallback_notice,
-            "No decodable audio stream found.".into(),
+        return (
+            error_snapshot(
+                track_id,
+                duration_ms_hint,
+                mode,
+                fallback_tier,
+                &priors,
+                fallback_notice,
+                "No decodable audio stream found.".into(),
+            ),
+            None,
         );
     };
 
@@ -907,14 +968,17 @@ where
     let mut decoder = match get_codecs().make(&track.codec_params, &DecoderOptions::default()) {
         Ok(d) => d,
         Err(err) => {
-            return error_snapshot(
-                track_id,
-                total_duration_ms,
-                mode,
-                fallback_tier,
-                &priors,
-                fallback_notice,
-                format!("Unsupported audio codec for tonality analysis: {err}"),
+            return (
+                error_snapshot(
+                    track_id,
+                    total_duration_ms,
+                    mode,
+                    fallback_tier,
+                    &priors,
+                    fallback_notice,
+                    format!("Unsupported audio codec for tonality analysis: {err}"),
+                ),
+                None,
             );
         }
     };
@@ -932,7 +996,10 @@ where
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return initial_snapshot(track_id, total_duration_ms, TonalityAnalysisMode::None, hint);
+            return (
+            initial_snapshot(track_id, total_duration_ms, TonalityAnalysisMode::None, hint),
+            None,
+        );
         }
 
         let packet = match format_reader.next_packet() {
@@ -1024,7 +1091,10 @@ where
     }
 
     if cancel.load(Ordering::Relaxed) {
-        return initial_snapshot(track_id, total_duration_ms, TonalityAnalysisMode::None, hint);
+        return (
+            initial_snapshot(track_id, total_duration_ms, TonalityAnalysisMode::None, hint),
+            None,
+        );
     }
 
     let analyzed_ms = ((fine_frames.len() as u64) * 1000) / (FRAMES_PER_SECOND as u64);
@@ -1035,7 +1105,10 @@ where
     if mode == TonalityAnalysisMode::Detailed {
         let score_input = resolve_score();
         if cancel.load(Ordering::Relaxed) {
-            return initial_snapshot(track_id, total_duration_ms, TonalityAnalysisMode::None, hint);
+            return (
+            initial_snapshot(track_id, total_duration_ms, TonalityAnalysisMode::None, hint),
+            None,
+        );
         }
         let parsed_score = score_input.and_then(|src| {
             crate::score_align::parse_romantext(&src.romantext)
@@ -1062,25 +1135,35 @@ where
                 priors.era == EraProfile::BaroqueClassical,
                 &parsed,
             ) {
-                return TonalitySnapshot {
-                    track_id: track_id.to_string(),
-                    requested_mode: mode,
-                    effective_tier: TonalityEffectiveTier::Detailed,
-                    status: TonalityAnalysisStatus::Ready,
-                    analyzed_ms: final_duration_ms,
+                let cached = CachedTonalityFeatures {
+                    fine_frames,
+                    frame_energies,
+                    tuning_cos_sum,
+                    tuning_sin_sum,
                     duration_ms: final_duration_ms,
-                    home_key: Some(aligned.home_key),
-                    home_key_source: Some(format!("Score ({source_label})")),
-                    era_profile: Some(priors.era.label().into()),
-                    tuning_cents: aligned.tuning_cents,
-                    tuning_hz: aligned.tuning_hz,
-                    tuning_label: aligned.tuning_label,
-                    score_source: Some(source_label),
-                    segments: aligned.segments,
-                    chord_events: aligned.chord_events,
-                    stub_notice: None,
-                    error: None,
                 };
+                return (
+                    TonalitySnapshot {
+                        track_id: track_id.to_string(),
+                        requested_mode: mode,
+                        effective_tier: TonalityEffectiveTier::Detailed,
+                        status: TonalityAnalysisStatus::Ready,
+                        analyzed_ms: final_duration_ms,
+                        duration_ms: final_duration_ms,
+                        home_key: Some(aligned.home_key),
+                        home_key_source: Some(format!("Score ({source_label})")),
+                        era_profile: Some(priors.era.label().into()),
+                        tuning_cents: aligned.tuning_cents,
+                        tuning_hz: aligned.tuning_hz,
+                        tuning_label: aligned.tuning_label,
+                        score_source: Some(source_label),
+                        segments: aligned.segments,
+                        chord_events: aligned.chord_events,
+                        stub_notice: None,
+                        error: None,
+                    },
+                    Some(cached),
+                );
             }
 
             final_fallback_notice = Some(format!(
@@ -1094,7 +1177,7 @@ where
         }
     }
 
-    build_snapshot_from_frames(
+    let snapshot = build_snapshot_from_frames(
         track_id,
         mode,
         fallback_tier,
@@ -1107,6 +1190,41 @@ where
         &frame_energies,
         tuning_cos_sum,
         tuning_sin_sum,
+    );
+    let cached = CachedTonalityFeatures {
+        fine_frames,
+        frame_energies,
+        tuning_cos_sum,
+        tuning_sin_sum,
+        duration_ms: final_duration_ms,
+    };
+    (snapshot, Some(cached))
+}
+
+/// Instantly recompute Simple tonality analysis from cached decoded audio features using updated
+/// metadata priors (e.g., when the user sets or resets the home key on the Circle of Fifths).
+pub fn reanalyze_cached_features(
+    track_id: &str,
+    requested_mode: TonalityAnalysisMode,
+    effective_tier: TonalityEffectiveTier,
+    stub_notice: Option<String>,
+    hint: &TonalityMetadataHint,
+    cached: &CachedTonalityFeatures,
+) -> TonalitySnapshot {
+    let priors = parse_metadata_priors(hint);
+    build_snapshot_from_frames(
+        track_id,
+        requested_mode,
+        effective_tier,
+        TonalityAnalysisStatus::Ready,
+        cached.duration_ms,
+        cached.duration_ms,
+        &priors,
+        stub_notice,
+        &cached.fine_frames,
+        &cached.frame_energies,
+        cached.tuning_cos_sum,
+        cached.tuning_sin_sum,
     )
 }
 
@@ -1459,6 +1577,13 @@ fn resolve_movement_home_key(
     let (audio_best_state, audio_best_corr) = best_key_state(&movement_chroma, profiles);
 
     match (&priors.home_key, priors.home_key_confidence) {
+        // Explicit user override from Circle of Fifths: always honor it directly.
+        (Some(manual_key), Some(HomeKeyConfidence::Manual)) => (
+            manual_key.clone(),
+            Some("Manual".into()),
+            Some(HomeKeyConfidence::Manual),
+        ),
+
         // Explicit movement key or per-track KEY tag: trust it unless audio overwhelmingly contradicts it
         // (guards against rippers that stamp the work's key into TKEY on every movement).
         (Some(meta_key), Some(HomeKeyConfidence::MovementOrTag)) => {
@@ -1787,13 +1912,15 @@ fn infer_segments_viterbi(
         }
     }
 
-    // Prior bias toward home key (stronger for movement/tag, gentler for work-level)
+    // Prior bias toward home key (strongest for manual user override, gentler for work-level)
     let home_bias = match home_conf {
+        Some(HomeKeyConfidence::Manual) => 0.095,
         Some(HomeKeyConfidence::MovementOrTag) => 0.075,
         Some(HomeKeyConfidence::WorkLevel) => 0.035,
         None => 0.0,
     };
     let related_bias = match home_conf {
+        Some(HomeKeyConfidence::Manual) => 0.025,
         Some(HomeKeyConfidence::MovementOrTag) => 0.02,
         Some(HomeKeyConfidence::WorkLevel) => 0.025,
         None => 0.0,
@@ -2413,6 +2540,78 @@ m8 C: I
         assert_eq!(
             snap.segments[2].key.as_ref().map(|k| k.label.as_str()),
             Some("D minor")
+        );
+    }
+
+    #[test]
+    fn manual_home_key_override_reanalyzes_cached_features_cleanly() {
+        let tmp = std::env::temp_dir().join("aria_tonality_manual_home_test.wav");
+        // 12s in C major (C -> F -> G7 -> C) followed by 12s in G major (G -> C -> D7 -> G)
+        write_synth_wav(
+            &tmp,
+            44_100,
+            &[
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C
+                (3.0, &[53.0, 60.0, 65.0, 69.0]), // F
+                (3.0, &[55.0, 59.0, 62.0, 65.0]), // G7
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C
+                (3.0, &[55.0, 62.0, 67.0, 71.0]), // G
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C
+                (3.0, &[50.0, 57.0, 60.0, 66.0]), // D7
+                (3.0, &[55.0, 62.0, 67.0, 71.0]), // G
+            ],
+            440.0,
+        );
+
+        let hint = TonalityMetadataHint {
+            work: Some("Study in C major".into()),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let (initial_snap, features) = analyze_audio_file_with_score_provider_and_features(
+            "test-manual-home",
+            &tmp,
+            24_000,
+            TonalityAnalysisMode::Simple,
+            &hint,
+            || None,
+            &cancel,
+            |_| {},
+        );
+        let _ = std::fs::remove_file(&tmp);
+
+        assert_eq!(initial_snap.home_key.as_ref().map(|k| k.label.as_str()), Some("C major"));
+        let cached = features.expect("cached audio features returned");
+
+        // User right-clicks G major on Circle of Fifths and sets it as home key
+        let mut overridden_hint = hint.clone();
+        overridden_hint.manual_home_key = Some(make_key(7, TonalityMode::Major));
+        let reanalyzed = reanalyze_cached_features(
+            "test-manual-home",
+            TonalityAnalysisMode::Simple,
+            TonalityEffectiveTier::Simple,
+            None,
+            &overridden_hint,
+            &cached,
+        );
+
+        assert_eq!(reanalyzed.home_key.as_ref().map(|k| k.label.as_str()), Some("G major"));
+        assert_eq!(reanalyzed.home_key_source.as_deref(), Some("Manual"));
+        assert!(
+            reanalyzed
+                .segments
+                .iter()
+                .any(|s| s.key.as_ref().is_some_and(|k| k.label == "C major") && s.roman_numeral == "IV"),
+            "expected C major to be re-labeled as IV of G major, got {:?}",
+            reanalyzed.segments
+        );
+        assert!(
+            reanalyzed
+                .segments
+                .iter()
+                .any(|s| s.key.as_ref().is_some_and(|k| k.label == "G major") && s.roman_numeral == "I"),
+            "expected G major to be labeled as I (Tonic), got {:?}",
+            reanalyzed.segments
         );
     }
 }

@@ -148,4 +148,6 @@ pub struct TonalityMetadataHint {
     pub genre: Option<String>,
     pub year: Option<String>,
     pub key_tag: Option<String>,
+    #[serde(default)]
+    pub manual_home_key: Option<TonalityKey>,
 }

@@ -1621,6 +1621,21 @@ export async function getTonalitySnapshot(): Promise<import('../types/aria').Ton
   return invoke<import('../types/aria').TonalitySnapshot | null>('get_tonality_snapshot');
 }
 
+export async function setTonalityHomeKey(
+  trackId: string,
+  pitchClass: number | null,
+  mode: import('../types/aria').TonalityMode | null,
+): Promise<import('../types/aria').TonalitySnapshot | null> {
+  if (!isTauriRuntime) {
+    return null;
+  }
+  return invoke<import('../types/aria').TonalitySnapshot | null>('set_tonality_home_key', {
+    trackId,
+    pitchClass,
+    mode,
+  });
+}
+
 export async function updateAndroidAutoTitleScroll(
   enabled: boolean,
 ): Promise<SettingsSnapshot> {

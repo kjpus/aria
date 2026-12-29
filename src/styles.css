@@ -5680,6 +5680,14 @@ button:disabled {
   display: block;
 }
 
+.tonality-compass-node--interactive {
+  cursor: context-menu;
+}
+
+.tonality-compass-node--interactive:hover circle.tonality-compass-node__disc {
+  filter: brightness(1.12);
+}
+
 .tonality-trail {
   display: flex;
   flex-wrap: wrap;

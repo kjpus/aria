@@ -1,4 +1,4 @@
-use aria_domain::{PlayTrackRequest, PlaybackSnapshot, TonalitySnapshot};
+use aria_domain::{PlayTrackRequest, PlaybackSnapshot, TonalityMode, TonalitySnapshot};
 use tauri::State;
 
 use crate::{error::CommandError, AppState};
@@ -15,6 +15,19 @@ pub fn get_tonality_snapshot(
     state: State<'_, AppState>,
 ) -> Result<Option<TonalitySnapshot>, CommandError> {
     Ok(state.core.tonality_snapshot())
+}
+
+#[tauri::command]
+pub async fn set_tonality_home_key(
+    state: State<'_, AppState>,
+    track_id: String,
+    pitch_class: Option<u8>,
+    mode: Option<TonalityMode>,
+) -> Result<Option<TonalitySnapshot>, CommandError> {
+    Ok(state
+        .core
+        .set_tonality_home_key(track_id, pitch_class, mode)
+        .await)
 }
 
 #[tauri::command]

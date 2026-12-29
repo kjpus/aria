@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -9,9 +9,12 @@ use std::{
 
 use aria_domain::{
     AppEvent, PlaybackEvent, ScannedTrack, TonalityAnalysisMode, TonalityAnalysisStatus,
-    TonalityEffectiveTier, TonalityMetadataHint, TonalitySnapshot,
+    TonalityEffectiveTier, TonalityKey, TonalityMetadataHint, TonalitySnapshot,
 };
-use aria_playback::tonality::{analyze_audio_file_with_score_provider, initial_snapshot};
+use aria_playback::tonality::{
+    analyze_audio_file_with_score_provider_and_features, initial_snapshot,
+    reanalyze_cached_features, CachedTonalityFeatures,
+};
 use tokio::sync::broadcast;
 
 const TONALITY_CACHE_CAPACITY: usize = 16;
@@ -23,11 +26,22 @@ struct ActiveTonalityJob {
     cancel: Arc<AtomicBool>,
 }
 
+struct CachedTrackFeatures {
+    track_id: String,
+    requested_mode: TonalityAnalysisMode,
+    effective_tier: TonalityEffectiveTier,
+    stub_notice: Option<String>,
+    base_hint: TonalityMetadataHint,
+    features: CachedTonalityFeatures,
+}
+
 #[derive(Default)]
 pub(crate) struct TonalityCoordinator {
     current: RwLock<Option<TonalitySnapshot>>,
     cache: Mutex<VecDeque<((String, TonalityAnalysisMode), TonalitySnapshot)>>,
     active_job: Mutex<Option<ActiveTonalityJob>>,
+    manual_home_keys: Mutex<HashMap<String, TonalityKey>>,
+    last_features: Mutex<Option<CachedTrackFeatures>>,
 }
 
 impl TonalityCoordinator {
@@ -58,6 +72,81 @@ impl TonalityCoordinator {
         let _ = events.send(AppEvent::Playback(PlaybackEvent::TonalityChanged(empty)));
     }
 
+    /// Set (or clear when `None`) a manual home key override for a track and instantly recompute
+    /// Simple analysis when decoded chroma features are available in memory.
+    /// Returns `Some(snapshot)` if recomputed immediately, or `None` if a background re-analysis
+    /// should be triggered by the caller.
+    pub(crate) fn set_manual_home_key(
+        &self,
+        track_id: &str,
+        key: Option<TonalityKey>,
+        events: &broadcast::Sender<AppEvent>,
+    ) -> Option<TonalitySnapshot> {
+        if let Ok(mut overrides) = self.manual_home_keys.lock() {
+            match key.clone() {
+                Some(k) => {
+                    overrides.insert(track_id.to_string(), k);
+                }
+                None => {
+                    overrides.remove(track_id);
+                }
+            }
+        }
+
+        // Invalidate cached snapshots for this track so switching modes/tracks uses the new home key
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|((id, _), _)| id != track_id);
+        }
+
+        // Fast path (~2ms): recompute directly from cached audio features without re-decoding
+        let recomputed = if let Ok(guard) = self.last_features.lock() {
+            guard
+                .as_ref()
+                .filter(|c| c.track_id == track_id && c.effective_tier == TonalityEffectiveTier::Simple)
+                .map(|c| {
+                    let mut hint = c.base_hint.clone();
+                    hint.manual_home_key = key.clone();
+                    let snap = reanalyze_cached_features(
+                        track_id,
+                        c.requested_mode,
+                        c.effective_tier,
+                        c.stub_notice.clone(),
+                        &hint,
+                        &c.features,
+                    );
+                    (c.requested_mode, snap)
+                })
+        } else {
+            None
+        };
+
+        if let Some((mode, snapshot)) = recomputed {
+            if let Ok(mut cache) = self.cache.lock() {
+                if cache.len() >= TONALITY_CACHE_CAPACITY {
+                    cache.pop_front();
+                }
+                cache.push_back(((track_id.to_string(), mode), snapshot.clone()));
+            }
+            if let Ok(mut cur) = self.current.write() {
+                *cur = Some(snapshot.clone());
+            }
+            let _ = events.send(AppEvent::Playback(PlaybackEvent::TonalityChanged(
+                snapshot.clone(),
+            )));
+            return Some(snapshot);
+        }
+
+        // Clear active job marker for this track so a fresh background re-analysis is not deduped away
+        if let Ok(mut active) = self.active_job.lock() {
+            if active.as_ref().is_some_and(|j| j.track_id == track_id) {
+                if let Some(prev) = active.take() {
+                    prev.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_track_analysis(
         self: &Arc<Self>,
@@ -65,12 +154,19 @@ impl TonalityCoordinator {
         audio_path: Option<PathBuf>,
         duration_ms: u64,
         mode: TonalityAnalysisMode,
-        hint: TonalityMetadataHint,
+        mut hint: TonalityMetadataHint,
         events: broadcast::Sender<AppEvent>,
     ) {
         if mode == TonalityAnalysisMode::None {
             self.cancel_and_clear(&events);
             return;
+        }
+
+        let base_hint = hint.clone();
+        if let Ok(overrides) = self.manual_home_keys.lock() {
+            if let Some(manual_key) = overrides.get(&track_id) {
+                hint.manual_home_key = Some(manual_key.clone());
+            }
         }
 
         let resolved_path = audio_path.filter(|p| p.exists());
@@ -151,8 +247,8 @@ impl TonalityCoordinator {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let cancel_ref = cancel.as_ref();
 
-                        // Launch Tier 3 score resolution concurrently so audio decoding & live
-                        // Simple DSP progress stream immediately without blocking at 0:00.
+                        // Launch Detailed score resolution concurrently so audio decoding & live
+                        // Simple progress stream immediately without blocking at 0:00.
                         let score_handle = if mode == TonalityAnalysisMode::Detailed {
                             let path_c = path.clone();
                             let hint_c = hint.clone();
@@ -178,7 +274,7 @@ impl TonalityCoordinator {
 
                         let events_prog = events.clone();
                         let coord_prog = Arc::clone(&coordinator);
-                        analyze_audio_file_with_score_provider(
+                        analyze_audio_file_with_score_provider_and_features(
                             &track_id,
                             &path,
                             duration_ms,
@@ -204,24 +300,42 @@ impl TonalityCoordinator {
                         return;
                     }
 
-                    let final_snapshot = match result {
-                        Ok(snap) => snap,
+                    let (final_snapshot, decoded_features) = match result {
+                        Ok(pair) => pair,
                         Err(_) => {
                             tracing::error!(
                                 track_id = %track_id,
                                 "tonality analysis worker panicked unexpectedly"
                             );
-                            TonalitySnapshot {
-                                track_id: track_id.clone(),
-                                requested_mode: mode,
-                                effective_tier: TonalityEffectiveTier::Simple,
-                                status: TonalityAnalysisStatus::Error,
-                                duration_ms,
-                                error: Some("Tonality analysis encountered an unexpected error.".into()),
-                                ..Default::default()
-                            }
+                            (
+                                TonalitySnapshot {
+                                    track_id: track_id.clone(),
+                                    requested_mode: mode,
+                                    effective_tier: TonalityEffectiveTier::Simple,
+                                    status: TonalityAnalysisStatus::Error,
+                                    duration_ms,
+                                    error: Some(
+                                        "Tonality analysis encountered an unexpected error.".into(),
+                                    ),
+                                    ..Default::default()
+                                },
+                                None,
+                            )
                         }
                     };
+
+                    if let Some(features) = decoded_features {
+                        if let Ok(mut last) = coordinator.last_features.lock() {
+                            *last = Some(CachedTrackFeatures {
+                                track_id: track_id.clone(),
+                                requested_mode: mode,
+                                effective_tier: final_snapshot.effective_tier,
+                                stub_notice: final_snapshot.stub_notice.clone(),
+                                base_hint,
+                                features,
+                            });
+                        }
+                    }
 
                     if final_snapshot.status == TonalityAnalysisStatus::Ready {
                         if let Ok(mut cache) = coordinator.cache.lock() {
@@ -278,5 +392,6 @@ pub(crate) fn build_metadata_hint_from_track(track: &ScannedTrack) -> TonalityMe
         year: first_field("year"),
         catalog: first_field("catalog"),
         key_tag,
+        manual_home_key: None,
     }
 }
