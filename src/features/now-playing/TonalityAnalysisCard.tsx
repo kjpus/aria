@@ -208,9 +208,7 @@ export function TonalityAnalysisCard({
     ? 'Detailed (Score-aligned)'
     : mode === 'detailed' && isAnalyzing
       ? 'Detailed (Matching score…)'
-      : mode === 'detailed'
-        ? 'Simple (Fallback)'
-        : 'Simple (Live analysis)';
+      : 'Simple (Live analysis)';
 
   const headerAction = (
     <div className="tonality-card__header-summary">
@@ -266,12 +264,6 @@ export function TonalityAnalysisCard({
       title="Tonality Analysis"
     >
       <div className="tonality-card">
-        {tonality?.stubNotice ? (
-          <div className="tonality-card__stub-notice" role="status">
-            <strong>Detailed fallback:</strong> {tonality.stubNotice}
-          </div>
-        ) : null}
-
         {tonality?.error ? (
           <p className="tonality-card__error">{tonality.error}</p>
         ) : null}

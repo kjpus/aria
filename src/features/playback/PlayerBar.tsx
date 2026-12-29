@@ -144,9 +144,7 @@ export function PlayerBar({
         ? 'Detailed · Score-aligned'
         : trackTonality.requestedMode === 'detailed' && trackTonality.status === 'analyzing'
           ? 'Detailed · Matching score…'
-          : trackTonality.requestedMode === 'detailed'
-            ? 'Simple · Fallback'
-            : 'Simple · Live analysis';
+          : 'Simple · Live analysis';
     const lines = [`Tonality (${tierDesc})`];
     if (trackTonality.scoreSource) {
       lines.push(`Score: ${trackTonality.scoreSource}`);
@@ -666,33 +664,29 @@ export function PlayerBar({
 
 function buildFormatDetails(track: ScannedTrack | null): string {
   if (!track) {
-    return 'No track loaded';
+    return '—';
   }
 
-  const details = [];
+  const parts: string[] = [];
 
   if (track.audio.bitDepth) {
-    details.push(`${track.audio.bitDepth}-bit`);
+    parts.push(`${track.audio.bitDepth}b`);
   }
 
   if (track.audio.sampleRate) {
-    details.push(formatSampleRate(track.audio.sampleRate));
+    parts.push(formatSampleRate(track.audio.sampleRate));
   }
 
-  if (track.audio.format) {
-    details.push(track.audio.format);
-  }
-
-  return details.join(' / ') || 'Unknown format';
+  return parts.join('-') || '—';
 }
 
 function formatSampleRate(sampleRate: number): string {
   if (sampleRate >= 1000) {
     const kilohertz = sampleRate / 1000;
-    return `${Number.isInteger(kilohertz) ? kilohertz : kilohertz.toFixed(1)} kHz`;
+    return `${Number.isInteger(kilohertz) ? kilohertz : kilohertz.toFixed(1)}kHz`;
   }
 
-  return `${sampleRate} Hz`;
+  return `${sampleRate}Hz`;
 }
 
 function buildPlayerTitle(
