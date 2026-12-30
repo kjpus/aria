@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "aria"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aria-app-core",
  "aria-domain",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "aria-app-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aria-domain",
  "aria-library",
@@ -149,18 +149,18 @@ dependencies = [
 
 [[package]]
 name = "aria-artwork"
-version = "0.8.1"
+version = "0.8.2"
 
 [[package]]
 name = "aria-domain"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "aria-library"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aria-domain",
  "chrono",
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "aria-mcp"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aria-domain",
  "aria-library",
@@ -193,11 +193,11 @@ dependencies = [
 
 [[package]]
 name = "aria-platform-audio"
-version = "0.8.1"
+version = "0.8.2"
 
 [[package]]
 name = "aria-playback"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aria-domain",
  "jni",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "aria-playlists"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aria-domain",
  "chrono",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "aria-remote-storage"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aria-domain",
  "aria-library",
@@ -249,14 +249,14 @@ dependencies = [
 
 [[package]]
 name = "aria-search"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "deunicode",
 ]
 
 [[package]]
 name = "aria-storage"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "aria-domain",
  "base64 0.22.1",

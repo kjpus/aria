@@ -25,7 +25,7 @@ const WHEN_IN_ROME_TREE_URL: &str =
 const WHEN_IN_ROME_RAW_BASE: &str =
     "https://raw.githubusercontent.com/MarkGotham/When-in-Rome/master/";
 const INDEX_TTL_SECS: u64 = 14 * 24 * 3600; // 14 days
-const USER_AGENT: &str = "AriaPlayer/0.8.1 (+https://github.com/kjpus/aria)";
+const USER_AGENT: &str = "AriaPlayer/0.8.2 (+https://github.com/kjpus/aria)";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedCorpusIndex {

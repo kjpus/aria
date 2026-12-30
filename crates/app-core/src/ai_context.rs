@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use crate::ai_cli;
 use crate::context::{clean_composition_title_with_composer, extract_surname, fold_key};
 
-const USER_AGENT: &str = "AriaClassicalPlayer/0.8.1 (https://github.com/aria-player/aria)";
+const USER_AGENT: &str = "AriaClassicalPlayer/0.8.2 (https://github.com/aria-player/aria)";
 const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const DEFAULT_GEMINI_MODEL: &str = "gemini-2.5-flash";
 const MIN_MAX_OUTPUT_TOKENS: u32 = 200;
