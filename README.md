@@ -127,6 +127,7 @@ Extracted embedded artwork and cached remote audio files are stored under Aria's
 - [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) — Crate boundaries, threading, IPC, and security model
 - [docs/LIBRARY.md](./docs/LIBRARY.md) — Library scanning, per-format field mappings, catalog rules, artwork, and tag writing
 - [docs/PLAYBACK.md](./docs/PLAYBACK.md) — Playback engine, WASAPI exclusive mode, resampling, and Android bit-perfect audio
+- [docs/TONALITY.md](./docs/TONALITY.md) — Classical tonality analysis design, DSP/ML/score-alignment algorithms, and benchmarks
 - [docs/REMOTE_STORAGE.md](./docs/REMOTE_STORAGE.md) — Remote backends, manifests, OAuth setup, caching, and sync
 - [docs/ANDROID.md](./docs/ANDROID.md) — Android & Android Auto build, custom Kotlin layer, 16 KB page alignment, and signing
 - [AGENTS.md](./AGENTS.md) — Guidelines for AI coding agents
