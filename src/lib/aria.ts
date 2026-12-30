@@ -22,6 +22,7 @@ import type {
   LibraryRootMode,
   LibraryRootUpdate,
   LibrarySnapshot,
+  LibraryTracksDelta,
   OutputDeviceSnapshot,
   PlaybackPreferences,
   PlayTrackRequest,
@@ -1393,12 +1394,18 @@ export async function editTrackTags(
 
 export async function rescanTracks(
   trackPaths: string[],
-): Promise<LibrarySnapshot> {
+): Promise<LibraryTracksDelta> {
   if (!isTauriRuntime) {
-    return previewBootstrap.library;
+    const requested = new Set(trackPaths);
+    return {
+      tracks: previewBootstrap.library.tracks.filter((track) =>
+        requested.has(track.path),
+      ),
+      tagInventory: previewBootstrap.library.tagInventory,
+    };
   }
 
-  return invoke<LibrarySnapshot>('rescan_tracks', { trackPaths });
+  return invoke<LibraryTracksDelta>('rescan_tracks', { trackPaths });
 }
 
 export async function updateTheme(

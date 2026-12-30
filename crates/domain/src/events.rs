@@ -1,14 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    LibrarySnapshot, OutputDeviceSnapshot, PlaybackSnapshot, PlaylistSnapshot, ScanProgress,
-    SettingsSnapshot, TonalitySnapshot,
+    LibrarySnapshot, LibraryTracksDelta, OutputDeviceSnapshot, PlaybackSnapshot, PlaylistSnapshot,
+    ScanProgress, SettingsSnapshot, TonalitySnapshot,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum LibraryEvent {
     SnapshotChanged(LibrarySnapshot),
+    TracksUpdated(LibraryTracksDelta),
     ScanProgress(ScanProgress),
 }
 

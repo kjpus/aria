@@ -1,6 +1,7 @@
 use aria_domain::{
     CatalogRule, FieldExportRequest, FolderImportResult, LibraryFieldMapping, LibraryRootMode,
-    LibraryRootUpdate, LibrarySnapshot, PortableIndexProbe, TrackTagEditRequest,
+    LibraryRootUpdate, LibrarySnapshot, LibraryTracksDelta, PortableIndexProbe,
+    TrackTagEditRequest,
 };
 use std::collections::BTreeMap;
 use tauri::{AppHandle, Manager, State};
@@ -142,6 +143,6 @@ pub async fn edit_track_tags(
 pub async fn rescan_tracks(
     state: State<'_, AppState>,
     track_paths: Vec<String>,
-) -> Result<LibrarySnapshot, CommandError> {
+) -> Result<LibraryTracksDelta, CommandError> {
     Ok(state.core.rescan_tracks(track_paths).await?)
 }

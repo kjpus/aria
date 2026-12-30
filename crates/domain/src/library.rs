@@ -146,6 +146,16 @@ pub struct LibrarySnapshot {
     pub tracks: Vec<ScannedTrack>,
 }
 
+/// Incremental payload returned and emitted after targeted track updates (e.g.
+/// album tag rescanning) so IPC and SQLite persistence avoid rewriting the full
+/// library snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryTracksDelta {
+    pub tracks: Vec<ScannedTrack>,
+    pub tag_inventory: Vec<TagInventoryEntry>,
+}
+
 impl Default for LibrarySnapshot {
     fn default() -> Self {
         Self {
@@ -471,8 +481,8 @@ fn mp4_mapping_profile() -> DefaultMappingProfile<'static> {
             "WORKCOMPOSER",
             "COMPOSERSORT",
         ],
-        genre: &["©GEN", "GNRE", "GENRE"],
-        conductor: &["----:com.apple.iTunes:CONDUCTOR", "CONDUCTOR"],
+        genre: &["©GEN", "GNRE", "----:com.apple.iTunes:GENRE", "GENRE"],
+        conductor: &["----:com.apple.iTunes:CONDUCTOR", "©CON", "CONDUCTOR"],
         ensemble: &[
             "----:com.apple.iTunes:ENSEMBLE",
             "----:com.apple.iTunes:ORCHESTRA",
@@ -587,6 +597,10 @@ mod tests {
             .iter()
             .find(|mapping| mapping.key == "conductor")
             .expect("expected conductor mapping");
+        let genre = mappings
+            .iter()
+            .find(|mapping| mapping.key == "genre")
+            .expect("expected genre mapping");
         let catalog = mappings
             .iter()
             .find(|mapping| mapping.key == "catalog")
@@ -602,6 +616,11 @@ mod tests {
             conductor.tag_priorities[0],
             "----:com.apple.iTunes:CONDUCTOR"
         );
+        assert!(conductor.tag_priorities.iter().any(|tag| tag == "©CON"));
+        assert!(genre
+            .tag_priorities
+            .iter()
+            .any(|tag| tag == "----:com.apple.iTunes:GENRE"));
         assert_eq!(
             catalog.tag_priorities[0],
             "----:com.apple.iTunes:CATALOGNUMBER"

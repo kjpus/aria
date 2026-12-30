@@ -153,6 +153,11 @@ export type ScannedTrack = {
   mappedFields: Record<string, string[]>;
 };
 
+export type LibraryTracksDelta = {
+  tracks: ScannedTrack[];
+  tagInventory: TagInventoryEntry[];
+};
+
 export type TrackRawTags = Record<string, string[]>;
 
 export type ContextEntityKind =
@@ -597,6 +602,10 @@ export type LibraryEvent =
   | {
       kind: 'snapshot_changed';
       payload: LibrarySnapshot;
+    }
+  | {
+      kind: 'tracks_updated';
+      payload: LibraryTracksDelta;
     }
   | {
       kind: 'scan_progress';

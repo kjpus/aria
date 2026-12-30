@@ -13,7 +13,8 @@ use aria_domain::{
     AiNotesSettingsUpdate, AppBootstrap, AppEvent, CatalogExportResult, CatalogExportSettings,
     CatalogRule, ContextLookupRequest, ContextNotesResponse, FieldExportRequest,
     FolderImportResult, LibraryEvent, LibraryFieldMapping, LibraryRootMode, LibraryRootUpdate,
-    LibrarySnapshot, OutputDeviceSnapshot, PlayTrackRequest, PlaybackEvent, PlaybackPositionUpdate,
+    LibrarySnapshot, LibraryTracksDelta, OutputDeviceSnapshot, PlayTrackRequest, PlaybackEvent,
+    PlaybackPositionUpdate,
     PlaybackPreferences, PlaybackSessionSnapshot, PlaybackSnapshot, PlaybackStatus, Playlist,
     PlaylistEvent, PlaylistImportPreview, PlaylistSnapshot, PortableIndexProbe, PreviewTrack,
     RemoteBackendType, RemoteEvent, RemotePlaylistTrack, RemoteSyncCompletedEvent,
@@ -1029,12 +1030,12 @@ impl AppCore {
     pub async fn rescan_tracks(
         &self,
         track_paths: Vec<String>,
-    ) -> Result<LibrarySnapshot, AppCoreError> {
-        let snapshot = self.library.rescan_tracks(track_paths).await?;
-        self.emit(AppEvent::Library(LibraryEvent::SnapshotChanged(
-            snapshot.clone(),
+    ) -> Result<LibraryTracksDelta, AppCoreError> {
+        let delta = self.library.rescan_tracks(track_paths).await?;
+        self.emit(AppEvent::Library(LibraryEvent::TracksUpdated(
+            delta.clone(),
         )));
-        Ok(snapshot)
+        Ok(delta)
     }
 
     pub async fn play(&self) -> Result<PlaybackSnapshot, AppCoreError> {
@@ -1971,6 +1972,16 @@ impl AppCore {
                                     );
                                 }
                             }
+                            Ok(AppEvent::Library(LibraryEvent::TracksUpdated(_))) => {
+                                let cfg = core.settings.snapshot().await.catalog_export;
+                                if cfg.enabled && cfg.auto_export {
+                                    pending_export = true;
+                                    debounce.as_mut().reset(
+                                        tokio::time::Instant::now()
+                                            + tokio::time::Duration::from_millis(1500),
+                                    );
+                                }
+                            }
                             Ok(AppEvent::Playlists(PlaylistEvent::SnapshotChanged(_))) => {
                                 let cfg = core.settings.snapshot().await.catalog_export;
                                 if cfg.enabled && cfg.auto_export {
@@ -2028,6 +2039,11 @@ impl AppCore {
                             snapshot.is_scanning = false;
                             if let Err(error) = database.save_library_snapshot(&snapshot) {
                                 eprintln!("failed to persist library snapshot: {error}");
+                            }
+                        }
+                        Ok(AppEvent::Library(LibraryEvent::TracksUpdated(delta))) => {
+                            if let Err(error) = database.save_library_tracks_delta(&delta) {
+                                eprintln!("failed to persist library track delta: {error}");
                             }
                         }
                         Ok(AppEvent::Settings(snapshot)) => {

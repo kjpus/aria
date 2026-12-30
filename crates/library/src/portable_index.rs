@@ -132,6 +132,7 @@ pub fn export_portable_index(
         message: format!("failed to create {}: {err}", art_dir.display()),
     })?;
 
+    let mut existing_art_files = list_existing_art_files(&art_dir);
     let mut source_art_map: HashMap<String, Option<String>> = HashMap::new();
     let mut referenced_art_files: HashSet<String> = HashSet::new();
     let mut entries: Vec<PortableTrackEntry> = Vec::new();
@@ -145,7 +146,8 @@ pub fn export_portable_index(
             if let Some(cached) = source_art_map.get(art_path) {
                 cached.clone()
             } else {
-                let exported = export_art_file(Path::new(art_path), &art_dir);
+                let exported =
+                    export_art_file(Path::new(art_path), &art_dir, &mut existing_art_files);
                 if let Some(ref name) = exported {
                     referenced_art_files.insert(name.clone());
                 }
@@ -156,9 +158,16 @@ pub fn export_portable_index(
             None
         };
 
-        let (disk_size, disk_modified) = read_file_stat(Path::new(&track.path));
-        let file_size_bytes = disk_size.or(track.file_size_bytes);
-        let modified_unix_secs = disk_modified.or(track.modified_unix_secs);
+        let (file_size_bytes, modified_unix_secs) =
+            if track.file_size_bytes.is_some() && track.modified_unix_secs.is_some() {
+                (track.file_size_bytes, track.modified_unix_secs)
+            } else {
+                let (disk_size, disk_modified) = read_file_stat(Path::new(&track.path));
+                (
+                    track.file_size_bytes.or(disk_size),
+                    track.modified_unix_secs.or(disk_modified),
+                )
+            };
 
         entries.push(PortableTrackEntry {
             relative_path,
@@ -190,7 +199,7 @@ pub fn export_portable_index(
     })?;
 
     // Best-effort cleanup of stale unreferenced artwork in _aria_index/art/
-    prune_stale_art_files(&art_dir, &referenced_art_files);
+    prune_stale_art_files(&art_dir, &existing_art_files, &referenced_art_files);
 
     // Ensure _aria_index directory stays clean if an older plain index.json is left over
     let legacy_plain = index_dir.join(PORTABLE_INDEX_FILE_JSON);
@@ -759,7 +768,62 @@ where
     ))
 }
 
-fn export_art_file(source_art_path: &Path, art_dir: &Path) -> Option<String> {
+fn list_existing_art_files(art_dir: &Path) -> HashSet<String> {
+    let mut existing = HashSet::new();
+    let Ok(read_dir) = fs::read_dir(art_dir) else {
+        return existing;
+    };
+    for entry in read_dir.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        if let Some(name) = entry.file_name().to_str() {
+            existing.insert(name.to_string());
+        }
+    }
+    existing
+}
+
+/// Recognizes content-hashed embedded artwork files created by `LibraryService`
+/// (`cover-<16-hex-sha256-prefix>.<ext>`) and returns the corresponding portable
+/// index filename (`<16-hex-sha256-prefix>.<ext>`).
+fn parse_content_hashed_art_file_name(source_art_path: &Path) -> Option<String> {
+    let file_name = source_art_path.file_name()?.to_str()?;
+    let remainder = file_name.strip_prefix("cover-")?;
+    let (hex, ext) = remainder.split_once('.')?;
+    if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let ext_lower = ext.to_ascii_lowercase();
+    if !matches!(
+        ext_lower.as_str(),
+        "jpg" | "png" | "webp" | "gif" | "bmp" | "tif"
+    ) {
+        return None;
+    }
+    Some(format!("{}.{ext_lower}", hex.to_ascii_lowercase()))
+}
+
+fn export_art_file(
+    source_art_path: &Path,
+    art_dir: &Path,
+    existing_art_files: &mut HashSet<String>,
+) -> Option<String> {
+    // Fast path: if the cached artwork filename already encodes its SHA-256 prefix
+    // and `_aria_index/art/<hash>.<ext>` already exists, skip reading and hashing.
+    if let Some(target_name) = parse_content_hashed_art_file_name(source_art_path) {
+        if existing_art_files.contains(&target_name)
+            && fs::metadata(source_art_path)
+                .ok()
+                .is_some_and(|meta| meta.is_file() && meta.len() > 0)
+        {
+            return Some(target_name);
+        }
+    }
+
     let bytes = fs::read(source_art_path).ok()?;
     if bytes.is_empty() {
         return None;
@@ -769,18 +833,16 @@ fn export_art_file(source_art_path: &Path, art_dir: &Path) -> Option<String> {
     let hash = Sha256::digest(&bytes);
     let hash_prefix = hex_prefix(&hash, 8); // 16 hex chars
     let file_name = format!("{hash_prefix}.{ext}");
-    let dest_path = art_dir.join(&file_name);
 
-    if fs::metadata(&dest_path)
-        .ok()
-        .is_some_and(|meta| meta.is_file() && meta.len() > 0)
-    {
+    if existing_art_files.contains(&file_name) {
         return Some(file_name);
     }
 
+    let dest_path = art_dir.join(&file_name);
     let tmp_path = art_dir.join(format!("{file_name}.tmp.{}", std::process::id()));
     if fs::write(&tmp_path, &bytes).is_ok() {
         if fs::rename(&tmp_path, &dest_path).is_ok() {
+            existing_art_files.insert(file_name.clone());
             return Some(file_name);
         }
         let _ = fs::remove_file(&tmp_path);
@@ -788,6 +850,7 @@ fn export_art_file(source_art_path: &Path, art_dir: &Path) -> Option<String> {
 
     // Fallback direct write if rename raced with another process
     if fs::write(&dest_path, &bytes).is_ok() {
+        existing_art_files.insert(file_name.clone());
         return Some(file_name);
     }
 
@@ -828,20 +891,14 @@ fn mirror_art_to_local_cache(
     None
 }
 
-fn prune_stale_art_files(art_dir: &Path, referenced: &HashSet<String>) {
-    let Ok(read_dir) = fs::read_dir(art_dir) else {
-        return;
-    };
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
+fn prune_stale_art_files(
+    art_dir: &Path,
+    existing: &HashSet<String>,
+    referenced: &HashSet<String>,
+) {
+    for name in existing {
         if !referenced.contains(name) {
-            let _ = fs::remove_file(&path);
+            let _ = fs::remove_file(art_dir.join(name));
         }
     }
 }
@@ -1447,5 +1504,44 @@ mod tests {
         assert_eq!(resolved[0].track_ids, vec![valid_track.id]);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_portable_index_preserves_cached_stats_and_fast_paths_content_hashed_art() {
+        let src_root = unique_temp_dir("aria_portable_fastpath_src");
+        let cache_dir = unique_temp_dir("aria_portable_fastpath_cache");
+
+        // Pre-populate a content-hashed cached cover (`cover-<16hex>.jpg`) and matching art_dir entry
+        let art_hash_name = "0123456789abcdef.jpg";
+        let cached_cover = cache_dir.join(format!("cover-{art_hash_name}"));
+        fs::write(&cached_cover, [0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+        let art_dir = portable_index_art_dir(&src_root);
+        fs::create_dir_all(&art_dir).unwrap();
+        fs::write(art_dir.join(art_hash_name), [0xFF, 0xD8, 0xFF, 0xD9]).unwrap();
+
+        // Track does not even exist on disk, proving cached file_size_bytes/modified_unix_secs are reused
+        let virtual_track_path = src_root.join("Bruckner").join("01.flac");
+        let mut track = make_scanned_track(
+            &virtual_track_path,
+            "Symphony No. 1",
+            "Anton Bruckner",
+            Some(&cached_cover),
+        );
+        track.file_size_bytes = Some(42_000_000);
+        track.modified_unix_secs = Some(1_750_000_000);
+
+        let exported =
+            export_portable_index(&src_root, &[track]).expect("export with cached stats");
+        assert_eq!(exported.track_count, 1);
+        assert_eq!(exported.unique_art_count, 1);
+
+        let parsed = super::read_portable_index(&src_root).expect("read exported index");
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].file_size_bytes, Some(42_000_000));
+        assert_eq!(parsed.tracks[0].modified_unix_secs, Some(1_750_000_000));
+        assert_eq!(parsed.tracks[0].art_file.as_deref(), Some(art_hash_name));
+
+        let _ = fs::remove_dir_all(&src_root);
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }

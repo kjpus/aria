@@ -116,6 +116,8 @@ import type {
   LibraryFieldMapping,
   LibraryRootMode,
   LibraryRootUpdate,
+  LibrarySnapshot,
+  LibraryTracksDelta,
   OutputDeviceSnapshot,
   PlaybackPreferences,
   PlaybackSnapshot,
@@ -179,6 +181,53 @@ function playbackStructurallyEqual(a: PlaybackSnapshot, b: PlaybackSnapshot): bo
   return true;
 }
 
+function applyLibraryTracksDelta(
+  library: LibrarySnapshot,
+  delta: LibraryTracksDelta,
+): LibrarySnapshot {
+  if (delta.tracks.length === 0) {
+    return library;
+  }
+
+  const updatesByPath = new Map<string, ScannedTrack>();
+  for (const track of delta.tracks) {
+    updatesByPath.set(track.path, track);
+  }
+
+  let changed = false;
+  const nextTracks = library.tracks.map((track) => {
+    const updated = updatesByPath.get(track.path);
+    if (!updated) {
+      return track;
+    }
+    if (
+      track.albumArtPath === updated.albumArtPath &&
+      track.fileSizeBytes === updated.fileSizeBytes &&
+      track.modifiedUnixSecs === updated.modifiedUnixSecs &&
+      JSON.stringify(track.rawTags) === JSON.stringify(updated.rawTags) &&
+      JSON.stringify(track.mappedFields) === JSON.stringify(updated.mappedFields) &&
+      JSON.stringify(track.audio) === JSON.stringify(updated.audio)
+    ) {
+      return track;
+    }
+    changed = true;
+    return updated;
+  });
+
+  if (
+    !changed &&
+    JSON.stringify(library.tagInventory) === JSON.stringify(delta.tagInventory)
+  ) {
+    return library;
+  }
+
+  return {
+    ...library,
+    tracks: changed ? nextTracks : library.tracks,
+    tagInventory: delta.tagInventory,
+  };
+}
+
 function applyEvent(current: AppBootstrap | null, event: AppEvent): AppBootstrap | null {
   if (!current) {
     return current;
@@ -188,6 +237,16 @@ function applyEvent(current: AppBootstrap | null, event: AppEvent): AppBootstrap
     case 'library':
       if (event.payload.kind === 'snapshot_changed') {
         return { ...current, library: event.payload.payload };
+      }
+      if (event.payload.kind === 'tracks_updated') {
+        const nextLibrary = applyLibraryTracksDelta(
+          current.library,
+          event.payload.payload,
+        );
+        if (nextLibrary === current.library) {
+          return current;
+        }
+        return { ...current, library: nextLibrary };
       }
       return current;
     case 'playback':
@@ -1119,12 +1178,21 @@ export function App() {
     setError(null);
 
     try {
-      const library = await rescanTracks(trackPaths);
-      setBootstrap((current) => (current ? { ...current, library } : current));
+      const delta = await rescanTracks(trackPaths);
+      setBootstrap((current) => {
+        if (!current) {
+          return current;
+        }
+        const nextLibrary = applyLibraryTracksDelta(current.library, delta);
+        if (nextLibrary === current.library) {
+          return current;
+        }
+        return { ...current, library: nextLibrary };
+      });
       setArtRefreshVersion((current) => current + 1);
 
       if (selectedPrimaryTrackPath && selectedAlbumId) {
-        const refreshedSelectedTrack = library.tracks.find(
+        const refreshedSelectedTrack = delta.tracks.find(
           (track) => track.path === selectedPrimaryTrackPath,
         );
         if (refreshedSelectedTrack) {
@@ -1138,7 +1206,7 @@ export function App() {
       const count = trackPaths.length;
       if (singleAlbumTitle !== null) {
         const refreshedPrimaryTrack = firstPrimaryTrackPath
-          ? library.tracks.find((track) => track.path === firstPrimaryTrackPath)
+          ? delta.tracks.find((track) => track.path === firstPrimaryTrackPath)
           : undefined;
         const refreshedTitle =
           refreshedPrimaryTrack?.mappedFields.album?.[0] || singleAlbumTitle;

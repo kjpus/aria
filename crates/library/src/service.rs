@@ -2,23 +2,26 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs::File as StdFile,
-    hash::{Hash, Hasher},
+    io::BufReader,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use aria_domain::{
     canonical_field_mapping_format, default_catalog_rules, log_diagnostic, AppEvent,
     AudioPropertiesSnapshot, CatalogRule, DiagnosticLogLevel, DiagnosticSubsystem,
     FieldExportRequest, FolderImportResult, LibraryEvent, LibraryFieldMapping, LibraryRoot,
-    LibraryRootMode, LibraryRootUpdate, LibrarySnapshot, ScanProgress, ScannedTrack,
-    TagInventoryEntry, TrackTagEditRequest, TrackTagEditUpdate, PORTABLE_INDEX_DIR,
+    LibraryRootMode, LibraryRootUpdate, LibrarySnapshot, LibraryTracksDelta, ScanProgress,
+    ScannedTrack, TagInventoryEntry, TrackTagEditRequest, TrackTagEditUpdate, PORTABLE_INDEX_DIR,
 };
 use chrono::Utc;
 use lofty::{
     aac::AacFile,
     config::{ParseOptions, WriteOptions},
-    file::{AudioFile, FileType, TaggedFileExt},
+    file::{AudioFile, FileType, TaggedFile, TaggedFileExt},
     flac::FlacFile,
     id3::v2::Id3v2Tag,
     iff::{aiff::AiffFile, wav::WavFile},
@@ -26,10 +29,13 @@ use lofty::{
     mpeg::MpegFile,
     ogg::{OggPictureStorage, OpusFile, SpeexFile, VorbisComments, VorbisFile},
     picture::{MimeType, Picture, PictureType},
+    probe::Probe,
+    properties::FileProperties,
     read_from_path,
     tag::{ItemKey, ItemValue, MergeTag, SplitTag, TagExt, TagItem, TagType},
 };
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use tokio::{
     sync::{broadcast, Mutex, RwLock},
     task::spawn_blocking,
@@ -44,10 +50,15 @@ use crate::{
     LibraryError,
 };
 
+const CONTENT_HASHED_ART_PREFIX: &str = "cover-";
+static ART_TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Clone, Default)]
 pub struct LibraryService {
     state: Arc<RwLock<LibrarySnapshot>>,
     write_lock: Arc<Mutex<()>>,
+    pending_index_exports: Arc<std::sync::Mutex<HashSet<String>>>,
+    index_export_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -133,6 +144,8 @@ impl LibraryService {
         Self {
             state: Arc::new(RwLock::new(snapshot)),
             write_lock: Arc::new(Mutex::new(())),
+            pending_index_exports: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            index_export_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -943,7 +956,8 @@ impl LibraryService {
         }
 
         if has_changes {
-            self.auto_export_roots_covering_folder(&normalized).await;
+            self.schedule_auto_export_roots_covering_folder(&normalized)
+                .await;
         }
 
         let completed_snapshot = self.state.read().await.clone();
@@ -1046,33 +1060,39 @@ impl LibraryService {
 
         let _write_guard = self.write_lock.lock().await;
 
-        let snapshot = self.state.read().await.clone();
-        if snapshot.is_scanning {
-            return Err(LibraryError::AlreadyScanning);
-        }
-        ensure_tracks_writable(&snapshot.roots, &track_paths)?;
+        let (track_lookup, mappings, compiled_catalog_rules) = {
+            let state = self.state.read().await;
+            if state.is_scanning {
+                return Err(LibraryError::AlreadyScanning);
+            }
+            ensure_tracks_writable(&state.roots, &track_paths)?;
 
-        let field_exists = snapshot
-            .field_mappings
-            .iter()
-            .any(|mapping| mapping.key == field_key)
-            || snapshot
+            let field_exists = state
+                .field_mappings
+                .iter()
+                .any(|mapping| mapping.key == field_key)
+                || state
+                    .tracks
+                    .iter()
+                    .any(|track| track.mapped_fields.contains_key(&field_key));
+
+            if !field_exists {
+                return Err(LibraryError::InvalidFieldExportField);
+            }
+
+            let target_set: HashSet<&str> = track_paths.iter().map(String::as_str).collect();
+            let lookup = state
                 .tracks
                 .iter()
-                .any(|track| track.mapped_fields.contains_key(&field_key));
-
-        if !field_exists {
-            return Err(LibraryError::InvalidFieldExportField);
-        }
-
-        let track_lookup = snapshot
-            .tracks
-            .iter()
-            .cloned()
-            .map(|track| (track.path.clone(), track))
-            .collect::<HashMap<_, _>>();
-        let mappings = snapshot.field_mappings.clone();
-        let compiled_catalog_rules = compile_catalog_rules(&snapshot.catalog_rules);
+                .filter(|track| target_set.contains(track.path.as_str()))
+                .map(|track| (track.path.clone(), track.clone()))
+                .collect::<HashMap<_, _>>();
+            (
+                lookup,
+                state.field_mappings.clone(),
+                compile_catalog_rules(&state.catalog_rules),
+            )
+        };
         let cache_root = album_art_cache_root();
 
         let (updated_tracks, batch_error) = spawn_blocking(move || {
@@ -1107,7 +1127,8 @@ impl LibraryService {
                 state.tag_inventory = build_tag_inventory(&state.tracks);
             }
 
-            self.auto_export_affected_roots(&updated_paths).await;
+            self.schedule_auto_export_affected_roots(&updated_paths)
+                .await;
         }
 
         if let Some(err) = batch_error {
@@ -1136,24 +1157,30 @@ impl LibraryService {
 
         let updates = sanitize_track_tag_edit_updates(request.updates)?;
         let _write_guard = self.write_lock.lock().await;
-        let snapshot = self.state.read().await.clone();
         if updates.is_empty() {
-            return Ok(snapshot);
+            return Ok(self.state.read().await.clone());
         }
 
-        if snapshot.is_scanning {
-            return Err(LibraryError::AlreadyScanning);
-        }
-        ensure_tracks_writable(&snapshot.roots, &track_paths)?;
+        let (track_lookup, mappings, compiled_catalog_rules) = {
+            let state = self.state.read().await;
+            if state.is_scanning {
+                return Err(LibraryError::AlreadyScanning);
+            }
+            ensure_tracks_writable(&state.roots, &track_paths)?;
 
-        let track_lookup = snapshot
-            .tracks
-            .iter()
-            .cloned()
-            .map(|track| (track.path.clone(), track))
-            .collect::<HashMap<_, _>>();
-        let mappings = snapshot.field_mappings.clone();
-        let compiled_catalog_rules = compile_catalog_rules(&snapshot.catalog_rules);
+            let target_set: HashSet<&str> = track_paths.iter().map(String::as_str).collect();
+            let lookup = state
+                .tracks
+                .iter()
+                .filter(|track| target_set.contains(track.path.as_str()))
+                .map(|track| (track.path.clone(), track.clone()))
+                .collect::<HashMap<_, _>>();
+            (
+                lookup,
+                state.field_mappings.clone(),
+                compile_catalog_rules(&state.catalog_rules),
+            )
+        };
         let cache_root = album_art_cache_root();
 
         let (updated_tracks, batch_error) = spawn_blocking(move || {
@@ -1187,7 +1214,8 @@ impl LibraryService {
                 state.tag_inventory = build_tag_inventory(&state.tracks);
             }
 
-            self.auto_export_affected_roots(&updated_paths).await;
+            self.schedule_auto_export_affected_roots(&updated_paths)
+                .await;
         }
 
         if let Some(err) = batch_error {
@@ -1200,7 +1228,7 @@ impl LibraryService {
     pub async fn rescan_tracks(
         &self,
         track_paths: Vec<String>,
-    ) -> Result<LibrarySnapshot, LibraryError> {
+    ) -> Result<LibraryTracksDelta, LibraryError> {
         let cache_root = album_art_cache_root();
         self.rescan_tracks_with_cache_root(track_paths, cache_root)
             .await
@@ -1210,7 +1238,7 @@ impl LibraryService {
         &self,
         track_paths: Vec<String>,
         cache_root: PathBuf,
-    ) -> Result<LibrarySnapshot, LibraryError> {
+    ) -> Result<LibraryTracksDelta, LibraryError> {
         let track_paths = dedupe_preserve_order(
             track_paths
                 .into_iter()
@@ -1224,19 +1252,26 @@ impl LibraryService {
         }
 
         let _write_guard = self.write_lock.lock().await;
-        let snapshot = self.state.read().await.clone();
-        if snapshot.is_scanning {
-            return Err(LibraryError::AlreadyScanning);
-        }
-        ensure_tracks_writable(&snapshot.roots, &track_paths)?;
+        let (existing_paths, mappings, compiled_catalog_rules) = {
+            let state = self.state.read().await;
+            if state.is_scanning {
+                return Err(LibraryError::AlreadyScanning);
+            }
+            ensure_tracks_writable(&state.roots, &track_paths)?;
 
-        let existing_paths = snapshot
-            .tracks
-            .iter()
-            .map(|track| track.path.clone())
-            .collect::<HashSet<_>>();
-        let mappings = snapshot.field_mappings.clone();
-        let compiled_catalog_rules = compile_catalog_rules(&snapshot.catalog_rules);
+            let target_set: HashSet<&str> = track_paths.iter().map(String::as_str).collect();
+            let existing = state
+                .tracks
+                .iter()
+                .filter(|track| target_set.contains(track.path.as_str()))
+                .map(|track| track.path.clone())
+                .collect::<HashSet<_>>();
+            (
+                existing,
+                state.field_mappings.clone(),
+                compile_catalog_rules(&state.catalog_rules),
+            )
+        };
 
         let (updated_tracks, batch_error) = spawn_blocking(move || {
             rescan_tracks_from_disk(
@@ -1250,12 +1285,13 @@ impl LibraryService {
         .await
         .map_err(|_| LibraryError::ScanFailure)?;
 
+        let mut tag_inventory = Vec::new();
         if !updated_tracks.is_empty() {
             let updated_paths: Vec<String> =
                 updated_tracks.iter().map(|track| track.path.clone()).collect();
             let updated_track_lookup = updated_tracks
-                .into_iter()
-                .map(|track| (track.path.clone(), track))
+                .iter()
+                .map(|track| (track.path.clone(), track.clone()))
                 .collect::<HashMap<_, _>>();
 
             {
@@ -1266,26 +1302,31 @@ impl LibraryService {
                     }
                 }
                 state.tag_inventory = build_tag_inventory(&state.tracks);
+                tag_inventory = state.tag_inventory.clone();
             }
 
-            self.auto_export_affected_roots(&updated_paths).await;
+            self.schedule_auto_export_affected_roots(&updated_paths)
+                .await;
         }
 
         if let Some(err) = batch_error {
             return Err(err);
         }
 
-        Ok(self.state.read().await.clone())
+        Ok(LibraryTracksDelta {
+            tracks: updated_tracks,
+            tag_inventory,
+        })
     }
 
-    async fn auto_export_affected_roots(&self, updated_track_paths: &[String]) {
+    async fn schedule_auto_export_affected_roots(&self, updated_track_paths: &[String]) {
         if updated_track_paths.is_empty() {
             return;
         }
 
-        let (affected_roots, all_tracks) = {
+        let affected_root_paths: Vec<String> = {
             let state = self.state.read().await;
-            let affected: Vec<LibraryRoot> = state
+            state
                 .roots
                 .iter()
                 .filter(|root| {
@@ -1295,57 +1336,17 @@ impl LibraryService {
                             .iter()
                             .any(|tp| path_belongs_to_root(&root.path, tp))
                 })
-                .cloned()
-                .collect();
-            if affected.is_empty() {
-                return;
-            }
-            (affected, state.tracks.clone())
+                .map(|root| root.path.clone())
+                .collect()
         };
 
-        let updated_timestamps = spawn_blocking(move || {
-            let mut timestamps: Vec<(String, String)> = Vec::new();
-            for root in affected_roots {
-                match export_portable_index(Path::new(&root.path), &all_tracks) {
-                    Ok(res) => {
-                        timestamps.push((root.path, res.generated_at));
-                    }
-                    Err(err) => {
-                        log_diagnostic(
-                            DiagnosticSubsystem::Storage,
-                            DiagnosticLogLevel::Warn,
-                            format!(
-                                "Skipped automatic portable index update for '{}': {err}",
-                                root.path
-                            ),
-                            None,
-                        );
-                    }
-                }
-            }
-            timestamps
-        })
-        .await
-        .unwrap_or_default();
-
-        if !updated_timestamps.is_empty() {
-            let mut state = self.state.write().await;
-            for (root_path, ts) in updated_timestamps {
-                if let Some(root) = state
-                    .roots
-                    .iter_mut()
-                    .find(|r| root_paths_equal(&r.path, &root_path))
-                {
-                    root.index_updated_at = Some(ts);
-                }
-            }
-        }
+        self.spawn_background_index_exports(affected_root_paths);
     }
 
-    async fn auto_export_roots_covering_folder(&self, folder_path: &str) {
-        let (affected_roots, all_tracks) = {
+    async fn schedule_auto_export_roots_covering_folder(&self, folder_path: &str) {
+        let affected_root_paths: Vec<String> = {
             let state = self.state.read().await;
-            let affected: Vec<LibraryRoot> = state
+            state
                 .roots
                 .iter()
                 .filter(|root| {
@@ -1353,51 +1354,117 @@ impl LibraryService {
                         && root.export_index
                         && folder_within_root(&root.path, folder_path)
                 })
-                .cloned()
-                .collect();
-            if affected.is_empty() {
-                return;
-            }
-            (affected, state.tracks.clone())
+                .map(|root| root.path.clone())
+                .collect()
         };
 
-        let updated_timestamps = spawn_blocking(move || {
-            let mut timestamps: Vec<(String, String)> = Vec::new();
-            for root in affected_roots {
-                match export_portable_index(Path::new(&root.path), &all_tracks) {
-                    Ok(res) => {
-                        timestamps.push((root.path, res.generated_at));
-                    }
-                    Err(err) => {
-                        log_diagnostic(
-                            DiagnosticSubsystem::Storage,
-                            DiagnosticLogLevel::Warn,
-                            format!(
-                                "Skipped automatic portable index update for '{}': {err}",
-                                root.path
-                            ),
-                            None,
-                        );
+        self.spawn_background_index_exports(affected_root_paths);
+    }
+
+    fn spawn_background_index_exports(&self, root_paths: Vec<String>) {
+        if root_paths.is_empty() {
+            return;
+        }
+
+        let should_spawn = {
+            let mut pending = self
+                .pending_index_exports
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let was_empty = pending.is_empty();
+            for path in root_paths {
+                pending.insert(path);
+            }
+            was_empty
+        };
+
+        if !should_spawn {
+            return;
+        }
+
+        let service = self.clone();
+        tokio::spawn(async move {
+            service.drain_pending_index_exports().await;
+        });
+    }
+
+    async fn drain_pending_index_exports(&self) {
+        let _guard = self.index_export_lock.lock().await;
+
+        loop {
+            let root_paths: Vec<String> = {
+                let mut pending = self
+                    .pending_index_exports
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if pending.is_empty() {
+                    break;
+                }
+                pending.drain().collect()
+            };
+
+            let (active_roots, all_tracks) = {
+                let state = self.state.read().await;
+                let active: Vec<String> = state
+                    .roots
+                    .iter()
+                    .filter(|root| {
+                        root.mode == LibraryRootMode::LocalScan
+                            && root.export_index
+                            && root_paths
+                                .iter()
+                                .any(|queued| root_paths_equal(&root.path, queued))
+                    })
+                    .map(|root| root.path.clone())
+                    .collect();
+                if active.is_empty() {
+                    continue;
+                }
+                (active, state.tracks.clone())
+            };
+
+            let updated_timestamps = spawn_blocking(move || {
+                let mut timestamps: Vec<(String, String)> = Vec::new();
+                for root_path in active_roots {
+                    match export_portable_index(Path::new(&root_path), &all_tracks) {
+                        Ok(res) => {
+                            timestamps.push((root_path, res.generated_at));
+                        }
+                        Err(err) => {
+                            log_diagnostic(
+                                DiagnosticSubsystem::Storage,
+                                DiagnosticLogLevel::Warn,
+                                format!(
+                                    "Skipped automatic portable index update for '{root_path}': {err}"
+                                ),
+                                None,
+                            );
+                        }
                     }
                 }
-            }
-            timestamps
-        })
-        .await
-        .unwrap_or_default();
+                timestamps
+            })
+            .await
+            .unwrap_or_default();
 
-        if !updated_timestamps.is_empty() {
-            let mut state = self.state.write().await;
-            for (root_path, ts) in updated_timestamps {
-                if let Some(root) = state
-                    .roots
-                    .iter_mut()
-                    .find(|r| root_paths_equal(&r.path, &root_path))
-                {
-                    root.index_updated_at = Some(ts);
+            if !updated_timestamps.is_empty() {
+                let mut state = self.state.write().await;
+                for (root_path, ts) in updated_timestamps {
+                    if let Some(root) = state
+                        .roots
+                        .iter_mut()
+                        .find(|r| root_paths_equal(&r.path, &root_path))
+                    {
+                        root.index_updated_at = Some(ts);
+                    }
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    async fn flush_pending_index_exports(&self) {
+        self.drain_pending_index_exports().await;
     }
 }
 
@@ -1735,14 +1802,7 @@ fn scan_library_incremental(
             tracks.push(kept);
             unchanged_tracks += 1;
         } else {
-            let force_refresh_art = existing.is_some();
-            match scan_single_track_with_options(
-                path,
-                mappings,
-                &compiled_catalog_rules,
-                cache_root,
-                force_refresh_art,
-            ) {
+            match scan_single_track(path, mappings, &compiled_catalog_rules, cache_root) {
                 Ok(track) => {
                     changed_paths.push(track.path.clone());
                     tracks.push(track);
@@ -1950,21 +2010,9 @@ fn scan_single_track(
     catalog_rules: &[CompiledCatalogRule],
     cache_root: &Path,
 ) -> Result<ScannedTrack, LibraryError> {
-    scan_single_track_with_options(path, mappings, catalog_rules, cache_root, false)
-}
-
-fn scan_single_track_with_options(
-    path: &Path,
-    mappings: &[LibraryFieldMapping],
-    catalog_rules: &[CompiledCatalogRule],
-    cache_root: &Path,
-    force_refresh_art: bool,
-) -> Result<ScannedTrack, LibraryError> {
-    let tagged_file = read_from_path(path).map_err(|_| LibraryError::ScanFailure)?;
-    let mut raw_tags = collect_raw_tags(&tagged_file);
-    merge_format_specific_raw_tags(path, &mut raw_tags);
+    let parsed = parse_audio_file_single_pass(path, Some(cache_root), true)?;
     let mapped_fields = map_fields(
-        &raw_tags,
+        &parsed.raw_tags,
         mappings,
         &path
             .extension()
@@ -1973,8 +2021,10 @@ fn scan_single_track_with_options(
             .unwrap_or_else(|| "UNKNOWN".into()),
         catalog_rules,
     );
-    let album_art_path = find_album_art_with_options(path, cache_root, force_refresh_art);
-    let properties = tagged_file.properties();
+    let album_art_path = parsed
+        .embedded_art_path
+        .or_else(|| find_sidecar_album_art(path));
+    let properties = &parsed.properties;
     let mut duration_ms = properties.duration().as_millis() as u64;
     if duration_ms == 0 {
         let is_mp4 = path
@@ -2017,8 +2067,160 @@ fn scan_single_track_with_options(
             bit_depth: properties.bit_depth(),
             channels: properties.channels(),
         },
-        raw_tags,
+        raw_tags: parsed.raw_tags,
         mapped_fields,
+    })
+}
+
+struct ParsedAudioFile {
+    raw_tags: BTreeMap<String, Vec<String>>,
+    properties: FileProperties,
+    embedded_art_path: Option<PathBuf>,
+}
+
+fn merge_extra_raw_tags(
+    raw_tags: &mut BTreeMap<String, Vec<String>>,
+    extra: BTreeMap<String, Vec<String>>,
+) {
+    for (key, values) in extra {
+        raw_tags.entry(key).or_default().extend(values);
+    }
+    normalize_raw_tag_values(raw_tags);
+}
+
+/// Reads audio tags, properties, and (when `cache_root` is provided) content-hashed
+/// embedded artwork in a single buffered file pass.
+fn parse_audio_file_single_pass(
+    path: &Path,
+    cache_root: Option<&Path>,
+    read_properties: bool,
+) -> Result<ParsedAudioFile, LibraryError> {
+    use std::io::{Seek, SeekFrom};
+
+    let extract_art = cache_root.is_some();
+    let file = StdFile::open(path).map_err(|_| LibraryError::ScanFailure)?;
+    let mut reader = BufReader::new(file);
+
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase());
+
+    let parse_with_cover = ParseOptions::new()
+        .read_properties(read_properties)
+        .read_cover_art(extract_art);
+    let parse_without_cover = ParseOptions::new()
+        .read_properties(read_properties)
+        .read_cover_art(false);
+
+    match extension.as_deref() {
+        Some("flac") => {
+            if let Ok(flac) = FlacFile::read_from(&mut reader, parse_with_cover) {
+                let mut vorbis_extra = BTreeMap::new();
+                if let Some(vorbis_comments) = flac.vorbis_comments() {
+                    merge_vorbis_comments(&mut vorbis_extra, vorbis_comments);
+                }
+                let embedded_art_path = cache_root.and_then(|root| {
+                    choose_embedded_cover(flac.pictures())
+                        .and_then(|pic| cache_embedded_picture(root, pic))
+                });
+                let tagged_file: TaggedFile = flac.into();
+                let mut raw_tags = collect_raw_tags(&tagged_file);
+                merge_extra_raw_tags(&mut raw_tags, vorbis_extra);
+                let properties = tagged_file.properties().clone();
+                return Ok(ParsedAudioFile {
+                    raw_tags,
+                    properties,
+                    embedded_art_path,
+                });
+            }
+            let _ = reader.seek(SeekFrom::Start(0));
+        }
+        Some("m4a") | Some("mp4") => {
+            if let Ok(mp4) = Mp4File::read_from(&mut reader, parse_with_cover) {
+                let mut ilst_extra = BTreeMap::new();
+                let embedded_art_path = if let Some(ilst) = mp4.ilst() {
+                    merge_mp4_ilst_tags(&mut ilst_extra, ilst);
+                    cache_root.and_then(|root| cache_first_mp4_picture_content_hashed(root, ilst))
+                } else {
+                    None
+                };
+                let tagged_file: TaggedFile = mp4.into();
+                let mut raw_tags = collect_raw_tags(&tagged_file);
+                merge_extra_raw_tags(&mut raw_tags, ilst_extra);
+                let properties = tagged_file.properties().clone();
+                return Ok(ParsedAudioFile {
+                    raw_tags,
+                    properties,
+                    embedded_art_path,
+                });
+            }
+            let _ = reader.seek(SeekFrom::Start(0));
+        }
+        Some("ogg") => {
+            if let Ok(vorbis) = VorbisFile::read_from(&mut reader, parse_without_cover) {
+                let mut vorbis_extra = BTreeMap::new();
+                merge_vorbis_comments(&mut vorbis_extra, vorbis.vorbis_comments());
+                let tagged_file: TaggedFile = vorbis.into();
+                let mut raw_tags = collect_raw_tags(&tagged_file);
+                merge_extra_raw_tags(&mut raw_tags, vorbis_extra);
+                let properties = tagged_file.properties().clone();
+                return Ok(ParsedAudioFile {
+                    raw_tags,
+                    properties,
+                    embedded_art_path: None,
+                });
+            }
+            let _ = reader.seek(SeekFrom::Start(0));
+        }
+        Some("opus") => {
+            if let Ok(opus) = OpusFile::read_from(&mut reader, parse_without_cover) {
+                let mut vorbis_extra = BTreeMap::new();
+                merge_vorbis_comments(&mut vorbis_extra, opus.vorbis_comments());
+                let tagged_file: TaggedFile = opus.into();
+                let mut raw_tags = collect_raw_tags(&tagged_file);
+                merge_extra_raw_tags(&mut raw_tags, vorbis_extra);
+                let properties = tagged_file.properties().clone();
+                return Ok(ParsedAudioFile {
+                    raw_tags,
+                    properties,
+                    embedded_art_path: None,
+                });
+            }
+            let _ = reader.seek(SeekFrom::Start(0));
+        }
+        Some("spx") | Some("speex") => {
+            if let Ok(speex) = SpeexFile::read_from(&mut reader, parse_without_cover) {
+                let mut vorbis_extra = BTreeMap::new();
+                merge_vorbis_comments(&mut vorbis_extra, speex.vorbis_comments());
+                let tagged_file: TaggedFile = speex.into();
+                let mut raw_tags = collect_raw_tags(&tagged_file);
+                merge_extra_raw_tags(&mut raw_tags, vorbis_extra);
+                let properties = tagged_file.properties().clone();
+                return Ok(ParsedAudioFile {
+                    raw_tags,
+                    properties,
+                    embedded_art_path: None,
+                });
+            }
+            let _ = reader.seek(SeekFrom::Start(0));
+        }
+        _ => {}
+    }
+
+    let tagged_file = Probe::new(reader)
+        .options(parse_without_cover)
+        .guess_file_type()
+        .ok()
+        .and_then(|probe| probe.read().ok())
+        .or_else(|| read_from_path(path).ok())
+        .ok_or(LibraryError::ScanFailure)?;
+    let raw_tags = collect_raw_tags(&tagged_file);
+    let properties = tagged_file.properties().clone();
+    Ok(ParsedAudioFile {
+        raw_tags,
+        properties,
+        embedded_art_path: None,
     })
 }
 
@@ -2247,71 +2449,89 @@ fn rescan_tracks_from_disk(
     catalog_rules: &[CompiledCatalogRule],
     cache_root: &Path,
 ) -> (Vec<ScannedTrack>, Option<LibraryError>) {
-    let mut updated_tracks = Vec::with_capacity(track_paths.len());
-    let mut first_error = None;
+    let count = track_paths.len();
+    if count == 0 {
+        return (Vec::new(), None);
+    }
 
-    for track_path in track_paths {
-        if !existing_paths.contains(track_path) {
-            if first_error.is_none() {
-                first_error = Some(LibraryError::FieldExportTrackNotFound {
-                    path: track_path.clone(),
-                });
-            }
-            continue;
-        }
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(count);
 
-        let path = PathBuf::from(track_path);
-        match scan_single_track_with_options(&path, mappings, catalog_rules, cache_root, true) {
-            Ok(refreshed_track) => updated_tracks.push(refreshed_track),
-            Err(_) => {
-                if first_error.is_none() {
-                    first_error = Some(LibraryError::TrackRescanFailure {
+    let results: Vec<Result<ScannedTrack, LibraryError>> = if worker_count <= 1 {
+        track_paths
+            .iter()
+            .map(|track_path| {
+                if !existing_paths.contains(track_path) {
+                    return Err(LibraryError::FieldExportTrackNotFound {
                         path: track_path.clone(),
                     });
+                }
+                let path = PathBuf::from(track_path);
+                scan_single_track(&path, mappings, catalog_rules, cache_root).map_err(|_| {
+                    LibraryError::TrackRescanFailure {
+                        path: track_path.clone(),
+                    }
+                })
+            })
+            .collect()
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let slots: Vec<std::sync::Mutex<Option<Result<ScannedTrack, LibraryError>>>> =
+            (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= count {
+                        break;
+                    }
+                    let track_path = &track_paths[idx];
+                    let outcome = if !existing_paths.contains(track_path) {
+                        Err(LibraryError::FieldExportTrackNotFound {
+                            path: track_path.clone(),
+                        })
+                    } else {
+                        let path = PathBuf::from(track_path);
+                        scan_single_track(&path, mappings, catalog_rules, cache_root).map_err(
+                            |_| LibraryError::TrackRescanFailure {
+                                path: track_path.clone(),
+                            },
+                        )
+                    };
+                    *slots[idx]
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+                });
+            }
+        });
+
+        slots
+            .into_iter()
+            .filter_map(|slot| {
+                slot.into_inner()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+            })
+            .collect()
+    };
+
+    let mut updated_tracks = Vec::with_capacity(count);
+    let mut first_error = None;
+    for outcome in results {
+        match outcome {
+            Ok(refreshed_track) => updated_tracks.push(refreshed_track),
+            Err(err) => {
+                if first_error.is_none() {
+                    first_error = Some(err);
                 }
             }
         }
     }
 
     (updated_tracks, first_error)
-}
-
-fn merge_format_specific_raw_tags(path: &Path, raw_tags: &mut BTreeMap<String, Vec<String>>) {
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| extension.to_ascii_lowercase());
-
-    match extension.as_deref() {
-        Some("flac") => {
-            if let Some(vorbis_comments) = read_flac_vorbis_comments(path) {
-                merge_vorbis_comments(raw_tags, &vorbis_comments);
-            }
-        }
-        Some("ogg") => {
-            if let Some(vorbis_comments) = read_ogg_vorbis_comments(path) {
-                merge_vorbis_comments(raw_tags, &vorbis_comments);
-            }
-        }
-        Some("opus") => {
-            if let Some(vorbis_comments) = read_opus_vorbis_comments(path) {
-                merge_vorbis_comments(raw_tags, &vorbis_comments);
-            }
-        }
-        Some("spx") | Some("speex") => {
-            if let Some(vorbis_comments) = read_speex_vorbis_comments(path) {
-                merge_vorbis_comments(raw_tags, &vorbis_comments);
-            }
-        }
-        Some("m4a") | Some("mp4") => {
-            if let Some(ilst) = read_mp4_ilst(path) {
-                merge_mp4_ilst_tags(raw_tags, &ilst);
-            }
-        }
-        _ => {}
-    }
-
-    normalize_raw_tag_values(raw_tags);
 }
 
 fn collect_raw_tags(tagged_file: &lofty::file::TaggedFile) -> BTreeMap<String, Vec<String>> {
@@ -2339,10 +2559,9 @@ fn collect_raw_tags_from_tag(tag: &lofty::tag::Tag, raw_tags: &mut BTreeMap<Stri
 }
 
 fn read_raw_tags_from_path(path: &Path) -> Result<BTreeMap<String, Vec<String>>, LibraryError> {
-    let tagged_file = read_from_path(path).map_err(|_| LibraryError::TrackReadFailure)?;
-    let mut raw_tags = collect_raw_tags(&tagged_file);
-    merge_format_specific_raw_tags(path, &mut raw_tags);
-    Ok(raw_tags)
+    parse_audio_file_single_pass(path, None, false)
+        .map(|parsed| parsed.raw_tags)
+        .map_err(|_| LibraryError::TrackReadFailure)
 }
 
 fn sanitize_track_tag_edit_updates(
@@ -2714,10 +2933,34 @@ fn write_values_to_vorbis_tag(tag: &mut VorbisComments, tag_name: &str, values: 
 }
 
 fn write_values_to_ilst_tag(tag: &mut Ilst, tag_name: &str, values: &[String]) {
-    if let Some(item_key) = ItemKey::from_key(TagType::Mp4Ilst, tag_name) {
+    if let Some(item_key) = resolve_mp4_item_key(tag_name) {
         let (remainder, mut generic_tag) = std::mem::take(tag).split_tag();
         apply_values_to_generic_tag(&mut generic_tag, item_key, values);
         *tag = remainder.merge_tag(generic_tag);
+        return;
+    }
+
+    if let Some(fourcc_ident) = resolve_mp4_fourcc_ident(tag, tag_name) {
+        let normalized_target = normalize_tag_name(tag_name);
+        tag.retain(|atom| match atom.ident() {
+            AtomIdent::Fourcc(existing) => decode_mp4_fourcc(existing)
+                .map(|decoded| normalize_tag_name(&decoded) != normalized_target)
+                .unwrap_or(true),
+            AtomIdent::Freeform { .. } => true,
+        });
+
+        if let Some((first_value, remaining_values)) = values.split_first() {
+            tag.replace_atom(Atom::new(
+                fourcc_ident.clone(),
+                AtomData::UTF8(first_value.clone()),
+            ));
+            for value in remaining_values {
+                tag.insert(Atom::new(
+                    fourcc_ident.clone(),
+                    AtomData::UTF8(value.clone()),
+                ));
+            }
+        }
         return;
     }
 
@@ -2744,6 +2987,45 @@ fn write_values_to_ilst_tag(tag: &mut Ilst, tag_name: &str, values: &[String]) {
             tag.insert(Atom::new(ident.clone(), AtomData::UTF8(value.clone())));
         }
     }
+}
+
+fn resolve_mp4_item_key(tag_name: &str) -> Option<ItemKey> {
+    ItemKey::from_key(TagType::Mp4Ilst, tag_name).or_else(|| {
+        let lower = tag_name.to_ascii_lowercase();
+        if lower != tag_name {
+            ItemKey::from_key(TagType::Mp4Ilst, &lower)
+        } else {
+            None
+        }
+    })
+}
+
+fn resolve_mp4_fourcc_ident(tag: &Ilst, tag_name: &str) -> Option<AtomIdent<'static>> {
+    let normalized_target = normalize_tag_name(tag_name);
+    for atom in tag {
+        if let AtomIdent::Fourcc(existing) = atom.ident() {
+            if decode_mp4_fourcc(existing)
+                .is_some_and(|decoded| normalize_tag_name(&decoded) == normalized_target)
+            {
+                return Some(AtomIdent::Fourcc(*existing));
+            }
+        }
+    }
+
+    let trimmed = tag_name.trim();
+    if let Some(rest) = trimmed.strip_prefix('©') {
+        let bytes = rest.as_bytes();
+        if bytes.len() == 3 && bytes.iter().all(|byte| byte.is_ascii_graphic()) {
+            return Some(AtomIdent::Fourcc([
+                0xA9,
+                bytes[0].to_ascii_lowercase(),
+                bytes[1].to_ascii_lowercase(),
+                bytes[2].to_ascii_lowercase(),
+            ]));
+        }
+    }
+
+    None
 }
 
 fn apply_values_to_generic_tag(
@@ -2936,52 +3218,41 @@ impl IlstTagContainer for Mp4File {
     }
 }
 
-fn read_flac_vorbis_comments(path: &Path) -> Option<VorbisComments> {
-    let mut file = StdFile::open(path).ok()?;
-    let flac = FlacFile::read_from(&mut file, supplemental_parse_options()).ok()?;
-    flac.vorbis_comments().cloned()
-}
-
-fn read_ogg_vorbis_comments(path: &Path) -> Option<VorbisComments> {
-    let mut file = StdFile::open(path).ok()?;
-    let vorbis = VorbisFile::read_from(&mut file, supplemental_parse_options()).ok()?;
-    Some(vorbis.vorbis_comments().clone())
-}
-
-fn read_opus_vorbis_comments(path: &Path) -> Option<VorbisComments> {
-    let mut file = StdFile::open(path).ok()?;
-    let opus = OpusFile::read_from(&mut file, supplemental_parse_options()).ok()?;
-    Some(opus.vorbis_comments().clone())
-}
-
-fn read_speex_vorbis_comments(path: &Path) -> Option<VorbisComments> {
-    let mut file = StdFile::open(path).ok()?;
-    let speex = SpeexFile::read_from(&mut file, supplemental_parse_options()).ok()?;
-    Some(speex.vorbis_comments().clone())
-}
-
-fn read_mp4_ilst(path: &Path) -> Option<Ilst> {
-    let mut file = StdFile::open(path).ok()?;
-    let mp4 = Mp4File::read_from(&mut file, supplemental_parse_options()).ok()?;
-    mp4.ilst().cloned()
+fn decode_mp4_fourcc(fourcc: &[u8; 4]) -> Option<String> {
+    if !fourcc
+        .iter()
+        .all(|&byte| (0x20..=0x7E).contains(&byte) || byte >= 0xA0)
+    {
+        return None;
+    }
+    Some(fourcc.iter().map(|&byte| byte as char).collect())
 }
 
 fn merge_mp4_ilst_tags(raw_tags: &mut BTreeMap<String, Vec<String>>, ilst: &Ilst) {
     for atom in ilst {
-        if let AtomIdent::Freeform { mean, name } = atom.ident() {
-            let key = normalize_tag_name(&format!("----:{mean}:{name}"));
-            let mut extracted = Vec::new();
-            for data in atom.data() {
-                match data {
-                    AtomData::UTF8(text) | AtomData::UTF16(text) => {
-                        extracted.extend(split_multi_value(text));
-                    }
-                    _ => {}
+        let key = match atom.ident() {
+            AtomIdent::Freeform { mean, name } => {
+                normalize_tag_name(&format!("----:{mean}:{name}"))
+            }
+            AtomIdent::Fourcc(fourcc) => {
+                let Some(decoded) = decode_mp4_fourcc(fourcc) else {
+                    continue;
+                };
+                normalize_tag_name(&decoded)
+            }
+        };
+
+        let mut extracted = Vec::new();
+        for data in atom.data() {
+            match data {
+                AtomData::UTF8(text) | AtomData::UTF16(text) => {
+                    extracted.extend(split_multi_value(text));
                 }
+                _ => {}
             }
-            if !extracted.is_empty() {
-                raw_tags.entry(key).or_default().extend(extracted);
-            }
+        }
+        if !extracted.is_empty() {
+            raw_tags.entry(key).or_default().extend(extracted);
         }
     }
 }
@@ -3007,12 +3278,6 @@ fn normalize_raw_tag_values(raw_tags: &mut BTreeMap<String, Vec<String>>) {
     for values in raw_tags.values_mut() {
         *values = dedupe_preserve_order(std::mem::take(values));
     }
-}
-
-fn supplemental_parse_options() -> ParseOptions {
-    ParseOptions::new()
-        .read_properties(false)
-        .read_cover_art(false)
 }
 
 fn resolve_item_key_name(key: ItemKey, tag_type: TagType) -> String {
@@ -3472,14 +3737,6 @@ fn catalog_rule_matches_composer(
 
 #[cfg(test)]
 fn find_album_art(track_path: &Path, cache_root: &Path) -> Option<PathBuf> {
-    find_album_art_with_options(track_path, cache_root, false)
-}
-
-fn find_album_art_with_options(
-    track_path: &Path,
-    cache_root: &Path,
-    force_refresh_art: bool,
-) -> Option<PathBuf> {
     match track_path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -3487,17 +3744,29 @@ fn find_album_art_with_options(
         .as_deref()
     {
         Some("flac") => {
-            if let Some(embedded_art) =
-                extract_embedded_flac_art(track_path, cache_root, force_refresh_art)
-            {
-                return Some(embedded_art);
+            if let Ok(file) = StdFile::open(track_path) {
+                let mut reader = BufReader::new(file);
+                if let Ok(flac) = FlacFile::read_from(&mut reader, cover_art_parse_options()) {
+                    if let Some(picture) = choose_embedded_cover(flac.pictures()) {
+                        if let Some(embedded_art) = cache_embedded_picture(cache_root, picture) {
+                            return Some(embedded_art);
+                        }
+                    }
+                }
             }
         }
         Some("m4a") | Some("mp4") => {
-            if let Some(embedded_art) =
-                extract_embedded_mp4_art(track_path, cache_root, force_refresh_art)
-            {
-                return Some(embedded_art);
+            if let Ok(file) = StdFile::open(track_path) {
+                let mut reader = BufReader::new(file);
+                if let Ok(mp4) = Mp4File::read_from(&mut reader, cover_art_parse_options()) {
+                    if let Some(ilst) = mp4.ilst() {
+                        if let Some(embedded_art) =
+                            cache_first_mp4_picture_content_hashed(cache_root, ilst)
+                        {
+                            return Some(embedded_art);
+                        }
+                    }
+                }
             }
         }
         _ => {}
@@ -3506,67 +3775,59 @@ fn find_album_art_with_options(
     find_sidecar_album_art(track_path)
 }
 
-fn extract_embedded_flac_art(
-    track_path: &Path,
-    cache_root: &Path,
-    force_refresh_art: bool,
-) -> Option<PathBuf> {
-    let mut file = StdFile::open(track_path).ok()?;
-    let flac = FlacFile::read_from(&mut file, cover_art_parse_options()).ok()?;
-    let picture = choose_embedded_cover(flac.pictures())?;
-    cache_embedded_picture_with_options(track_path, cache_root, picture, force_refresh_art)
-}
-
-fn extract_embedded_mp4_art(
-    track_path: &Path,
-    cache_root: &Path,
-    force_refresh_art: bool,
-) -> Option<PathBuf> {
-    let mut file = StdFile::open(track_path).ok()?;
-    let mp4 = Mp4File::read_from(&mut file, cover_art_parse_options()).ok()?;
-    let ilst = mp4.ilst()?;
-    cache_first_mp4_picture_with_options(track_path, cache_root, ilst, force_refresh_art)
-}
-
 #[cfg(test)]
-fn cache_first_mp4_picture(track_path: &Path, cache_root: &Path, ilst: &Ilst) -> Option<PathBuf> {
-    cache_first_mp4_picture_with_options(track_path, cache_root, ilst, false)
+fn cache_first_mp4_picture(_track_path: &Path, cache_root: &Path, ilst: &Ilst) -> Option<PathBuf> {
+    cache_first_mp4_picture_content_hashed(cache_root, ilst)
 }
 
-fn cache_first_mp4_picture_with_options(
-    track_path: &Path,
-    cache_root: &Path,
-    ilst: &Ilst,
-    force_refresh_art: bool,
-) -> Option<PathBuf> {
+fn cache_first_mp4_picture_content_hashed(cache_root: &Path, ilst: &Ilst) -> Option<PathBuf> {
     let mut pictures = ilst.pictures()?;
     let picture = pictures.find(|picture| !picture.data().is_empty())?;
-    cache_embedded_picture_with_options(track_path, cache_root, picture, force_refresh_art)
+    cache_embedded_picture(cache_root, picture)
 }
 
-fn cache_embedded_picture_with_options(
-    track_path: &Path,
-    cache_root: &Path,
-    picture: &Picture,
-    force_refresh_art: bool,
-) -> Option<PathBuf> {
+fn cache_embedded_picture(cache_root: &Path, picture: &Picture) -> Option<PathBuf> {
     let image_bytes = picture.data();
     if image_bytes.is_empty() {
         return None;
     }
 
     let extension = picture_extension(picture, image_bytes)?;
-    let cache_path = embedded_cover_cache_path(track_path, cache_root, extension);
+    let cache_path = content_hashed_cover_cache_path(image_bytes, cache_root, extension);
+    let expected_len = image_bytes.len() as u64;
 
-    if !force_refresh_art
-        && std::fs::metadata(&cache_path)
-            .ok()
-            .is_some_and(|metadata| metadata.len() > 0)
+    if std::fs::metadata(&cache_path)
+        .ok()
+        .is_some_and(|metadata| metadata.is_file() && metadata.len() == expected_len)
     {
         return Some(cache_path);
     }
 
     std::fs::create_dir_all(cache_root).ok()?;
+    let seq = ART_TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp.{}.{seq}",
+        cache_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cover"),
+        std::process::id()
+    );
+    let tmp_path = cache_root.join(tmp_name);
+    if std::fs::write(&tmp_path, image_bytes).is_ok() {
+        if std::fs::rename(&tmp_path, &cache_path).is_ok() {
+            return Some(cache_path);
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+        // Another worker thread may have finished writing the exact same content-hashed image.
+        if std::fs::metadata(&cache_path)
+            .ok()
+            .is_some_and(|metadata| metadata.is_file() && metadata.len() == expected_len)
+        {
+            return Some(cache_path);
+        }
+    }
+
     std::fs::write(&cache_path, image_bytes).ok()?;
     Some(cache_path)
 }
@@ -3624,11 +3885,20 @@ fn guess_image_extension(image_bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn embedded_cover_cache_path(track_path: &Path, cache_root: &Path, extension: &str) -> PathBuf {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    track_path.hash(&mut hasher);
-    let cache_key = hasher.finish();
-    cache_root.join(format!("embedded-{cache_key:016x}.{extension}"))
+fn content_hashed_cover_cache_path(
+    image_bytes: &[u8],
+    cache_root: &Path,
+    extension: &str,
+) -> PathBuf {
+    let digest = Sha256::digest(image_bytes);
+    let mut hex_prefix = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        use std::fmt::Write as _;
+        let _ = write!(hex_prefix, "{byte:02x}");
+    }
+    cache_root.join(format!(
+        "{CONTENT_HASHED_ART_PREFIX}{hex_prefix}.{extension}"
+    ))
 }
 
 fn find_sidecar_album_art(track_path: &Path) -> Option<PathBuf> {
@@ -3686,6 +3956,7 @@ fn sidecar_art_is_usable(path: &Path) -> bool {
         .is_some_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
+#[cfg(test)]
 fn cover_art_parse_options() -> ParseOptions {
     ParseOptions::new()
         .read_properties(false)
@@ -4039,6 +4310,28 @@ mod tests {
             },
             AtomData::UTF8("Bach Collegium Japan".into()),
         ));
+        ilst.insert(Atom::new(
+            AtomIdent::Fourcc(*b"\xa9con"),
+            AtomData::UTF8("Masaaki Suzuki".into()),
+        ));
+        ilst.insert(Atom::new(
+            AtomIdent::Freeform {
+                mean: Cow::Borrowed("com.apple.iTunes"),
+                name: Cow::Borrowed("GENRE"),
+            },
+            AtomData::UTF8("Classical".into()),
+        ));
+        ilst.insert(Atom::new(
+            AtomIdent::Freeform {
+                mean: Cow::Borrowed("com.apple.iTunes"),
+                name: Cow::Borrowed("GENRE"),
+            },
+            AtomData::UTF8("Vocal".into()),
+        ));
+        ilst.insert(Atom::new(
+            AtomIdent::Fourcc(*b"isrc"),
+            AtomData::UTF8("SEAEN0451010".into()),
+        ));
 
         let mut raw_tags = BTreeMap::new();
         let generic_tag: Tag = ilst.clone().into();
@@ -4068,6 +4361,17 @@ mod tests {
             Some(&vec!["Bach Collegium Japan".into()]),
             "raw_tags were: {raw_tags:?}"
         );
+        assert_eq!(
+            mapped.get("conductor"),
+            Some(&vec!["Masaaki Suzuki".into()]),
+            "raw_tags were: {raw_tags:?}"
+        );
+        assert_eq!(
+            mapped.get("genre"),
+            Some(&vec!["Classical".into(), "Vocal".into()]),
+            "raw_tags were: {raw_tags:?}"
+        );
+        assert_eq!(raw_tags.get("ISRC"), Some(&vec!["SEAEN0451010".into()]));
         assert_eq!(mapped.get("year"), Some(&vec!["2005".into()]));
         assert_eq!(mapped.get("catalog"), Some(&vec!["BWV 51".into()]));
     }
@@ -4507,6 +4811,30 @@ mod tests {
     }
 
     #[test]
+    fn ilst_export_writes_and_clears_mp4_fourcc_conductor_atom() {
+        let mut tag = Ilst::new();
+        write_values_to_ilst_tag(&mut tag, "©CON", &["Masaaki Suzuki".into()]);
+
+        let con_atoms: Vec<_> = (&tag)
+            .into_iter()
+            .filter(|atom| matches!(atom.ident(), AtomIdent::Fourcc(fourcc) if fourcc == b"\xa9con"))
+            .collect();
+        assert_eq!(con_atoms.len(), 1);
+        assert_eq!(
+            con_atoms[0].data().collect::<Vec<_>>(),
+            vec![&AtomData::UTF8("Masaaki Suzuki".into())]
+        );
+
+        // Clearing removes the FourCC atom cleanly
+        write_values_to_ilst_tag(&mut tag, "©CON", &[]);
+        let remaining = (&tag)
+            .into_iter()
+            .filter(|atom| matches!(atom.ident(), AtomIdent::Fourcc(fourcc) if fourcc == b"\xa9con"))
+            .count();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
     fn id3v2_and_mp4_mappings_and_catalog_extraction_work_out_of_the_box() {
         let mappings = aria_domain::default_field_mappings();
         let rules = compile_catalog_rules(&default_catalog_rules());
@@ -4771,10 +5099,19 @@ mod tests {
             t2.mapped_fields.get("soloist"),
             Some(&vec!["Sviatoslav Richter".to_string()])
         );
+        let refreshed_art_path = PathBuf::from(
+            t1.album_art_path
+                .clone()
+                .expect("expected refreshed embedded art"),
+        );
+        assert_ne!(
+            refreshed_art_path, art_path,
+            "content-hashed artwork path should change when embedded art changes"
+        );
         assert_eq!(
-            std::fs::read(&art_path).unwrap(),
+            std::fs::read(&refreshed_art_path).unwrap(),
             updated_art,
-            "rescan should overwrite stale cached embedded artwork"
+            "rescan should cache updated embedded artwork"
         );
         assert!(
             refreshed
@@ -5367,6 +5704,7 @@ mod tests {
             track_b.mapped_fields.get("title"),
             Some(&vec!["Track B Disk".to_string()])
         );
+        service.flush_pending_index_exports().await;
         assert!(
             root_dir
                 .join(aria_domain::PORTABLE_INDEX_DIR)
@@ -5486,5 +5824,114 @@ mod tests {
         assert_eq!(super::probe_mp4_container_duration_ms(&path), Some(10_000));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn content_hashed_art_deduplicates_across_album_tracks_and_skips_unchanged_rewrites() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!("aria-content-hash-art-{unique}"));
+        let cache_root = temp_root.join("cache");
+        std::fs::create_dir_all(&temp_root).unwrap();
+
+        let shared_art = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x42, 0x43, 0xFF, 0xD9];
+        let mut paths = Vec::new();
+        for idx in 1..=4 {
+            let p = temp_root.join(format!("{idx:02}-movement.flac"));
+            write_minimal_flac(
+                &p,
+                &[
+                    ("ALBUM", "Bruckner: Symphonies"),
+                    ("TITLE", &format!("Movement {idx}")),
+                    ("COMPOSER", "Anton Bruckner"),
+                ],
+                Some(
+                    Picture::unchecked(shared_art.clone())
+                        .pic_type(PictureType::CoverFront)
+                        .mime_type(MimeType::Jpeg)
+                        .build(),
+                ),
+            );
+            paths.push(p);
+        }
+
+        let mappings = aria_domain::default_field_mappings();
+        let catalog_rules = compile_catalog_rules(&default_catalog_rules());
+        let initial_tracks: Vec<ScannedTrack> = paths
+            .iter()
+            .map(|p| scan_single_track(p, &mappings, &catalog_rules, &cache_root).unwrap())
+            .collect();
+
+        // All 4 tracks must share the exact same content-hashed cover file
+        let first_art = initial_tracks[0]
+            .album_art_path
+            .clone()
+            .expect("expected embedded art");
+        assert!(
+            Path::new(&first_art)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("cover-") && n.ends_with(".jpg")),
+            "expected content-hashed cover-*.jpg filename, got {first_art}"
+        );
+        for track in &initial_tracks[1..] {
+            assert_eq!(track.album_art_path.as_deref(), Some(first_art.as_str()));
+        }
+
+        let cached_files_count = std::fs::read_dir(&cache_root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .count();
+        assert_eq!(cached_files_count, 1, "album cover should be written only once");
+
+        let service = LibraryService::with_snapshot(LibrarySnapshot {
+            field_mappings: mappings,
+            catalog_rules: default_catalog_rules(),
+            tracks: initial_tracks,
+            ..Default::default()
+        });
+
+        // Update only tags (same cover bytes) and rescan all 4 tracks in parallel
+        for (idx, p) in paths.iter().enumerate() {
+            write_minimal_flac(
+                p,
+                &[
+                    ("ALBUM", "Bruckner: Symphonies Nos. 1 - 9"),
+                    ("TITLE", &format!("Movement {} (Revised)", idx + 1)),
+                    ("COMPOSER", "Anton Bruckner"),
+                ],
+                Some(
+                    Picture::unchecked(shared_art.clone())
+                        .pic_type(PictureType::CoverFront)
+                        .mime_type(MimeType::Jpeg)
+                        .build(),
+                ),
+            );
+        }
+
+        let delta = service
+            .rescan_tracks_with_cache_root(
+                paths
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+                cache_root.clone(),
+            )
+            .await
+            .expect("parallel rescan should succeed");
+
+        assert_eq!(delta.tracks.len(), 4);
+        for (idx, track) in delta.tracks.iter().enumerate() {
+            assert_eq!(track.path, paths[idx].to_string_lossy());
+            assert_eq!(
+                track.mapped_fields.get("album"),
+                Some(&vec!["Bruckner: Symphonies Nos. 1 - 9".to_string()])
+            );
+            assert_eq!(track.album_art_path.as_deref(), Some(first_art.as_str()));
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

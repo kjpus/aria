@@ -3,9 +3,9 @@ use std::{collections::HashMap, fs, path::{Path, PathBuf}};
 use aria_domain::{
     canonical_field_mapping_format, default_catalog_rules, default_field_mappings,
     AudioPropertiesSnapshot, CatalogRule, ContextNotesResponse, LibraryFieldMapping, LibraryRoot,
-    LibraryRootMode, LibrarySnapshot, PlaybackSessionSnapshot, PlaylistSnapshot,
-    RemoteBackendType, RemoteSyncedItem, RemoteTarget, ScannedTrack, SettingsSnapshot,
-    TagInventoryEntry,
+    LibraryRootMode, LibrarySnapshot, LibraryTracksDelta, PlaybackSessionSnapshot,
+    PlaylistSnapshot, RemoteBackendType, RemoteSyncedItem, RemoteTarget, ScannedTrack,
+    SettingsSnapshot, TagInventoryEntry,
 };
 use rusqlite::{params, Connection, OpenFlags};
 use serde::de::DeserializeOwned;
@@ -283,6 +283,62 @@ impl AppDatabase {
         Ok(())
     }
 
+    /// Incrementally upserts only the updated tracks and refreshes `tag_inventory`
+    /// inside a single transaction, avoiding a full-table delete/re-insert on
+    /// targeted album rescans.
+    pub fn save_library_tracks_delta(
+        &self,
+        delta: &LibraryTracksDelta,
+    ) -> Result<(), StorageError> {
+        if delta.tracks.is_empty() {
+            return Ok(());
+        }
+
+        let mut connection = self.connect()?;
+        let tx = connection.transaction()?;
+
+        {
+            let mut statement = tx.prepare(
+                "insert or replace into scanned_tracks (
+                   id, path, file_name, album_art_path, file_size_bytes, modified_unix_secs, audio_json, raw_tags_json, mapped_fields_json
+                 ) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for track in &delta.tracks {
+                statement.execute(params![
+                    track.id,
+                    track.path,
+                    track.file_name,
+                    track.album_art_path.as_deref(),
+                    track
+                        .file_size_bytes
+                        .map(|size| i64::try_from(size).unwrap_or(i64::MAX)),
+                    track.modified_unix_secs,
+                    serde_json::to_string(&track.audio)?,
+                    serde_json::to_string(&track.raw_tags)?,
+                    serde_json::to_string(&track.mapped_fields)?
+                ])?;
+            }
+        }
+
+        tx.execute("delete from tag_inventory", [])?;
+        {
+            let mut statement = tx.prepare(
+                "insert into tag_inventory (tag, occurrences, example_values_json)
+                 values (?1, ?2, ?3)",
+            )?;
+            for entry in &delta.tag_inventory {
+                statement.execute(params![
+                    entry.tag,
+                    i64::try_from(entry.occurrences).unwrap_or(i64::MAX),
+                    serde_json::to_string(&entry.example_values)?
+                ])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
     fn migrate(&self) -> Result<(), StorageError> {
         let connection = self.connect()?;
         // Enable WAL mode once at initialization so concurrent readers (e.g. context cache
@@ -294,6 +350,40 @@ impl AppDatabase {
         self.ensure_field_mapping_format_column(&connection)?;
         self.ensure_library_roots_portable_index_columns(&connection)?;
         self.ensure_scanned_tracks_stat_columns(&connection)?;
+        self.ensure_mp4_fourcc_rescan_scheduled(&connection)?;
+        Ok(())
+    }
+
+    /// One-time migration: previous versions of Aria did not extract non-mapped MP4 FourCC
+    /// text atoms (such as `©con` conductor written by Mp3tag). Invalidate cached file mtime
+    /// on already-scanned local `.m4a`/`.mp4` tracks once so the next incremental scan
+    /// re-reads only MP4 files without requiring a full library rescan.
+    fn ensure_mp4_fourcc_rescan_scheduled(
+        &self,
+        connection: &Connection,
+    ) -> Result<(), StorageError> {
+        const MIGRATION_KEY: &str = "migration_mp4_fourcc_rescan_v1";
+        let already_applied: i64 = connection.query_row(
+            "select count(*) from app_settings where setting_key = ?1",
+            params![MIGRATION_KEY],
+            |row| row.get(0),
+        )?;
+        if already_applied > 0 {
+            return Ok(());
+        }
+
+        connection.execute(
+            "update scanned_tracks
+                set file_size_bytes = coalesce(file_size_bytes, 0),
+                    modified_unix_secs = 0
+              where path not like 'remote://%'
+                and (lower(path) like '%.m4a' or lower(path) like '%.mp4')",
+            [],
+        )?;
+        connection.execute(
+            "insert or replace into app_settings (setting_key, value_json) values (?1, 'true')",
+            params![MIGRATION_KEY],
+        )?;
         Ok(())
     }
 
@@ -1161,6 +1251,8 @@ fn upgrade_loaded_field_mappings(mappings: Vec<LibraryFieldMapping>) -> Vec<Libr
                         .is_some_and(|legacy| mapping.label == legacy.label
                             && mapping.tag_priorities == legacy.tag_priorities)
                         || is_historical_mp4_composer_default(&format, &mapping)
+                        || is_historical_mp4_genre_default(&format, &mapping)
+                        || is_historical_mp4_conductor_default(&format, &mapping)
                         || is_historical_ensemble_default(&format, &mapping)
                         || is_historical_mp4_soloist_default(&format, &mapping)
                         || is_historical_mp4_disc_or_track_default(&format, &mapping) =>
@@ -1190,6 +1282,34 @@ fn is_historical_mp4_composer_default(format: &str, mapping: &LibraryFieldMappin
                 &mapping.tag_priorities,
                 PRE_WRT_WITH_FREEFORM_MP4_COMPOSER_TAGS,
             ))
+}
+
+fn is_historical_mp4_genre_default(format: &str, mapping: &LibraryFieldMapping) -> bool {
+    const HISTORICAL_MP4_GENRE_PROFILES: &[&[&str]] = &[
+        &["©GEN", "GNRE", "GENRE"],
+        &["GENRE"],
+    ];
+
+    format == "MP4"
+        && mapping.key == "genre"
+        && mapping.label == "Genre"
+        && HISTORICAL_MP4_GENRE_PROFILES
+            .iter()
+            .any(|expected| matches_historical_tag_priorities(&mapping.tag_priorities, expected))
+}
+
+fn is_historical_mp4_conductor_default(format: &str, mapping: &LibraryFieldMapping) -> bool {
+    const HISTORICAL_MP4_CONDUCTOR_PROFILES: &[&[&str]] = &[
+        &["----:com.apple.iTunes:CONDUCTOR", "CONDUCTOR"],
+        &["CONDUCTOR"],
+    ];
+
+    format == "MP4"
+        && mapping.key == "conductor"
+        && mapping.label == "Conductor"
+        && HISTORICAL_MP4_CONDUCTOR_PROFILES
+            .iter()
+            .any(|expected| matches_historical_tag_priorities(&mapping.tag_priorities, expected))
 }
 
 fn is_historical_ensemble_default(_format: &str, mapping: &LibraryFieldMapping) -> bool {
@@ -1810,6 +1930,149 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_historical_mp4_genre_and_conductor_defaults_without_clobbering_custom() {
+        let mut stored_defaults = default_field_mappings();
+        for mapping in &mut stored_defaults {
+            if mapping.format == "MP4" {
+                match mapping.key.as_str() {
+                    "genre" => {
+                        mapping.tag_priorities =
+                            vec!["©GEN".into(), "GNRE".into(), "GENRE".into()];
+                    }
+                    "conductor" => {
+                        mapping.tag_priorities = vec![
+                            "----:com.apple.iTunes:CONDUCTOR".into(),
+                            "CONDUCTOR".into(),
+                        ];
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let upgraded = upgrade_loaded_field_mappings(stored_defaults);
+        let genre = upgraded
+            .iter()
+            .find(|m| m.format == "MP4" && m.key == "genre")
+            .expect("MP4 genre");
+        let conductor = upgraded
+            .iter()
+            .find(|m| m.format == "MP4" && m.key == "conductor")
+            .expect("MP4 conductor");
+
+        assert!(genre
+            .tag_priorities
+            .iter()
+            .any(|t| t == "----:com.apple.iTunes:GENRE"));
+        assert!(conductor.tag_priorities.iter().any(|t| t == "©CON"));
+
+        // Custom MP4 conductor priorities must not be overwritten.
+        let mut custom = default_field_mappings();
+        let custom_cond = custom
+            .iter_mut()
+            .find(|m| m.format == "MP4" && m.key == "conductor")
+            .unwrap();
+        custom_cond.tag_priorities = vec!["MY_CUSTOM_CONDUCTOR".into()];
+        let kept = upgrade_loaded_field_mappings(custom);
+        assert_eq!(
+            kept.iter()
+                .find(|m| m.format == "MP4" && m.key == "conductor")
+                .unwrap()
+                .tag_priorities,
+            vec!["MY_CUSTOM_CONDUCTOR"]
+        );
+    }
+
+    #[test]
+    fn schedules_one_time_mp4_fourcc_rescan_only_for_local_mp4_tracks() {
+        let test_root = std::env::temp_dir().join(format!(
+            "aria-storage-mp4-rescan-migration-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&test_root).expect("create test dir");
+        let db_path = test_root.join("aria.sqlite3");
+
+        // Pre-populate a legacy DB without the migration marker.
+        {
+            let conn = Connection::open(&db_path).expect("open raw db");
+            conn.execute_batch(include_str!("../migrations/0001_initial.sql"))
+                .expect("init schema");
+            conn.execute(
+                "alter table scanned_tracks add column file_size_bytes integer",
+                [],
+            )
+            .expect("add file_size_bytes");
+            conn.execute(
+                "alter table scanned_tracks add column modified_unix_secs integer",
+                [],
+            )
+            .expect("add modified_unix_secs");
+            conn.execute(
+                "insert into scanned_tracks
+                    (id, path, file_name, album_art_path, file_size_bytes, modified_unix_secs, audio_json, raw_tags_json, mapped_fields_json)
+                 values
+                    ('local-m4a', 'C:\\Music\\track.m4a', 'track.m4a', null, 50000, 1700000000, '{\"format\":\"M4A\",\"durationMs\":1000}', '{}', '{}'),
+                    ('local-flac', 'C:\\Music\\track.flac', 'track.flac', null, 60000, 1700000000, '{\"format\":\"FLAC\",\"durationMs\":1000}', '{}', '{}'),
+                    ('remote-m4a', 'remote://target1/track.m4a', 'track.m4a', null, 50000, 1700000000, '{\"format\":\"M4A\",\"durationMs\":1000}', '{}', '{}')",
+                [],
+            )
+            .expect("insert legacy tracks");
+        }
+
+        let db = AppDatabase::at(&db_path).expect("migrate db");
+        let state = db.load_state().expect("load state");
+        let local_m4a = state
+            .library
+            .tracks
+            .iter()
+            .find(|t| t.id == "local-m4a")
+            .expect("local m4a");
+        let local_flac = state
+            .library
+            .tracks
+            .iter()
+            .find(|t| t.id == "local-flac")
+            .expect("local flac");
+        let remote_m4a = state
+            .library
+            .tracks
+            .iter()
+            .find(|t| t.id == "remote-m4a")
+            .expect("remote m4a");
+
+        assert_eq!(local_m4a.file_size_bytes, Some(50000));
+        assert_eq!(local_m4a.modified_unix_secs, Some(0));
+        assert_eq!(local_flac.modified_unix_secs, Some(1_700_000_000));
+        assert_eq!(remote_m4a.modified_unix_secs, Some(1_700_000_000));
+
+        // After updating the track's stat, re-opening the DB must NOT reset it again.
+        let mut updated_lib = state.library;
+        updated_lib
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == "local-m4a")
+            .unwrap()
+            .modified_unix_secs = Some(1_700_000_123);
+        db.save_library_snapshot(&updated_lib)
+            .expect("save updated library");
+
+        let db2 = AppDatabase::at(&db_path).expect("reopen db");
+        let state2 = db2.load_state().expect("reload state");
+        let local_m4a_after = state2
+            .library
+            .tracks
+            .iter()
+            .find(|t| t.id == "local-m4a")
+            .expect("local m4a after");
+        assert_eq!(local_m4a_after.modified_unix_secs, Some(1_700_000_123));
+
+        let _ = std::fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
     fn persists_remote_targets_and_synced_items() {
         let test_root = std::env::temp_dir().join(format!(
             "aria-storage-remote-test-{}",
@@ -2227,6 +2490,116 @@ mod tests {
         let loaded = database.load_state().expect("legacy state should load");
         assert!((loaded.settings.playback.volume - 0.35).abs() < f32::EPSILON);
         assert!(loaded.settings.playback.device_volumes.is_empty());
+
+        let _ = fs::remove_dir_all(&test_root);
+    }
+
+    #[test]
+    fn save_library_tracks_delta_updates_only_target_tracks_and_inventory() {
+        let test_root = std::env::temp_dir().join(format!(
+            "aria-tracks-delta-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = test_root.join("aria.sqlite");
+        let database = AppDatabase::at(db_path).expect("database should open");
+
+        let track_a = aria_domain::ScannedTrack {
+            id: "A".into(),
+            path: r"D:\Music\A.flac".into(),
+            file_name: "A.flac".into(),
+            album_art_path: None,
+            file_size_bytes: Some(1000),
+            modified_unix_secs: Some(100),
+            audio: aria_domain::AudioPropertiesSnapshot {
+                format: "FLAC".into(),
+                duration_ms: 100_000,
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+            },
+            raw_tags: std::collections::BTreeMap::from([("TITLE".into(), vec!["Old A".into()])]),
+            mapped_fields: std::collections::BTreeMap::from([(
+                "title".into(),
+                vec!["Old A".into()],
+            )]),
+        };
+        let track_b = aria_domain::ScannedTrack {
+            id: "B".into(),
+            path: r"D:\Music\B.flac".into(),
+            file_name: "B.flac".into(),
+            album_art_path: None,
+            file_size_bytes: Some(2000),
+            modified_unix_secs: Some(200),
+            audio: aria_domain::AudioPropertiesSnapshot {
+                format: "FLAC".into(),
+                duration_ms: 200_000,
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+            },
+            raw_tags: std::collections::BTreeMap::from([("TITLE".into(), vec!["Keep B".into()])]),
+            mapped_fields: std::collections::BTreeMap::from([(
+                "title".into(),
+                vec!["Keep B".into()],
+            )]),
+        };
+
+        let snapshot = LibrarySnapshot {
+            indexed_files: 2,
+            tracks: vec![track_a.clone(), track_b.clone()],
+            ..Default::default()
+        };
+        database
+            .save_library_snapshot(&snapshot)
+            .expect("save initial snapshot");
+
+        let mut updated_a = track_a;
+        updated_a
+            .raw_tags
+            .insert("TITLE".into(), vec!["New A".into()]);
+        updated_a
+            .mapped_fields
+            .insert("title".into(), vec!["New A".into()]);
+
+        let delta = aria_domain::LibraryTracksDelta {
+            tracks: vec![updated_a],
+            tag_inventory: vec![aria_domain::TagInventoryEntry {
+                tag: "TITLE".into(),
+                occurrences: 2,
+                example_values: vec!["New A".into(), "Keep B".into()],
+            }],
+        };
+        database
+            .save_library_tracks_delta(&delta)
+            .expect("save delta");
+
+        let reloaded = database.load_state().expect("reload state");
+        assert_eq!(reloaded.library.tracks.len(), 2);
+        let loaded_a = reloaded
+            .library
+            .tracks
+            .iter()
+            .find(|t| t.id == "A")
+            .unwrap();
+        let loaded_b = reloaded
+            .library
+            .tracks
+            .iter()
+            .find(|t| t.id == "B")
+            .unwrap();
+        assert_eq!(
+            loaded_a.mapped_fields.get("title"),
+            Some(&vec!["New A".to_string()])
+        );
+        assert_eq!(
+            loaded_b.mapped_fields.get("title"),
+            Some(&vec!["Keep B".to_string()])
+        );
+        assert_eq!(reloaded.library.tag_inventory.len(), 1);
+        assert_eq!(reloaded.library.tag_inventory[0].occurrences, 2);
 
         let _ = fs::remove_dir_all(&test_root);
     }
