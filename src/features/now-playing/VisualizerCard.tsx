@@ -7,7 +7,7 @@ import {
   findActiveTonalitySegment,
   tonalityCategoryClass,
 } from './TonalityAnalysisCard';
-import { VisualizerCanvas, isVisualizerStubMode } from './VisualizerCanvas';
+import { VisualizerCanvas } from './VisualizerCanvas';
 import type {
   PlaybackSnapshot,
   TonalityAnalysisMode,
@@ -18,14 +18,13 @@ import type {
 type VisualizerModeOption = {
   id: VisualizerMode;
   label: string;
-  stub?: boolean;
 };
 
 const VISUALIZER_MODES: readonly VisualizerModeOption[] = [
   { id: 'spectrum', label: 'Spectrum' },
   { id: 'spectrogram', label: 'Spectrogram' },
-  { id: 'soundstage', label: 'Soundstage', stub: true },
-  { id: 'halo', label: 'Halo', stub: true },
+  { id: 'soundstage', label: 'Soundstage' },
+  { id: 'halo', label: 'Halo' },
 ];
 
 type VisualizerCardProps = {
@@ -74,7 +73,7 @@ export function VisualizerCard({
   const [isMotionPaused, setIsMotionPaused] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const isPlaying = playback.status === 'playing';
-  const isStub = isVisualizerStubMode(mode);
+  const activeTonality = tonalityMode !== 'none' ? tonality : null;
 
   // Sync native <dialog> top-layer modal open/close cleanly (Modern Web Guidance)
   useEffect(() => {
@@ -102,7 +101,7 @@ export function VisualizerCard({
         return (
           <button
             aria-selected={isActive}
-            className={`visualizer-mode-tab${isActive ? ' visualizer-mode-tab--active' : ''}${option.stub ? ' visualizer-mode-tab--stub' : ''}`}
+            className={`visualizer-mode-tab${isActive ? ' visualizer-mode-tab--active' : ''}`}
             key={option.id}
             onClick={(event) => {
               event.stopPropagation();
@@ -112,11 +111,10 @@ export function VisualizerCard({
               }
             }}
             role="tab"
-            title={option.stub ? `${option.label} (Coming soon)` : option.label}
+            title={option.label}
             type="button"
           >
             <span>{option.label}</span>
-            {option.stub ? <span className="visualizer-mode-tab__soon">Soon</span> : null}
           </button>
         );
       })}
@@ -126,7 +124,7 @@ export function VisualizerCard({
   const cardActions = (
     <div className="visualizer-card__actions">
       {!collapsed ? modeTabs : null}
-      {!collapsed && !isStub ? (
+      {!collapsed ? (
         <button
           className="ghost-button visualizer-card__action-btn"
           onClick={() => setIsMotionPaused((prev) => !prev)}
@@ -162,6 +160,7 @@ export function VisualizerCard({
             isMotionPaused={isMotionPaused}
             isPlaying={isPlaying}
             mode={mode}
+            tonality={activeTonality}
             trackId={trackId}
             variant="card"
           />
@@ -212,15 +211,13 @@ export function VisualizerCard({
                   />
                 ) : null}
                 {modeTabs}
-                {!isStub ? (
-                  <button
-                    className="ghost-button visualizer-card__action-btn"
-                    onClick={() => setIsMotionPaused((prev) => !prev)}
-                    type="button"
-                  >
-                    {isMotionPaused ? 'Resume' : 'Pause'}
-                  </button>
-                ) : null}
+                <button
+                  className="ghost-button visualizer-card__action-btn"
+                  onClick={() => setIsMotionPaused((prev) => !prev)}
+                  type="button"
+                >
+                  {isMotionPaused ? 'Resume' : 'Pause'}
+                </button>
                 <button
                   autoFocus
                   className="ghost-button visualizer-theater__close-btn"
@@ -238,6 +235,7 @@ export function VisualizerCard({
                 isMotionPaused={isMotionPaused}
                 isPlaying={isPlaying}
                 mode={mode}
+                tonality={activeTonality}
                 trackId={trackId}
                 variant="theater"
               />

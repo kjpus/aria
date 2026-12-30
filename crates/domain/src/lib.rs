@@ -65,7 +65,8 @@ pub use tonality::{
     TonalitySnapshot,
 };
 pub use visualizer::{
-    TrackWaveformSnapshot, VisualizerFrame, TRACK_WAVEFORM_BUCKETS, VISUALIZER_PITCH_BINS,
+    TrackWaveformSnapshot, VisualizerFrame, TRACK_WAVEFORM_BUCKETS, VISUALIZER_CHROMA_BINS,
+    VISUALIZER_PITCH_BINS, VISUALIZER_SOUNDSTAGE_POINTS,
 };
 
 use serde::{Deserialize, Serialize};

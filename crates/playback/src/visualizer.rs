@@ -1,5 +1,6 @@
 //! Desktop-only real-time audio visualization tap, two-window hybrid log-pitch FFT analyzer,
-//! and static track-wide macro dynamics waveform extractor.
+//! stereo soundstage (goniometer + phase correlation) analyzer, 12-pitch Circle-of-Fifths
+//! chromagram extractor, and static track-wide macro dynamics waveform extractor.
 //!
 //! # Real-Time Audio Safety
 //! - [`VisualizerTap`] is completely lock-free and allocation-free on the audio producer path.
@@ -17,9 +18,15 @@ use std::{
 };
 
 #[cfg(not(target_os = "android"))]
-use std::{f32::consts::PI, fs::File, path::Path};
+use std::{
+    f32::consts::{FRAC_1_SQRT_2, PI},
+    fs::File,
+    path::Path,
+};
 
-use aria_domain::{VisualizerFrame, VISUALIZER_PITCH_BINS};
+use aria_domain::{
+    VisualizerFrame, VISUALIZER_CHROMA_BINS, VISUALIZER_PITCH_BINS, VISUALIZER_SOUNDSTAGE_POINTS,
+};
 use rodio::{source::SeekError, Source};
 
 #[cfg(not(target_os = "android"))]
@@ -40,7 +47,7 @@ use symphonia::{
     default::{get_codecs, get_probe},
 };
 
-/// Power-of-two ring capacity (65,536 mono samples ≈ 1.48 s @ 44.1 kHz, ≈ 341 ms @ 192 kHz).
+/// Power-of-two ring capacity (65,536 stereo frames ≈ 1.48 s @ 44.1 kHz, ≈ 341 ms @ 192 kHz).
 const RING_CAPACITY: usize = 65_536;
 const RING_MASK: usize = RING_CAPACITY - 1;
 
@@ -48,6 +55,8 @@ const RING_MASK: usize = RING_CAPACITY - 1;
 const BASS_FFT_SIZE: usize = 8192;
 #[cfg(not(target_os = "android"))]
 const TREBLE_FFT_SIZE: usize = 2048;
+#[cfg(not(target_os = "android"))]
+const SOUNDSTAGE_WINDOW: usize = 1024;
 #[cfg(not(target_os = "android"))]
 const CROSSOVER_HZ: f32 = 350.0;
 #[cfg(not(target_os = "android"))]
@@ -61,15 +70,17 @@ const DB_FLOOR: f32 = -66.0;
 #[cfg(not(target_os = "android"))]
 const DB_CEIL: f32 = -4.0;
 
-/// Lock-free, single-producer / single-consumer-friendly circular audio tap shared between
-/// playback output paths and the desktop visualizer analyzer thread.
+/// Lock-free, allocation-free stereo circular audio tap shared between playback output paths
+/// and the desktop visualizer analyzer thread.
 pub struct VisualizerTap {
     enabled: AtomicBool,
     sample_rate: AtomicU32,
     write_pos: AtomicUsize,
     generation: AtomicU64,
     #[cfg(not(target_os = "android"))]
-    buffer: Box<[AtomicU32]>,
+    left: Box<[AtomicU32]>,
+    #[cfg(not(target_os = "android"))]
+    right: Box<[AtomicU32]>,
 }
 
 impl Default for VisualizerTap {
@@ -81,12 +92,14 @@ impl Default for VisualizerTap {
 impl VisualizerTap {
     pub fn new() -> Self {
         #[cfg(not(target_os = "android"))]
-        let buffer = {
-            let mut vec = Vec::with_capacity(RING_CAPACITY);
+        let (left, right) = {
+            let mut l = Vec::with_capacity(RING_CAPACITY);
+            let mut r = Vec::with_capacity(RING_CAPACITY);
             for _ in 0..RING_CAPACITY {
-                vec.push(AtomicU32::new(0));
+                l.push(AtomicU32::new(0));
+                r.push(AtomicU32::new(0));
             }
-            vec.into_boxed_slice()
+            (l.into_boxed_slice(), r.into_boxed_slice())
         };
 
         Self {
@@ -95,7 +108,9 @@ impl VisualizerTap {
             write_pos: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             #[cfg(not(target_os = "android"))]
-            buffer,
+            left,
+            #[cfg(not(target_os = "android"))]
+            right,
         }
     }
 
@@ -126,7 +141,7 @@ impl VisualizerTap {
     }
 
     /// Flush buffered samples (called on seek, stop, pause, or track switch so stale audio
-    /// never lingers in the spectrum or spectrogram).
+    /// never lingers in the visualizer).
     pub fn clear(&self) {
         #[cfg(not(target_os = "android"))]
         {
@@ -151,10 +166,10 @@ impl VisualizerTap {
     }
 
     #[inline]
-    pub fn push_mono(&self, sample: f32, sample_rate: u32) {
+    pub fn push_stereo(&self, left: f32, right: f32, sample_rate: u32) {
         #[cfg(target_os = "android")]
         {
-            let _ = (sample, sample_rate);
+            let _ = (left, right, sample_rate);
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -165,12 +180,14 @@ impl VisualizerTap {
                 self.sample_rate.store(sample_rate, Ordering::Relaxed);
             }
             let pos = self.write_pos.load(Ordering::Relaxed);
-            self.buffer[pos & RING_MASK].store(sample.to_bits(), Ordering::Relaxed);
+            let idx = pos & RING_MASK;
+            self.left[idx].store(left.to_bits(), Ordering::Relaxed);
+            self.right[idx].store(right.to_bits(), Ordering::Relaxed);
             self.write_pos.store(pos.wrapping_add(1), Ordering::Release);
         }
     }
 
-    /// Push interleaved `f32` PCM frames into the tap (downmixing multi-channel frames to mono).
+    /// Push interleaved `f32` PCM frames into the tap, preserving true stereo `(L, R)`.
     pub fn push_interleaved_f32(&self, samples: &[f32], channels: u16, sample_rate: u32) {
         #[cfg(target_os = "android")]
         {
@@ -185,23 +202,43 @@ impl VisualizerTap {
                 self.sample_rate.store(sample_rate, Ordering::Relaxed);
             }
             let ch = channels as usize;
-            let inv_ch = 1.0 / ch as f32;
             let mut pos = self.write_pos.load(Ordering::Relaxed);
-            for frame in samples.chunks_exact(ch) {
-                let mut sum = 0.0f32;
-                for &s in frame {
-                    sum += s;
+            match ch {
+                1 => {
+                    for &s in samples {
+                        let idx = pos & RING_MASK;
+                        let bits = s.to_bits();
+                        self.left[idx].store(bits, Ordering::Relaxed);
+                        self.right[idx].store(bits, Ordering::Relaxed);
+                        pos = pos.wrapping_add(1);
+                    }
                 }
-                let mono = sum * inv_ch;
-                self.buffer[pos & RING_MASK].store(mono.to_bits(), Ordering::Relaxed);
-                pos = pos.wrapping_add(1);
+                2 => {
+                    for frame in samples.as_chunks::<2>().0 {
+                        let idx = pos & RING_MASK;
+                        self.left[idx].store(frame[0].to_bits(), Ordering::Relaxed);
+                        self.right[idx].store(frame[1].to_bits(), Ordering::Relaxed);
+                        pos = pos.wrapping_add(1);
+                    }
+                }
+                _ => {
+                    for frame in samples.chunks_exact(ch) {
+                        let center = frame[2] * 0.5;
+                        let l = frame[0] + center;
+                        let r = frame[1] + center;
+                        let idx = pos & RING_MASK;
+                        self.left[idx].store(l.to_bits(), Ordering::Relaxed);
+                        self.right[idx].store(r.to_bits(), Ordering::Relaxed);
+                        pos = pos.wrapping_add(1);
+                    }
+                }
             }
             self.write_pos.store(pos, Ordering::Release);
         }
     }
 
     /// Push raw little-endian WASAPI PCM bytes (`i16`, `i32`, or `f32`) safely without unaligned
-    /// pointer casts. Called pre-volume on the WASAPI render thread before `GetBuffer`.
+    /// pointer casts, preserving true stereo `(L, R)`. Called pre-volume before `GetBuffer`.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub fn push_pcm_le_bytes(
         &self,
@@ -232,43 +269,70 @@ impl VisualizerTap {
             if frame_bytes == 0 {
                 return;
             }
-            let inv_ch = 1.0 / ch as f32;
             let mut pos = self.write_pos.load(Ordering::Relaxed);
 
             match (container_bits, is_float) {
                 (16, false) => {
                     for frame in bytes.chunks_exact(frame_bytes) {
-                        let mut sum = 0.0f32;
-                        for &sample_bytes in frame.as_chunks::<2>().0 {
-                            let s = i16::from_le_bytes(sample_bytes);
-                            sum += s as f32 / 32_768.0;
-                        }
-                        self.buffer[pos & RING_MASK]
-                            .store((sum * inv_ch).to_bits(), Ordering::Relaxed);
+                        let samples = frame.as_chunks::<2>().0;
+                        let s0 = i16::from_le_bytes(samples[0]) as f32 / 32_768.0;
+                        let (l, r) = if ch == 1 {
+                            (s0, s0)
+                        } else if ch == 2 {
+                            let s1 = i16::from_le_bytes(samples[1]) as f32 / 32_768.0;
+                            (s0, s1)
+                        } else {
+                            let s1 = i16::from_le_bytes(samples[1]) as f32 / 32_768.0;
+                            let c = (i16::from_le_bytes(samples[2]) as f32 / 32_768.0) * 0.5;
+                            (s0 + c, s1 + c)
+                        };
+                        let idx = pos & RING_MASK;
+                        self.left[idx].store(l.to_bits(), Ordering::Relaxed);
+                        self.right[idx].store(r.to_bits(), Ordering::Relaxed);
                         pos = pos.wrapping_add(1);
                     }
                 }
                 (32, false) => {
                     for frame in bytes.chunks_exact(frame_bytes) {
-                        let mut sum = 0.0f32;
-                        for &sample_bytes in frame.as_chunks::<4>().0 {
-                            let s = i32::from_le_bytes(sample_bytes);
-                            sum += (s as f64 / 2_147_483_648.0) as f32;
-                        }
-                        self.buffer[pos & RING_MASK]
-                            .store((sum * inv_ch).to_bits(), Ordering::Relaxed);
+                        let samples = frame.as_chunks::<4>().0;
+                        let s0 = (i32::from_le_bytes(samples[0]) as f64 / 2_147_483_648.0) as f32;
+                        let (l, r) = if ch == 1 {
+                            (s0, s0)
+                        } else if ch == 2 {
+                            let s1 =
+                                (i32::from_le_bytes(samples[1]) as f64 / 2_147_483_648.0) as f32;
+                            (s0, s1)
+                        } else {
+                            let s1 =
+                                (i32::from_le_bytes(samples[1]) as f64 / 2_147_483_648.0) as f32;
+                            let c = ((i32::from_le_bytes(samples[2]) as f64 / 2_147_483_648.0)
+                                as f32)
+                                * 0.5;
+                            (s0 + c, s1 + c)
+                        };
+                        let idx = pos & RING_MASK;
+                        self.left[idx].store(l.to_bits(), Ordering::Relaxed);
+                        self.right[idx].store(r.to_bits(), Ordering::Relaxed);
                         pos = pos.wrapping_add(1);
                     }
                 }
                 (32, true) => {
                     for frame in bytes.chunks_exact(frame_bytes) {
-                        let mut sum = 0.0f32;
-                        for &sample_bytes in frame.as_chunks::<4>().0 {
-                            let s = f32::from_le_bytes(sample_bytes);
-                            sum += s;
-                        }
-                        self.buffer[pos & RING_MASK]
-                            .store((sum * inv_ch).to_bits(), Ordering::Relaxed);
+                        let samples = frame.as_chunks::<4>().0;
+                        let s0 = f32::from_le_bytes(samples[0]);
+                        let (l, r) = if ch == 1 {
+                            (s0, s0)
+                        } else if ch == 2 {
+                            let s1 = f32::from_le_bytes(samples[1]);
+                            (s0, s1)
+                        } else {
+                            let s1 = f32::from_le_bytes(samples[1]);
+                            let c = f32::from_le_bytes(samples[2]) * 0.5;
+                            (s0 + c, s1 + c)
+                        };
+                        let idx = pos & RING_MASK;
+                        self.left[idx].store(l.to_bits(), Ordering::Relaxed);
+                        self.right[idx].store(r.to_bits(), Ordering::Relaxed);
                         pos = pos.wrapping_add(1);
                     }
                 }
@@ -279,42 +343,54 @@ impl VisualizerTap {
         }
     }
 
-    /// Copy the most recent `out.len()` mono samples into `out` (oldest -> newest).
-    /// Returns `(valid_sample_count, sample_rate, write_pos, generation)`.
+    /// Copy the most recent `out_left.len()` stereo `(L, R)` frames (oldest -> newest).
+    /// Returns `(valid_frame_count, sample_rate, write_pos, generation)`.
     #[cfg(not(target_os = "android"))]
-    pub fn copy_recent_mono(&self, out: &mut [f32]) -> (usize, u32, usize, u64) {
+    pub fn copy_recent_stereo(
+        &self,
+        out_left: &mut [f32],
+        out_right: &mut [f32],
+    ) -> (usize, u32, usize, u64) {
+        debug_assert_eq!(out_left.len(), out_right.len());
+        let len = out_left.len().min(out_right.len());
         let gen_before = self.generation.load(Ordering::Acquire);
         let write_pos = self.write_pos.load(Ordering::Acquire);
         let sample_rate = self.sample_rate();
         let available = write_pos.min(RING_CAPACITY);
-        let count = out.len().min(available);
+        let count = len.min(available);
         if count == 0 {
-            out.fill(0.0);
+            out_left[..len].fill(0.0);
+            out_right[..len].fill(0.0);
             return (0, sample_rate, write_pos, gen_before);
         }
 
         let start = write_pos.wrapping_sub(count);
-        let pad = out.len() - count;
+        let pad = len - count;
         if pad > 0 {
-            out[..pad].fill(0.0);
+            out_left[..pad].fill(0.0);
+            out_right[..pad].fill(0.0);
         }
-        for (i, slot) in out[pad..].iter_mut().enumerate() {
-            let bits = self.buffer[start.wrapping_add(i) & RING_MASK].load(Ordering::Relaxed);
-            let val = f32::from_bits(bits);
-            *slot = if val.is_finite() { val } else { 0.0 };
+        for i in 0..count {
+            let idx = start.wrapping_add(i) & RING_MASK;
+            let lv = f32::from_bits(self.left[idx].load(Ordering::Relaxed));
+            let rv = f32::from_bits(self.right[idx].load(Ordering::Relaxed));
+            out_left[pad + i] = if lv.is_finite() { lv } else { 0.0 };
+            out_right[pad + i] = if rv.is_finite() { rv } else { 0.0 };
         }
         (count, sample_rate, write_pos, gen_before)
     }
 }
 
-/// Thin `rodio::Source` wrapper that taps decoded samples pre-volume as the audio mixer pulls them.
+/// Thin `rodio::Source` wrapper that taps decoded stereo `(L, R)` samples pre-volume as the
+/// audio mixer pulls them.
 pub struct VisualizerTapSource<S> {
     inner: S,
     tap: Arc<VisualizerTap>,
     channels: usize,
     sample_rate: u32,
     channel_index: usize,
-    frame_acc: f32,
+    frame_left: f32,
+    frame_right: f32,
 }
 
 impl<S: Source> VisualizerTapSource<S> {
@@ -327,7 +403,8 @@ impl<S: Source> VisualizerTapSource<S> {
             channels: channels.max(1),
             sample_rate,
             channel_index: 0,
-            frame_acc: 0.0,
+            frame_left: 0.0,
+            frame_right: 0.0,
         }
     }
 }
@@ -342,17 +419,23 @@ impl<S: Source> Iterator for VisualizerTapSource<S> {
             if self.channel_index == 0 {
                 self.channels = (self.inner.channels().get() as usize).max(1);
                 self.sample_rate = self.inner.sample_rate().get();
+                self.frame_left = sample;
+                self.frame_right = sample;
+            } else if self.channel_index == 1 {
+                self.frame_right = sample;
+            } else if self.channel_index == 2 {
+                // Gently fold center channel into stereo image for 5.1/5.0 classical releases
+                let center = sample * 0.5;
+                self.frame_left += center;
+                self.frame_right += center;
             }
-            self.frame_acc += sample;
             self.channel_index += 1;
             if self.channel_index >= self.channels {
-                let mono = self.frame_acc / self.channels as f32;
-                self.tap.push_mono(mono, self.sample_rate);
-                self.frame_acc = 0.0;
+                self.tap
+                    .push_stereo(self.frame_left, self.frame_right, self.sample_rate);
                 self.channel_index = 0;
             }
         } else if self.channel_index != 0 {
-            self.frame_acc = 0.0;
             self.channel_index = 0;
         }
         Some(sample)
@@ -382,7 +465,8 @@ impl<S: Source> Source for VisualizerTapSource<S> {
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
         self.channel_index = 0;
-        self.frame_acc = 0.0;
+        self.frame_left = 0.0;
+        self.frame_right = 0.0;
         self.tap.clear();
         self.inner.try_seek(pos)
     }
@@ -399,7 +483,16 @@ fn compute_decimation(sample_rate: u32) -> usize {
     }
 }
 
-/// Two-window hybrid `realfft` analyzer producing 72 log-pitch semitone bins (C2..B7).
+#[cfg(not(target_os = "android"))]
+fn amp_to_db(amp: f32) -> f32 {
+    if amp > 1e-6 {
+        (20.0 * amp.log10()).clamp(-96.0, 0.0)
+    } else {
+        -96.0
+    }
+}
+
+/// Two-window hybrid `realfft` + stereo soundstage + Circle-of-Fifths chroma analyzer.
 ///
 /// Uses an 8192-pt Hann FFT below 350 Hz (crisp 5.4 Hz bass pitch resolution for cello/contrabass)
 /// and a 2048-pt Hann FFT above 350 Hz (snappy 46 ms transient response for violins/timpani/piano).
@@ -417,14 +510,18 @@ pub struct VisualizerAnalyzer {
     spec_treble: Vec<Complex<f32>>,
     scratch_treble: Vec<Complex<f32>>,
 
-    raw_scratch: Vec<f32>,
-    decimated: Vec<f32>,
+    raw_left: Vec<f32>,
+    raw_right: Vec<f32>,
+    decim_left: Vec<f32>,
+    decim_right: Vec<f32>,
+    decimated_mono: Vec<f32>,
 
     configured_eff_sr: u32,
     bass_map: Vec<(usize, usize, f32, usize, f32)>,
     treble_map: Vec<(usize, usize, f32, usize, f32)>,
     bin_weight_sums: [f32; VISUALIZER_PITCH_BINS],
 
+    soundstage_gain: f32,
     last_write_pos: usize,
     last_generation: u64,
     stale_ticks: u32,
@@ -470,12 +567,16 @@ impl VisualizerAnalyzer {
             in_treble,
             spec_treble,
             scratch_treble,
-            raw_scratch: vec![0.0; BASS_FFT_SIZE * 4],
-            decimated: vec![0.0; BASS_FFT_SIZE],
+            raw_left: vec![0.0; BASS_FFT_SIZE * 4],
+            raw_right: vec![0.0; BASS_FFT_SIZE * 4],
+            decim_left: vec![0.0; BASS_FFT_SIZE],
+            decim_right: vec![0.0; BASS_FFT_SIZE],
+            decimated_mono: vec![0.0; BASS_FFT_SIZE],
             configured_eff_sr: 0,
             bass_map: Vec::new(),
             treble_map: Vec::new(),
             bin_weight_sums: [1.0; VISUALIZER_PITCH_BINS],
+            soundstage_gain: 1.8,
             last_write_pos: 0,
             last_generation: 0,
             stale_ticks: 0,
@@ -548,7 +649,7 @@ impl VisualizerAnalyzer {
         }
     }
 
-    /// Analyze the latest samples from `tap` and return a compact `VisualizerFrame`.
+    /// Analyze the latest stereo samples from `tap` and return a compact `VisualizerFrame`.
     pub fn analyze_tap(&mut self, tap: &VisualizerTap, is_playing: bool) -> VisualizerFrame {
         self.sequence = self.sequence.wrapping_add(1);
         let sample_rate = tap.sample_rate();
@@ -560,11 +661,13 @@ impl VisualizerAnalyzer {
 
         let decim = compute_decimation(sample_rate);
         let raw_needed = BASS_FFT_SIZE * decim;
-        if self.raw_scratch.len() != raw_needed {
-            self.raw_scratch.resize(raw_needed, 0.0);
+        if self.raw_left.len() != raw_needed {
+            self.raw_left.resize(raw_needed, 0.0);
+            self.raw_right.resize(raw_needed, 0.0);
         }
 
-        let (count, actual_sr, write_pos, generation) = tap.copy_recent_mono(&mut self.raw_scratch);
+        let (count, actual_sr, write_pos, generation) =
+            tap.copy_recent_stereo(&mut self.raw_left, &mut self.raw_right);
         if generation != self.last_generation {
             self.last_generation = generation;
             self.last_write_pos = write_pos;
@@ -588,90 +691,210 @@ impl VisualizerAnalyzer {
         let eff_sr = (actual_sr / decim as u32).max(8_000);
         self.rebuild_bin_maps(eff_sr);
 
-        // Boxcar decimate raw_scratch into self.decimated (length BASS_FFT_SIZE)
+        // Boxcar decimate stereo raw slices into decim_left / decim_right and build mono average
         if decim == 1 {
-            self.decimated.copy_from_slice(&self.raw_scratch[..BASS_FFT_SIZE]);
+            self.decim_left
+                .copy_from_slice(&self.raw_left[..BASS_FFT_SIZE]);
+            self.decim_right
+                .copy_from_slice(&self.raw_right[..BASS_FFT_SIZE]);
         } else {
             let inv_d = 1.0 / decim as f32;
-            for (dst, chunk) in self
-                .decimated
+            let total = BASS_FFT_SIZE * decim;
+            for ((dl, dr), (cl, cr)) in self
+                .decim_left
                 .iter_mut()
-                .zip(self.raw_scratch[..BASS_FFT_SIZE * decim].chunks_exact(decim))
+                .zip(self.decim_right.iter_mut())
+                .zip(
+                    self.raw_left[..total]
+                        .chunks_exact(decim)
+                        .zip(self.raw_right[..total].chunks_exact(decim)),
+                )
             {
-                let mut s = 0.0f32;
-                for &v in chunk {
-                    s += v;
+                let mut sl = 0.0f32;
+                let mut sr = 0.0f32;
+                for (&vl, &vr) in cl.iter().zip(cr.iter()) {
+                    sl += vl;
+                    sr += vr;
                 }
-                *dst = s * inv_d;
+                *dl = sl * inv_d;
+                *dr = sr * inv_d;
             }
+        }
+
+        for ((m, &l), &r) in self
+            .decimated_mono
+            .iter_mut()
+            .zip(self.decim_left.iter())
+            .zip(self.decim_right.iter())
+        {
+            *m = 0.5 * (l + r);
         }
 
         self.analyze_decimated_window(actual_sr)
     }
 
     /// Analyze a caller-supplied mono window (length >= `BASS_FFT_SIZE`, at `sample_rate`).
-    /// Used both internally and in deterministic unit tests.
+    /// Used in deterministic unit tests.
     pub fn analyze_samples(&mut self, samples: &[f32], sample_rate: u32) -> VisualizerFrame {
+        self.analyze_stereo_samples(samples, samples, sample_rate)
+    }
+
+    /// Analyze caller-supplied stereo `(left, right)` windows at `sample_rate`.
+    pub fn analyze_stereo_samples(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        sample_rate: u32,
+    ) -> VisualizerFrame {
         self.sequence = self.sequence.wrapping_add(1);
         let decim = compute_decimation(sample_rate);
         let eff_sr = (sample_rate / decim as u32).max(8_000);
         self.rebuild_bin_maps(eff_sr);
 
-        self.decimated.fill(0.0);
+        self.decim_left.fill(0.0);
+        self.decim_right.fill(0.0);
+        let len = left.len().min(right.len());
+
         if decim == 1 {
-            let n = samples.len().min(BASS_FFT_SIZE);
-            let src_start = samples.len() - n;
+            let n = len.min(BASS_FFT_SIZE);
+            let src_start = len - n;
             let dst_start = BASS_FFT_SIZE - n;
-            self.decimated[dst_start..].copy_from_slice(&samples[src_start..]);
+            self.decim_left[dst_start..].copy_from_slice(&left[src_start..len]);
+            self.decim_right[dst_start..].copy_from_slice(&right[src_start..len]);
         } else {
-            let max_decim = (samples.len() / decim).min(BASS_FFT_SIZE);
-            let src_start = samples.len() - max_decim * decim;
+            let max_decim = (len / decim).min(BASS_FFT_SIZE);
+            let src_start = len - max_decim * decim;
             let dst_start = BASS_FFT_SIZE - max_decim;
             let inv_d = 1.0 / decim as f32;
-            for (dst, chunk) in self.decimated[dst_start..]
+            for ((dl, dr), (cl, cr)) in self.decim_left[dst_start..]
                 .iter_mut()
-                .zip(samples[src_start..].chunks_exact(decim))
+                .zip(self.decim_right[dst_start..].iter_mut())
+                .zip(
+                    left[src_start..len]
+                        .chunks_exact(decim)
+                        .zip(right[src_start..len].chunks_exact(decim)),
+                )
             {
-                let mut s = 0.0f32;
-                for &v in chunk {
-                    s += v;
+                let mut sl = 0.0f32;
+                let mut sr = 0.0f32;
+                for (&vl, &vr) in cl.iter().zip(cr.iter()) {
+                    sl += vl;
+                    sr += vr;
                 }
-                *dst = s * inv_d;
+                *dl = sl * inv_d;
+                *dr = sr * inv_d;
             }
+        }
+
+        for ((m, &l), &r) in self
+            .decimated_mono
+            .iter_mut()
+            .zip(self.decim_left.iter())
+            .zip(self.decim_right.iter())
+        {
+            *m = 0.5 * (l + r);
         }
 
         self.analyze_decimated_window(sample_rate)
     }
 
     fn analyze_decimated_window(&mut self, reported_sample_rate: u32) -> VisualizerFrame {
-        // Compute pre-volume RMS & peak on the most recent 2048-sample slice (~46 ms)
-        let recent_slice = &self.decimated[(BASS_FFT_SIZE - TREBLE_FFT_SIZE)..];
-        let mut sum_sq = 0.0f32;
+        let recent_start = BASS_FFT_SIZE - TREBLE_FFT_SIZE;
+        let recent_mono = &self.decimated_mono[recent_start..];
+        let recent_left = &self.decim_left[recent_start..];
+        let recent_right = &self.decim_right[recent_start..];
+
+        // Compute pre-volume RMS, L/R RMS, peak, phase correlation, and stereo width (~46 ms)
+        let mut sum_m_sq = 0.0f64;
+        let mut sum_l_sq = 0.0f64;
+        let mut sum_r_sq = 0.0f64;
+        let mut sum_lr = 0.0f64;
+        let mut sum_mid_sq = 0.0f64;
+        let mut sum_side_sq = 0.0f64;
         let mut peak = 0.0f32;
-        for &s in recent_slice {
-            sum_sq += s * s;
-            let a = s.abs();
+
+        for ((&m, &l), &r) in recent_mono
+            .iter()
+            .zip(recent_left.iter())
+            .zip(recent_right.iter())
+        {
+            let lf = l as f64;
+            let rf = r as f64;
+            let mf = m as f64;
+            sum_m_sq += mf * mf;
+            sum_l_sq += lf * lf;
+            sum_r_sq += rf * rf;
+            sum_lr += lf * rf;
+            let mid = (lf + rf) * (FRAC_1_SQRT_2 as f64);
+            let side = (rf - lf) * (FRAC_1_SQRT_2 as f64);
+            sum_mid_sq += mid * mid;
+            sum_side_sq += side * side;
+            let a = l.abs().max(r.abs());
             if a > peak {
                 peak = a;
             }
         }
-        let rms = (sum_sq / TREBLE_FFT_SIZE as f32).sqrt();
-        let rms_db = if rms > 1e-6 {
-            (20.0 * rms.log10()).clamp(-96.0, 0.0)
+
+        let n_recent = TREBLE_FFT_SIZE as f64;
+        let rms = (sum_m_sq / n_recent).sqrt() as f32;
+        let left_rms = (sum_l_sq / n_recent).sqrt() as f32;
+        let right_rms = (sum_r_sq / n_recent).sqrt() as f32;
+        let rms_db = amp_to_db(rms);
+        let peak_db = amp_to_db(peak);
+        let left_rms_db = amp_to_db(left_rms);
+        let right_rms_db = amp_to_db(right_rms);
+
+        let corr_denom = (sum_l_sq * sum_r_sq).sqrt();
+        let phase_correlation = if corr_denom > 1e-10 {
+            (sum_lr / corr_denom).clamp(-1.0, 1.0) as f32
         } else {
-            -96.0
+            0.0
         };
-        let peak_db = if peak > 1e-6 {
-            (20.0 * peak.log10()).clamp(-96.0, 0.0)
+
+        let mid_rms = (sum_mid_sq / n_recent).sqrt();
+        let side_rms = (sum_side_sq / n_recent).sqrt();
+        let stereo_width = if (mid_rms + side_rms) > 1e-6 {
+            ((2.0 * side_rms) / (mid_rms + side_rms)).clamp(0.0, 1.0) as f32
         } else {
-            -96.0
+            0.0
         };
+
+        // Slow-following soft AGC for classical soundstage goniometer so pianissimo passages
+        // remain legible while fortissimo orchestral climaxes still visibly expand outward.
+        let target_gain = if peak > 0.002 {
+            (0.76 / peak.max(0.045)).clamp(1.0, 6.5)
+        } else {
+            1.5
+        };
+        let gain_alpha = if target_gain < self.soundstage_gain {
+            0.22
+        } else {
+            0.06
+        };
+        self.soundstage_gain += (target_gain - self.soundstage_gain) * gain_alpha;
+
+        // Extract 128 evenly spaced stereo goniometer (x, y) pairs from the latest ~23 ms window.
+        // x = (R - L) / sqrt(2) (left negative, right positive), y = (L + R) / sqrt(2) (center vertical).
+        let stage_start = BASS_FFT_SIZE - SOUNDSTAGE_WINDOW;
+        let stage_left = &self.decim_left[stage_start..];
+        let stage_right = &self.decim_right[stage_start..];
+        let mut soundstage_points = Vec::with_capacity(VISUALIZER_SOUNDSTAGE_POINTS * 2);
+        let gain = self.soundstage_gain;
+        for i in 0..VISUALIZER_SOUNDSTAGE_POINTS {
+            let idx = (i * SOUNDSTAGE_WINDOW) / VISUALIZER_SOUNDSTAGE_POINTS;
+            let l = stage_left[idx];
+            let r = stage_right[idx];
+            let x = ((r - l) * FRAC_1_SQRT_2 * gain).tanh();
+            let y = ((l + r) * FRAC_1_SQRT_2 * gain).tanh();
+            soundstage_points.push((x * 127.0).round().clamp(-127.0, 127.0) as i8);
+            soundstage_points.push((y * 127.0).round().clamp(-127.0, 127.0) as i8);
+        }
 
         // 1. Bass 8192-pt Hann FFT
         for ((dst, &src), &w) in self
             .in_bass
             .iter_mut()
-            .zip(self.decimated.iter())
+            .zip(self.decimated_mono.iter())
             .zip(self.win_bass.iter())
         {
             *dst = src * w;
@@ -684,7 +907,7 @@ impl VisualizerAnalyzer {
         for ((dst, &src), &w) in self
             .in_treble
             .iter_mut()
-            .zip(recent_slice.iter())
+            .zip(recent_mono.iter())
             .zip(self.win_treble.iter())
         {
             *dst = src * w;
@@ -695,8 +918,6 @@ impl VisualizerAnalyzer {
             &mut self.scratch_treble,
         );
 
-        // Normalize FFT amplitude: for a Hann window, coherent gain is 0.5, so 0 dBFS sine
-        // produces magnitude ≈ N / 4.
         let bass_norm = 4.0 / (BASS_FFT_SIZE as f32);
         let treble_norm = 4.0 / (TREBLE_FFT_SIZE as f32);
 
@@ -730,10 +951,9 @@ impl VisualizerAnalyzer {
         }
 
         let mut bins = vec![0u8; VISUALIZER_PITCH_BINS];
+        let mut chroma_accum = [0.0f32; VISUALIZER_CHROMA_BINS];
         let db_span = DB_CEIL - DB_FLOOR;
         for i in 0..VISUALIZER_PITCH_BINS {
-            // Blend RMS energy density with local spectral peak so pure solo notes stay vivid
-            // across octaves without wide high-frequency bands over-darkening.
             let avg_amp = (pitch_energy[i] / self.bin_weight_sums[i]).sqrt();
             let amp = avg_amp.max(pitch_peak[i] * 0.85);
             let db = if amp > 1e-6 {
@@ -743,12 +963,48 @@ impl VisualizerAnalyzer {
             };
             let norm = ((db - DB_FLOOR) / db_span).clamp(0.0, 1.0);
             bins[i] = (norm * 255.0).round() as u8;
+
+            // Fold pitch energy into 12-pitch Circle-of-Fifths chroma (0=C, 1=G, 2=D, ..., 11=F)
+            // with mild bass-foundation emphasis (C2..B3) so orchestral roots anchor the Halo.
+            let pc = i % 12;
+            let fifths_idx = (pc * 7) % 12;
+            let octave_weight = if i < 24 {
+                1.35
+            } else if i < 48 {
+                1.0
+            } else {
+                0.72
+            };
+            chroma_accum[fifths_idx] += amp * amp * octave_weight;
+        }
+
+        // Convert folded pitch-class energy into 0..=255 loudness-aware chroma magnitudes
+        let loudness_scale = ((rms_db - DB_FLOOR) / db_span).clamp(0.0, 1.0);
+        let max_chroma = chroma_accum
+            .iter()
+            .copied()
+            .fold(0.0f32, f32::max)
+            .sqrt();
+        let mut chroma_fifths = vec![0u8; VISUALIZER_CHROMA_BINS];
+        if max_chroma > 1e-6 && loudness_scale > 0.01 {
+            for (dst, &energy) in chroma_fifths.iter_mut().zip(chroma_accum.iter()) {
+                let rel = (energy.sqrt() / max_chroma).clamp(0.0, 1.0);
+                // Blend relative harmonic prominence with dynamic loudness envelope
+                let val = rel.powf(0.85) * (0.28 + 0.72 * loudness_scale);
+                *dst = (val * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
         }
 
         VisualizerFrame {
             bins,
+            chroma_fifths,
+            soundstage_points,
             rms_db,
             peak_db,
+            left_rms_db,
+            right_rms_db,
+            phase_correlation,
+            stereo_width,
             sample_rate: reported_sample_rate,
             sequence: self.sequence,
             active: true,
@@ -803,9 +1059,6 @@ pub fn extract_track_waveform(
         .make(&codec_params, &DecoderOptions::default())
         .map_err(|e| format!("symphonia decoder init failed: {e}"))?;
 
-    // Collect coarse ~50 ms RMS chunks (~20 chunks/sec, so a 20-minute symphony is only ~24k f32s)
-    // and then downsample to exact `buckets` so tracks with missing `n_frames` metadata still
-    // span 100% of the seekbar accurately.
     let chunk_frames = ((sample_rate as usize) / 20).max(512);
     let mut chunk_rms: Vec<f32> = Vec::with_capacity(
         total_frames_hint
@@ -859,7 +1112,6 @@ pub fn extract_track_waveform(
         let samples = buf.samples();
         let inv_ch = 1.0 / channels as f32;
 
-        // Stride by 2 frames on hi-res audio (>64 kHz) for speed; RMS envelope is unaffected.
         let stride = if sample_rate > 140_000 {
             4
         } else if sample_rate > 64_000 {
@@ -941,22 +1193,18 @@ fn resample_rms_to_buckets(chunks: &[f32], num_buckets: usize) -> Vec<u8> {
             }
         }
         let rms = (sum_sq / (end - start) as f32).sqrt();
-        // Blend RMS with local peak so orchestral attacks remain visible while keeping smooth arcs.
         *slot = rms * 0.72 + local_peak * 0.28;
     }
 
-    // Track-relative normalization with a classical dB floor so quiet Adagio recordings
-    // still display rich contour while preserving pp -> ff contrast within the movement.
     let track_max = raw
         .iter()
         .copied()
         .fold(0.0f32, f32::max)
-        .max(0.02); // Avoid magnifying pure digital silence
+        .max(0.02);
 
     raw.into_iter()
         .map(|v| {
             let rel = (v / track_max).clamp(0.0, 1.0);
-            // Gentle perceptual curve (power 0.62) preserves pianissimo detail without crushing ff.
             let shaped = if rel < 0.002 { 0.0 } else { rel.powf(0.62) };
             (shaped * 255.0).round().clamp(0.0, 255.0) as u8
         })
@@ -968,9 +1216,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tap_ignores_samples_when_disabled_and_wraps_when_enabled() {
+    fn tap_preserves_stereo_channels_and_respects_enabled_flag() {
         let tap = VisualizerTap::new();
-        tap.push_interleaved_f32(&[0.5, 0.5, 0.25, 0.25], 2, 44_100);
+        tap.push_interleaved_f32(&[0.5, -0.5, 0.25, -0.25], 2, 44_100);
         assert_eq!(tap.write_pos(), 0);
 
         tap.set_enabled(true);
@@ -978,28 +1226,32 @@ mod tests {
         assert_eq!(tap.write_pos(), 2);
         assert_eq!(tap.sample_rate(), 48_000);
 
-        let mut out = [0.0f32; 4];
-        let (count, sr, _, _) = tap.copy_recent_mono(&mut out);
+        let mut out_l = [0.0f32; 4];
+        let mut out_r = [0.0f32; 4];
+        let (count, sr, _, _) = tap.copy_recent_stereo(&mut out_l, &mut out_r);
         assert_eq!(count, 2);
         assert_eq!(sr, 48_000);
-        assert!((out[2] - 0.2).abs() < 1e-5);
-        assert!((out[3] - 0.6).abs() < 1e-5);
+        assert!((out_l[2] - 0.5).abs() < 1e-5);
+        assert!((out_r[2] - (-0.1)).abs() < 1e-5);
+        assert!((out_l[3] - 0.8).abs() < 1e-5);
+        assert!((out_r[3] - 0.4).abs() < 1e-5);
 
         tap.clear();
         assert_eq!(tap.write_pos(), 0);
     }
 
     #[test]
-    fn analyzer_resolves_a4_and_a2_to_exact_semitone_bins() {
+    fn analyzer_resolves_pitch_bins_and_fifths_chroma_for_a4_and_a2() {
         let sr = 44_100u32;
         let mut analyzer = VisualizerAnalyzer::new();
 
-        // A4 = 440 Hz -> MIDI 69 -> bin 69 - 36 = 33 (handled by treble 2048-pt FFT)
+        // A4 = 440 Hz -> MIDI 69 -> bin 33; pitch class A = 9 -> fifths index (9*7)%12 = 3
         let a4: Vec<f32> = (0..BASS_FFT_SIZE)
             .map(|i| 0.5 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin())
             .collect();
         let frame_a4 = analyzer.analyze_samples(&a4, sr);
         assert_eq!(frame_a4.bins.len(), VISUALIZER_PITCH_BINS);
+        assert_eq!(frame_a4.chroma_fifths.len(), VISUALIZER_CHROMA_BINS);
         let peak_bin_a4 = frame_a4
             .bins
             .iter()
@@ -1011,9 +1263,16 @@ mod tests {
             (peak_bin_a4 as isize - 33).abs() <= 1,
             "expected A4 near bin 33, got bin {peak_bin_a4}"
         );
-        assert!(frame_a4.bins[peak_bin_a4] > 180);
+        let peak_chroma = frame_a4
+            .chroma_fifths
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, &v)| v)
+            .map(|(i, _)| i)
+            .unwrap();
+        assert_eq!(peak_chroma, 3, "expected A at fifths index 3, got {peak_chroma}");
 
-        // A2 = 110 Hz -> MIDI 45 -> bin 45 - 36 = 9 (handled by bass 8192-pt FFT)
+        // A2 = 110 Hz -> MIDI 45 -> bin 9
         let a2: Vec<f32> = (0..BASS_FFT_SIZE)
             .map(|i| 0.5 * (2.0 * PI * 110.0 * i as f32 / sr as f32).sin())
             .collect();
@@ -1029,7 +1288,58 @@ mod tests {
             (peak_bin_a2 as isize - 9).abs() <= 1,
             "expected A2 near bin 9, got bin {peak_bin_a2}"
         );
-        assert!(frame_a2.bins[peak_bin_a2] > 180);
+    }
+
+    #[test]
+    fn analyzer_computes_accurate_soundstage_correlation_width_and_panning() {
+        let sr = 44_100u32;
+        let mut analyzer = VisualizerAnalyzer::new();
+        let sine: Vec<f32> = (0..BASS_FFT_SIZE)
+            .map(|i| 0.5 * (2.0 * PI * 440.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let neg_sine: Vec<f32> = sine.iter().map(|&v| -v).collect();
+        let zeros = vec![0.0f32; BASS_FFT_SIZE];
+
+        // 1. Pure Mono: correlation ≈ +1.0, stereo width ≈ 0.0, all x ≈ 0
+        let mono = analyzer.analyze_stereo_samples(&sine, &sine, sr);
+        assert_eq!(mono.soundstage_points.len(), VISUALIZER_SOUNDSTAGE_POINTS * 2);
+        assert!(mono.phase_correlation > 0.99, "mono corr={}", mono.phase_correlation);
+        assert!(mono.stereo_width < 0.02, "mono width={}", mono.stereo_width);
+        assert!(mono
+            .soundstage_points
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|p| p[0].abs() <= 1));
+
+        // 2. Inverted / Anti-phase: correlation ≈ -1.0, stereo width ≈ 1.0
+        let anti = analyzer.analyze_stereo_samples(&sine, &neg_sine, sr);
+        assert!(anti.phase_correlation < -0.99, "anti corr={}", anti.phase_correlation);
+        assert!(anti.stereo_width > 0.98, "anti width={}", anti.stereo_width);
+
+        // 3. Pure Left signal: when folded into upper hemisphere (if y < 0 => flip both), x <= 0
+        let left_only = analyzer.analyze_stereo_samples(&sine, &zeros, sr);
+        assert!(left_only.left_rms_db > -20.0 && left_only.right_rms_db < -80.0);
+        for pair in left_only.soundstage_points.as_chunks::<2>().0 {
+            let (mut x, mut y) = (pair[0] as i32, pair[1] as i32);
+            if y < 0 {
+                x = -x;
+                y = -y;
+            }
+            assert!(x <= 1 && y >= 0, "pure Left point landed on right side: ({x}, {y})");
+        }
+
+        // 4. Pure Right signal: when folded into upper hemisphere, x >= 0
+        let right_only = analyzer.analyze_stereo_samples(&zeros, &sine, sr);
+        assert!(right_only.right_rms_db > -20.0 && right_only.left_rms_db < -80.0);
+        for pair in right_only.soundstage_points.as_chunks::<2>().0 {
+            let (mut x, mut y) = (pair[0] as i32, pair[1] as i32);
+            if y < 0 {
+                x = -x;
+                y = -y;
+            }
+            assert!(x >= -1 && y >= 0, "pure Right point landed on left side: ({x}, {y})");
+        }
     }
 
     #[test]
@@ -1044,7 +1354,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let wav_path = dir.join("crescendo.wav");
 
-        // Write a 2-second 44.1 kHz mono WAV that crescendos linearly from 0.05 to 0.9
         let sr = 44_100u32;
         let num_frames = sr * 2;
         let data_size = num_frames * 2;

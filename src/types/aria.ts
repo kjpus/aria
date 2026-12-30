@@ -616,8 +616,14 @@ export type VisualizerMode = 'spectrum' | 'spectrogram' | 'soundstage' | 'halo';
 
 export type VisualizerFrame = {
   bins: number[];
+  chromaFifths: number[];
+  soundstagePoints: number[];
   rmsDb: number;
   peakDb: number;
+  leftRmsDb: number;
+  rightRmsDb: number;
+  phaseCorrelation: number;
+  stereoWidth: number;
   sampleRate: number;
   sequence: number;
   active: boolean;
