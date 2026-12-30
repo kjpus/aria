@@ -247,11 +247,17 @@ pub struct CachedTonalityFeatures {
     pub(crate) tuning_cos_sum: f64,
     pub(crate) tuning_sin_sum: f64,
     pub(crate) duration_ms: u64,
+    pub(crate) raw_ml: Option<crate::tonality_features::RawMlFeatures>,
 }
 
 impl CachedTonalityFeatures {
     pub fn duration_ms(&self) -> u64 {
         self.duration_ms
+    }
+
+    pub fn with_raw_ml(mut self, raw_ml: crate::tonality_features::RawMlFeatures) -> Self {
+        self.raw_ml = Some(raw_ml);
+        self
     }
 }
 
@@ -909,6 +915,8 @@ pub fn initial_snapshot(
     let priors = parse_metadata_priors(hint);
     let effective_tier = match mode {
         TonalityAnalysisMode::Simple => TonalityEffectiveTier::Simple,
+        TonalityAnalysisMode::NeuralTcn => TonalityEffectiveTier::NeuralTcn,
+        TonalityAnalysisMode::NeuralCqt => TonalityEffectiveTier::NeuralCqt,
         TonalityAnalysisMode::Detailed => TonalityEffectiveTier::Detailed,
         TonalityAnalysisMode::None => TonalityEffectiveTier::None,
     };
@@ -1052,10 +1060,59 @@ where
     }
 
     let priors = parse_metadata_priors(hint);
+    if matches!(
+        mode,
+        TonalityAnalysisMode::NeuralTcn | TonalityAnalysisMode::NeuralCqt
+    ) {
+        let target_tier = match mode {
+            TonalityAnalysisMode::NeuralTcn => TonalityEffectiveTier::NeuralTcn,
+            TonalityAnalysisMode::NeuralCqt => TonalityEffectiveTier::NeuralCqt,
+            _ => unreachable!(),
+        };
+        return match crate::tonality_features::decode_audio_with_ml_features(
+            path,
+            duration_ms_hint,
+            cancel,
+        ) {
+            Ok((mut cached, raw_ml)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return (
+                        initial_snapshot(track_id, duration_ms_hint, TonalityAnalysisMode::None, hint),
+                        None,
+                    );
+                }
+                cached.raw_ml = Some(raw_ml);
+                let snap = build_neural_snapshot_from_cached(track_id, mode, &priors, &cached);
+                (snap, Some(cached))
+            }
+            Err(err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return (
+                        initial_snapshot(track_id, duration_ms_hint, TonalityAnalysisMode::None, hint),
+                        None,
+                    );
+                }
+                (
+                    error_snapshot(
+                        track_id,
+                        duration_ms_hint,
+                        mode,
+                        target_tier,
+                        &priors,
+                        None,
+                        format!("Could not decode audio for neural tonality analysis: {err}"),
+                    ),
+                    None,
+                )
+            }
+        };
+    }
+
     let fallback_tier = match mode {
-        TonalityAnalysisMode::Simple | TonalityAnalysisMode::Detailed => {
-            TonalityEffectiveTier::Simple
-        }
+        TonalityAnalysisMode::Simple
+        | TonalityAnalysisMode::NeuralTcn
+        | TonalityAnalysisMode::NeuralCqt
+        | TonalityAnalysisMode::Detailed => TonalityEffectiveTier::Simple,
         TonalityAnalysisMode::None => TonalityEffectiveTier::None,
     };
     let fallback_notice: Option<String> = None;
@@ -1324,6 +1381,7 @@ where
                     tuning_cos_sum,
                     tuning_sin_sum,
                     duration_ms: final_duration_ms,
+                    raw_ml: None,
                 };
                 return (
                     TonalitySnapshot {
@@ -1382,11 +1440,149 @@ where
         tuning_cos_sum,
         tuning_sin_sum,
         duration_ms: final_duration_ms,
+        raw_ml: None,
     };
     (snapshot, Some(cached))
 }
 
-/// Instantly recompute Simple tonality analysis from cached decoded audio features using updated
+fn build_neural_snapshot_from_cached(
+    track_id: &str,
+    requested_mode: TonalityAnalysisMode,
+    priors: &ParsedMetadataPriors,
+    cached: &CachedTonalityFeatures,
+) -> TonalitySnapshot {
+    let default_params = TonalityTuningParams::default();
+    let Some(ref raw_ml) = cached.raw_ml else {
+        return build_snapshot_from_frames(
+            track_id,
+            requested_mode,
+            TonalityEffectiveTier::Simple,
+            TonalityAnalysisStatus::Ready,
+            cached.duration_ms,
+            cached.duration_ms,
+            priors,
+            Some("Cached ML features unavailable — using Simple analysis.".into()),
+            &cached.fine_frames,
+            &cached.frame_energies,
+            cached.tuning_cos_sum,
+            cached.tuning_sin_sum,
+            &default_params,
+        );
+    };
+
+    if cached.fine_frames.is_empty() {
+        return build_snapshot_from_frames(
+            track_id,
+            requested_mode,
+            match requested_mode {
+                TonalityAnalysisMode::NeuralCqt => TonalityEffectiveTier::NeuralCqt,
+                _ => TonalityEffectiveTier::NeuralTcn,
+            },
+            TonalityAnalysisStatus::Ready,
+            cached.duration_ms,
+            cached.duration_ms,
+            priors,
+            None,
+            &cached.fine_frames,
+            &cached.frame_energies,
+            cached.tuning_cos_sum,
+            cached.tuning_sin_sum,
+            &default_params,
+        );
+    }
+
+    let fine_cents = raw_ml.fine_cents;
+    let mut chroma_frames: Vec<[f32; 12]> = cached
+        .fine_frames
+        .iter()
+        .map(|fine| fold_fine_to_chroma(fine, fine_cents))
+        .collect();
+    let mut global_chroma = [0.0f32; 12];
+    for (chroma, &rms) in chroma_frames.iter().zip(cached.frame_energies.iter()) {
+        if rms > 0.002 {
+            for (g, &c) in global_chroma.iter_mut().zip(chroma.iter()) {
+                *g += c * rms;
+            }
+        }
+    }
+    normalize_chroma(&mut global_chroma);
+
+    let profiles = normalized_key_profiles();
+    let (semitone_correction, tuning_cents, tuning_hz, tuning_label) =
+        resolve_tuning_anchor(&global_chroma, &profiles, priors, fine_cents);
+    if semitone_correction != 0 {
+        for chroma in &mut chroma_frames {
+            rotate_chroma_in_place(chroma, semitone_correction);
+        }
+        rotate_chroma_in_place(&mut global_chroma, semitone_correction);
+    }
+
+    let (resolved_home, home_source, effective_home_conf) = resolve_movement_home_key(
+        &chroma_frames,
+        &cached.frame_energies,
+        &global_chroma,
+        &profiles,
+        priors,
+        true,
+    );
+
+    let extracted = raw_ml.fold_and_normalize(semitone_correction);
+    let (effective_tier, seg_res) = match requested_mode {
+        TonalityAnalysisMode::NeuralTcn => (
+            TonalityEffectiveTier::NeuralTcn,
+            crate::tonality_tcn::infer_tcn_segments(&extracted, &resolved_home, effective_home_conf),
+        ),
+        TonalityAnalysisMode::NeuralCqt => (
+            TonalityEffectiveTier::NeuralCqt,
+            crate::tonality_cqt::infer_cqt_segments(&extracted, &resolved_home, effective_home_conf),
+        ),
+        _ => (
+            TonalityEffectiveTier::Simple,
+            Err("unsupported neural mode".into()),
+        ),
+    };
+
+    match seg_res {
+        Ok(segments) => TonalitySnapshot {
+            track_id: track_id.to_string(),
+            requested_mode,
+            effective_tier,
+            status: TonalityAnalysisStatus::Ready,
+            analyzed_ms: cached.duration_ms,
+            duration_ms: cached.duration_ms,
+            home_key: Some(resolved_home),
+            home_key_source: home_source,
+            era_profile: Some(priors.era.label().into()),
+            tuning_cents,
+            tuning_hz,
+            tuning_label,
+            score_source: None,
+            segments,
+            chord_events: Vec::new(),
+            stub_notice: None,
+            error: None,
+        },
+        Err(err) => build_snapshot_from_frames(
+            track_id,
+            requested_mode,
+            TonalityEffectiveTier::Simple,
+            TonalityAnalysisStatus::Ready,
+            cached.duration_ms,
+            cached.duration_ms,
+            priors,
+            Some(format!(
+                "Neural tonality inference failed ({err}) — using Simple analysis."
+            )),
+            &cached.fine_frames,
+            &cached.frame_energies,
+            cached.tuning_cos_sum,
+            cached.tuning_sin_sum,
+            &default_params,
+        ),
+    }
+}
+
+/// Instantly recompute tonality analysis from cached decoded audio features using updated
 /// metadata priors (e.g., when the user sets or resets the home key on the Circle of Fifths).
 pub fn reanalyze_cached_features(
     track_id: &str,
@@ -1396,6 +1592,15 @@ pub fn reanalyze_cached_features(
     hint: &TonalityMetadataHint,
     cached: &CachedTonalityFeatures,
 ) -> TonalitySnapshot {
+    if matches!(
+        requested_mode,
+        TonalityAnalysisMode::NeuralTcn | TonalityAnalysisMode::NeuralCqt
+    ) && cached.raw_ml.is_some()
+    {
+        let priors = parse_metadata_priors(hint);
+        return build_neural_snapshot_from_cached(track_id, requested_mode, &priors, cached);
+    }
+
     let default_params = TonalityTuningParams::default();
     analyze_cached_features_with_params(
         track_id,
@@ -1572,6 +1777,7 @@ pub fn decode_audio_features(
         tuning_cos_sum,
         tuning_sin_sum,
         duration_ms: total_duration_ms.max(analyzed_ms),
+        raw_ml: None,
     })
 }
 
@@ -3225,5 +3431,71 @@ m8 C: I
             "expected E major home key, got {:?}",
             snap.home_key
         );
+    }
+
+    #[test]
+    fn neural_tcn_and_cqt_modes_analyze_audio_and_support_manual_home_override() {
+        let tmp = std::env::temp_dir().join("aria_tonality_neural_e2e_test.wav");
+        // 12s C major cadence -> 12s G major cadence
+        write_synth_wav(
+            &tmp,
+            44_100,
+            &[
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C
+                (3.0, &[53.0, 60.0, 65.0, 69.0]), // F
+                (3.0, &[55.0, 59.0, 62.0, 65.0]), // G7
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C
+                (3.0, &[55.0, 62.0, 67.0, 71.0]), // G
+                (3.0, &[48.0, 60.0, 64.0, 67.0]), // C
+                (3.0, &[50.0, 57.0, 60.0, 66.0]), // D7
+                (3.0, &[55.0, 62.0, 67.0, 71.0]), // G
+            ],
+            440.0,
+        );
+
+        let hint = TonalityMetadataHint {
+            work: Some("Sonata in C major".into()),
+            composer: Some("Wolfgang Amadeus Mozart".into()),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+
+        for (mode, expected_tier) in [
+            (TonalityAnalysisMode::NeuralTcn, TonalityEffectiveTier::NeuralTcn),
+            (TonalityAnalysisMode::NeuralCqt, TonalityEffectiveTier::NeuralCqt),
+        ] {
+            let (snap, cached) = analyze_audio_file_with_score_provider_and_features(
+                "test-neural-e2e",
+                &tmp,
+                24_000,
+                mode,
+                &hint,
+                || None,
+                &cancel,
+                |_| {},
+            );
+            assert_eq!(snap.status, TonalityAnalysisStatus::Ready);
+            assert_eq!(snap.effective_tier, expected_tier);
+            assert!(!snap.segments.is_empty(), "expected segments for {mode:?}");
+            assert!(snap.stub_notice.is_none(), "unexpected fallback notice: {:?}", snap.stub_notice);
+
+            let cached = cached.expect("cached features with raw_ml");
+            let mut override_hint = hint.clone();
+            override_hint.manual_home_key = Some(make_key(7, TonalityMode::Major));
+            let reanalyzed = reanalyze_cached_features(
+                "test-neural-e2e",
+                mode,
+                expected_tier,
+                None,
+                &override_hint,
+                &cached,
+            );
+            assert_eq!(reanalyzed.effective_tier, expected_tier);
+            assert_eq!(reanalyzed.home_key.as_ref().map(|k| k.label.as_str()), Some("G major"));
+            assert_eq!(reanalyzed.home_key_source.as_deref(), Some("Manual"));
+            assert!(!reanalyzed.segments.is_empty());
+        }
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

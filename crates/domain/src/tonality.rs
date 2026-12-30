@@ -6,6 +6,8 @@ pub enum TonalityAnalysisMode {
     None,
     #[default]
     Simple,
+    NeuralTcn,
+    NeuralCqt,
     Detailed,
 }
 
@@ -15,6 +17,8 @@ pub enum TonalityEffectiveTier {
     #[default]
     None,
     Simple,
+    NeuralTcn,
+    NeuralCqt,
     DetailedStub,
     Detailed,
 }

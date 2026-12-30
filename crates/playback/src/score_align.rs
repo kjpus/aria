@@ -444,6 +444,18 @@ fn normalize_chroma_12(v: &mut [f32; 12]) {
     }
 }
 
+/// Return the chord root pitch class (`0..=11`) for a Roman numeral chord inside `key`.
+pub fn roman_chord_root_pc(key: &TonalityKey, roman: &str) -> Option<u8> {
+    if let Some((num_part, target_part)) = roman.split_once('/') {
+        if !target_part.starts_with('o') {
+            let tonicized = resolve_secondary_key(key, target_part).unwrap_or_else(|| key.clone());
+            return roman_chord_root_pc(&tonicized, num_part);
+        }
+    }
+    let tones = chord_pitch_classes(key, roman)?;
+    tones.first().map(|(pc, _)| *pc % 12)
+}
+
 /// Synthesize a 12-bin expected audio chroma vector for a Roman numeral chord inside `key`.
 pub fn synthesize_chord_chroma(key: &TonalityKey, roman: &str) -> Option<[f32; 12]> {
     // Handle secondary / applied chords (`V65/V`, `viio7/ii`, `V/V/V`),

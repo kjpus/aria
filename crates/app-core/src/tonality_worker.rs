@@ -131,11 +131,19 @@ impl TonalityCoordinator {
             cache.retain(|((id, _), _)| id != track_id);
         }
 
-        // Fast path (~2ms): recompute directly from cached audio features without re-decoding
+        // Fast path (~2-40ms): recompute directly from cached audio features without re-decoding
         let recomputed = if let Ok(guard) = self.last_features.lock() {
             guard
                 .as_ref()
-                .filter(|c| c.track_id == track_id && c.effective_tier == TonalityEffectiveTier::Simple)
+                .filter(|c| {
+                    c.track_id == track_id
+                        && matches!(
+                            c.effective_tier,
+                            TonalityEffectiveTier::Simple
+                                | TonalityEffectiveTier::NeuralTcn
+                                | TonalityEffectiveTier::NeuralCqt
+                        )
+                })
                 .map(|c| {
                     let mut hint = c.base_hint.clone();
                     hint.manual_home_key = key.clone();

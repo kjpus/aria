@@ -13,6 +13,11 @@ rubato = "5.0.1"
 symphonia = "0.5.5"
 thiserror.workspace = true
 tokio.workspace = true
+tract-onnx = "0.21"
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [

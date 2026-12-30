@@ -348,8 +348,14 @@ export type PlaybackSnapshot = {
   outputDevice: OutputDeviceSnapshot;
 };
 
-export type TonalityAnalysisMode = 'none' | 'simple' | 'detailed';
-export type TonalityEffectiveTier = 'none' | 'simple' | 'detailed_stub' | 'detailed';
+export type TonalityAnalysisMode = 'none' | 'simple' | 'neural_tcn' | 'neural_cqt' | 'detailed';
+export type TonalityEffectiveTier =
+  | 'none'
+  | 'simple'
+  | 'neural_tcn'
+  | 'neural_cqt'
+  | 'detailed_stub'
+  | 'detailed';
 export type TonalityAnalysisStatus = 'idle' | 'analyzing' | 'ready' | 'error';
 export type TonalityMode = 'major' | 'minor';
 export type TonalityCategory = 'home' | 'sharp' | 'flat' | 'parallel' | 'remote' | 'ambiguous';

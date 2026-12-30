@@ -9,13 +9,17 @@
 //!
 //! Options:
 //!   --db <PATH>               Path to aria.sqlite3 (default: Aria local app data)
-//!   --max-tracks <N>          Max reference tracks to evaluate (default: 32)
-//!   --min-align <FLOAT>       Minimum DTW alignment score for ground truth (default: 0.72)
+//!   --max-tracks <N>          Max reference tracks to evaluate (default: 36)
+//!   --min-align <FLOAT>       Minimum DTW alignment score for ground truth (default: 0.62)
 //!   --sweep                   Run parameter sweep + cross-validation
 //!   --verbose                 Print per-track timeline diffs
+//!   --export-dataset <DIR>    Export Option 1 (split chroma) + Option 2 (72-bin CQT) GPU training dataset
+//!   --max-per-piece <N>       Max recordings per unique When-in-Rome movement when exporting (default: 2)
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
     time::Instant,
@@ -30,16 +34,19 @@ use aria_app_core::{
 };
 use aria_domain::{
     ScannedTrack, TonalityAnalysisMode, TonalityEffectiveTier, TonalityKey, TonalityMetadataHint,
-    TonalitySegment,
+    TonalityMode, TonalitySegment,
 };
 use aria_playback::{
-    score_align::parse_romantext,
+    score_align::{parse_romantext, roman_chord_root_pc},
     tonality::{
         align_cached_features_to_score, analyze_cached_features_with_params, decode_audio_features,
-        parse_metadata_priors, CachedTonalityFeatures, EraProfile, TonalityTuningParams,
+        parse_metadata_priors, reanalyze_cached_features, CachedTonalityFeatures, EraProfile,
+        TonalityTuningParams,
     },
+    tonality_features::{decode_audio_with_ml_features, CQT_SEMITONE_BINS, ML_FRAMES_PER_SECOND},
 };
 use aria_storage::AppDatabase;
+use serde::Serialize;
 
 const EVAL_STEP_MS: u64 = 250;
 const BOUNDARY_TOLERANCE_MS: u64 = 4_000;
@@ -49,7 +56,10 @@ struct CliArgs {
     max_tracks: usize,
     min_align: f32,
     run_sweep: bool,
+    compare_models: bool,
     verbose: bool,
+    export_dataset: Option<PathBuf>,
+    max_per_piece: usize,
 }
 
 fn parse_args() -> CliArgs {
@@ -59,7 +69,10 @@ fn parse_args() -> CliArgs {
         max_tracks: 36,
         min_align: 0.62,
         run_sweep: false,
+        compare_models: false,
         verbose: false,
+        export_dataset: None,
+        max_per_piece: 2,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -79,7 +92,18 @@ fn parse_args() -> CliArgs {
                 }
             }
             "--sweep" => out.run_sweep = true,
+            "--compare-models" => out.compare_models = true,
             "--verbose" => out.verbose = true,
+            "--export-dataset" => {
+                if let Some(p) = args.next() {
+                    out.export_dataset = Some(PathBuf::from(p));
+                }
+            }
+            "--max-per-piece" => {
+                if let Some(v) = args.next().and_then(|s| s.parse().ok()) {
+                    out.max_per_piece = v;
+                }
+            }
             _ => {}
         }
     }
@@ -228,6 +252,154 @@ fn match_boundaries(human: &[u64], auto: &[u64], tol_ms: u64) -> (f64, f64, f64,
         0.0
     };
     (prec, rec, f1, auto.len() - tp, human.len() - tp)
+}
+
+fn evaluate_snapshot(piece: &ReferencePiece, snap: &aria_domain::TonalitySnapshot) -> PieceEval {
+    let total_ms = piece.duration_ms.max(EVAL_STEP_MS);
+    let n_steps = (total_ms / EVAL_STEP_MS).max(1) as usize;
+    let mut exact_sum = 0.0f64;
+    let mut weighted_sum = 0.0f64;
+    let mut counts = [0usize; 6];
+    let mut valid = 0usize;
+
+    for i in 0..n_steps {
+        let t_ms = (i as u64) * EVAL_STEP_MS + EVAL_STEP_MS / 2;
+        let Some(h_key) = key_at_time(&piece.human_segments, t_ms) else {
+            continue;
+        };
+        let a_key = key_at_time(&snap.segments, t_ms);
+        let (w, cat) = key_similarity(h_key, a_key);
+        if cat == 0 {
+            exact_sum += 1.0;
+        }
+        weighted_sum += w;
+        counts[cat as usize] += 1;
+        valid += 1;
+    }
+
+    let denom = valid.max(1) as f64;
+    let h_bounds = interior_boundaries(&piece.human_segments);
+    let a_bounds = interior_boundaries(&snap.segments);
+    let (prec, rec, f1, fp, missed) = match_boundaries(&h_bounds, &a_bounds, BOUNDARY_TOLERANCE_MS);
+
+    PieceEval {
+        exact_acc: exact_sum / denom,
+        weighted_acc: weighted_sum / denom,
+        human_segs: piece.human_segments.len(),
+        auto_segs: snap.segments.len(),
+        boundary_prec: prec,
+        boundary_rec: rec,
+        boundary_f1: f1,
+        false_pos_bounds: fp,
+        missed_bounds: missed,
+        home_key_match: snap.home_key.as_ref() == Some(&piece.human_home),
+        err_fifth_frac: counts[1] as f64 / denom,
+        err_relative_frac: counts[2] as f64 / denom,
+        err_parallel_frac: counts[3] as f64 / denom,
+        err_other_frac: counts[4] as f64 / denom,
+        err_ambiguous_frac: counts[5] as f64 / denom,
+    }
+}
+
+fn aggregate_from_piece_evals(evals: &[PieceEval]) -> AggregateEval {
+    let mut agg = AggregateEval {
+        count: evals.len(),
+        ..Default::default()
+    };
+    if evals.is_empty() {
+        return agg;
+    }
+    for e in evals {
+        agg.exact_acc += e.exact_acc;
+        agg.weighted_acc += e.weighted_acc;
+        agg.total_human_segs += e.human_segs;
+        agg.total_auto_segs += e.auto_segs;
+        let ratio = (e.auto_segs.max(1) as f64) / (e.human_segs.max(1) as f64);
+        agg.mean_seg_ratio_err += ratio.ln().abs();
+        agg.boundary_prec += e.boundary_prec;
+        agg.boundary_rec += e.boundary_rec;
+        agg.boundary_f1 += e.boundary_f1;
+        agg.total_fp_bounds += e.false_pos_bounds;
+        agg.total_missed_bounds += e.missed_bounds;
+        if e.home_key_match {
+            agg.home_key_acc += 1.0;
+        }
+        agg.err_fifth_frac += e.err_fifth_frac;
+        agg.err_relative_frac += e.err_relative_frac;
+        agg.err_parallel_frac += e.err_parallel_frac;
+        agg.err_other_frac += e.err_other_frac;
+        agg.err_ambiguous_frac += e.err_ambiguous_frac;
+    }
+
+    let n = evals.len() as f64;
+    agg.exact_acc /= n;
+    agg.weighted_acc /= n;
+    agg.mean_seg_ratio_err /= n;
+    agg.boundary_prec /= n;
+    agg.boundary_rec /= n;
+    agg.boundary_f1 /= n;
+    agg.home_key_acc /= n;
+    agg.err_fifth_frac /= n;
+    agg.err_relative_frac /= n;
+    agg.err_parallel_frac /= n;
+    agg.err_other_frac /= n;
+    agg.err_ambiguous_frac /= n;
+
+    let beta2 = 0.8 * 0.8;
+    let bf_beta = if agg.boundary_prec + agg.boundary_rec > 0.0 {
+        (1.0 + beta2) * agg.boundary_prec * agg.boundary_rec
+            / (beta2 * agg.boundary_prec + agg.boundary_rec)
+    } else {
+        0.0
+    };
+    let global_ratio_err = ((agg.total_auto_segs.max(1) as f64)
+        / (agg.total_human_segs.max(1) as f64))
+        .ln()
+        .abs();
+    agg.objective = 0.45 * agg.weighted_acc
+        + 0.15 * agg.exact_acc
+        + 0.35 * bf_beta
+        - 0.10 * agg.mean_seg_ratio_err
+        - 0.05 * global_ratio_err;
+    agg
+}
+
+fn load_split_map_by_corpus_path() -> HashMap<String, String> {
+    let manifest_p = Path::new("ml/tonality/dataset/manifest.json");
+    let splits_p = Path::new("ml/tonality/dataset/splits.json");
+    let (Ok(m_raw), Ok(s_raw)) = (fs::read_to_string(manifest_p), fs::read_to_string(splits_p)) else {
+        return HashMap::new();
+    };
+    let (Ok(m_val), Ok(s_val)) = (
+        serde_json::from_str::<serde_json::Value>(&m_raw),
+        serde_json::from_str::<serde_json::Value>(&s_raw),
+    ) else {
+        return HashMap::new();
+    };
+    let mut id_to_split: HashMap<String, String> = HashMap::new();
+    for split_name in ["train", "val", "test"] {
+        if let Some(arr) = s_val.get(split_name).and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(id) = item.as_str() {
+                    id_to_split.insert(id.to_string(), split_name.to_string());
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    if let Some(tracks) = m_val.get("tracks").and_then(|v| v.as_array()) {
+        for tr in tracks {
+            if let (Some(id), Some(cp)) = (
+                tr.get("id").and_then(|v| v.as_str()),
+                tr.get("corpus_path").and_then(|v| v.as_str()),
+            ) {
+                if let Some(sp) = id_to_split.get(id) {
+                    out.insert(cp.to_string(), sp.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 fn evaluate_piece(piece: &ReferencePiece, params: &TonalityTuningParams) -> (PieceEval, Vec<TonalitySegment>) {
@@ -708,6 +880,313 @@ fn print_summary(title: &str, agg: &AggregateEval) {
     println!("  Composite Objective: {:.4}", agg.objective);
 }
 
+#[derive(Debug, Serialize)]
+struct ExportSegment {
+    start_ms: u64,
+    end_ms: u64,
+    state: Option<u8>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportTrackEntry {
+    id: String,
+    label: String,
+    corpus_path: String,
+    composer: String,
+    work_key: String,
+    era_id: u8,
+    era_label: String,
+    duration_ms: u64,
+    num_frames: usize,
+    dtw_score: f32,
+    fine_cents: f32,
+    semitone_correction: i8,
+    human_home_state: u8,
+    auto_home_state: Option<u8>,
+    human_segments: Vec<ExportSegment>,
+    simple_v2_segments: Vec<ExportSegment>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExportManifest {
+    version: u32,
+    fps: usize,
+    chroma_dim: usize,
+    cqt_dim: usize,
+    min_align: f32,
+    tracks: Vec<ExportTrackEntry>,
+}
+
+fn key_to_state_u8(key: &TonalityKey) -> u8 {
+    match key.mode {
+        TonalityMode::Major => key.pitch_class % 12,
+        TonalityMode::Minor => 12 + (key.pitch_class % 12),
+    }
+}
+
+fn era_to_id(era: EraProfile) -> u8 {
+    match era {
+        EraProfile::BaroqueClassical => 0,
+        EraProfile::Romantic => 1,
+        EraProfile::PostTonal => 2,
+        EraProfile::Standard => 3,
+    }
+}
+
+fn write_f32_le(path: &Path, values: &[f32]) -> std::io::Result<()> {
+    let mut f = fs::File::create(path)?;
+    let mut buf = Vec::with_capacity(values.len() * 4);
+    for &v in values {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    f.write_all(&buf)
+}
+
+fn export_gpu_dataset(
+    tracks: &[ScannedTrack],
+    corpus_index: &[String],
+    out_dir: &Path,
+    min_align: f32,
+    max_per_piece: usize,
+    cancel: &AtomicBool,
+) {
+    let tracks_dir = out_dir.join("tracks");
+    fs::create_dir_all(&tracks_dir).expect("create export tracks dir");
+
+    // Collect up to `max_per_piece` distinct recordings per unique When-in-Rome movement
+    let mut grouped: BTreeMap<String, Vec<(&ScannedTrack, EraProfile)>> = BTreeMap::new();
+    for track in tracks {
+        if track.path.starts_with("remote://") {
+            continue;
+        }
+        let dur_ms = track.audio.duration_ms;
+        if !(30_000..=720_000).contains(&dur_ms) {
+            continue;
+        }
+        let hint = build_metadata_hint_from_track(track);
+        let Some(corpus_path) = match_when_in_rome_path(corpus_index, &hint) else {
+            continue;
+        };
+        if !Path::new(&track.path).is_file() {
+            continue;
+        }
+        let priors = parse_metadata_priors(&hint);
+        let entry = grouped.entry(corpus_path).or_default();
+        if entry.len() < max_per_piece.max(1) {
+            entry.push((track, priors.era));
+        }
+    }
+
+    let total_candidates: usize = grouped.values().map(|v| v.len()).sum();
+    println!(
+        "Exporting GPU dataset: {} unique When-in-Rome movements ({} candidate recordings, max {}/piece, min DTW >= {:.2})...",
+        grouped.len(),
+        total_candidates,
+        max_per_piece,
+        min_align
+    );
+
+    let simple_v2 = TonalityTuningParams::default();
+    let frame_ms = 1000u64 / ML_FRAMES_PER_SECOND as u64;
+    let mut manifest_entries: Vec<ExportTrackEntry> = Vec::new();
+    let mut processed = 0usize;
+    let mut skipped_dtw = 0usize;
+    let t0 = Instant::now();
+
+    for (corpus_path, rec_list) in grouped {
+        let Some(romantext) = load_or_fetch_when_in_rome_analysis_default(&corpus_path, cancel)
+        else {
+            continue;
+        };
+        let Some(parsed) = parse_romantext(&romantext) else {
+            continue;
+        };
+
+        let parts: Vec<&str> = corpus_path.split('/').collect();
+        let composer = parts
+            .get(2)
+            .copied()
+            .unwrap_or("Unknown")
+            .split(',')
+            .next()
+            .unwrap_or("Unknown")
+            .replace('_', " ");
+        let work_key = parts.iter().take(4).copied().collect::<Vec<_>>().join("/");
+        let label = short_corpus_label(&corpus_path);
+
+        for (track, era) in rec_list {
+            processed += 1;
+            let hint = build_metadata_hint_from_track(track);
+            let Ok((cached, raw_ml)) =
+                decode_audio_with_ml_features(Path::new(&track.path), track.audio.duration_ms, cancel)
+            else {
+                continue;
+            };
+            let Some(aligned) = align_cached_features_to_score(&hint, &cached, &parsed) else {
+                skipped_dtw += 1;
+                continue;
+            };
+            if aligned.alignment_score < min_align {
+                skipped_dtw += 1;
+                continue;
+            }
+
+            let extracted = raw_ml.fold_and_normalize(aligned.semitone_correction);
+            let n_frames = extracted.rms.len();
+            if n_frames < 40 {
+                continue;
+            }
+
+            // Also run Simple v2 baseline so the GPU script can report exact before/after metrics
+            let simple_snap = analyze_cached_features_with_params(
+                &label,
+                TonalityAnalysisMode::Simple,
+                TonalityEffectiveTier::Simple,
+                None,
+                &hint,
+                &cached,
+                &simple_v2,
+            );
+
+            // Build [T, 25] Option 1 features: bass_12 + upper_12 + normalized log-rms
+            let mut chroma25 = Vec::with_capacity(n_frames * 25);
+            for i in 0..n_frames {
+                chroma25.extend_from_slice(&extracted.bass_chroma[i]);
+                chroma25.extend_from_slice(&extracted.upper_chroma[i]);
+                let log_rms = ((1.0 + extracted.rms[i] * 50.0).ln() / 4.0).clamp(0.0, 1.5);
+                chroma25.push(log_rms);
+            }
+
+            // Build [T, 72] Option 2 CQT features
+            let mut cqt72 = Vec::with_capacity(n_frames * CQT_SEMITONE_BINS);
+            for frame in extracted.cqt_72.iter().take(n_frames) {
+                cqt72.extend_from_slice(frame);
+            }
+
+            // Build [T, 3] labels: [key_state (0..23|255), boundary (0|1), chord_root (0..11|255)]
+            let h_bounds = interior_boundaries(&aligned.segments);
+            // Precompute chord_root per aligned chord_event
+            let chord_roots: Vec<(u64, u64, u8)> = aligned
+                .chord_events
+                .iter()
+                .map(|ev| {
+                    let root = ev
+                        .key_label
+                        .as_deref()
+                        .and_then(aria_playback::tonality::parse_key_tag)
+                        .and_then(|k| roman_chord_root_pc(&k, &ev.chord))
+                        .unwrap_or(255);
+                    (ev.start_ms, ev.end_ms, root)
+                })
+                .collect();
+
+            let mut labels = Vec::with_capacity(n_frames * 3);
+            let mut chord_cursor = 0usize;
+            for i in 0..n_frames {
+                let t_ms = (i as u64) * frame_ms + frame_ms / 2;
+                let key_st = key_at_time(&aligned.segments, t_ms)
+                    .map(key_to_state_u8)
+                    .unwrap_or(255);
+                let is_bound = if h_bounds.iter().any(|&b| b.abs_diff(t_ms) <= 500) {
+                    1u8
+                } else {
+                    0u8
+                };
+                while chord_cursor + 1 < chord_roots.len()
+                    && chord_roots[chord_cursor].1 <= t_ms
+                {
+                    chord_cursor += 1;
+                }
+                let chord_root = chord_roots
+                    .get(chord_cursor)
+                    .filter(|(s, e, _)| t_ms >= *s && t_ms <= *e)
+                    .map(|(_, _, r)| *r)
+                    .unwrap_or(255);
+
+                labels.push(key_st);
+                labels.push(is_bound);
+                labels.push(chord_root);
+            }
+
+            let id = format!("track_{:04}", manifest_entries.len() + 1);
+            let track_out = tracks_dir.join(&id);
+            fs::create_dir_all(&track_out).expect("create track subdir");
+            write_f32_le(&track_out.join("chroma25.f32"), &chroma25).expect("write chroma25");
+            write_f32_le(&track_out.join("cqt72.f32"), &cqt72).expect("write cqt72");
+            fs::write(track_out.join("labels.u8"), &labels).expect("write labels");
+
+            let human_segments: Vec<ExportSegment> = aligned
+                .segments
+                .iter()
+                .map(|s| ExportSegment {
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    state: s.key.as_ref().map(key_to_state_u8),
+                })
+                .collect();
+            let simple_v2_segments: Vec<ExportSegment> = simple_snap
+                .segments
+                .iter()
+                .map(|s| ExportSegment {
+                    start_ms: s.start_ms,
+                    end_ms: s.end_ms,
+                    state: s.key.as_ref().map(key_to_state_u8),
+                })
+                .collect();
+
+            manifest_entries.push(ExportTrackEntry {
+                id,
+                label: label.clone(),
+                corpus_path: corpus_path.clone(),
+                composer: composer.clone(),
+                work_key: work_key.clone(),
+                era_id: era_to_id(era),
+                era_label: era.label().to_string(),
+                duration_ms: extracted.duration_ms,
+                num_frames: n_frames,
+                dtw_score: aligned.alignment_score,
+                fine_cents: extracted.fine_cents,
+                semitone_correction: aligned.semitone_correction,
+                human_home_state: key_to_state_u8(&aligned.home_key),
+                auto_home_state: simple_snap.home_key.as_ref().map(key_to_state_u8),
+                human_segments,
+                simple_v2_segments,
+            });
+
+            if manifest_entries.len().is_multiple_of(20) {
+                println!(
+                    "  exported {:3} tracks (scanned {}/{}, skipped_dtw={}, elapsed {:.1}s)",
+                    manifest_entries.len(),
+                    processed,
+                    total_candidates,
+                    skipped_dtw,
+                    t0.elapsed().as_secs_f32()
+                );
+            }
+        }
+    }
+
+    let manifest = ExportManifest {
+        version: 1,
+        fps: ML_FRAMES_PER_SECOND,
+        chroma_dim: 25,
+        cqt_dim: CQT_SEMITONE_BINS,
+        min_align,
+        tracks: manifest_entries,
+    };
+
+    let manifest_json = serde_json::to_string_pretty(&manifest).expect("serialize manifest");
+    fs::write(out_dir.join("manifest.json"), manifest_json).expect("write manifest.json");
+    println!(
+        "\nExport complete: {} verified tracks saved to {} in {:.1}s (skipped {} below DTW {:.2}).",
+        manifest.tracks.len(),
+        out_dir.display(),
+        t0.elapsed().as_secs_f32(),
+        skipped_dtw,
+        min_align
+    );
+}
+
 fn main() {
     let args = parse_args();
     let db_path = args
@@ -724,6 +1203,18 @@ fn main() {
     let corpus_index = load_or_fetch_when_in_rome_index_default(&cancel)
         .expect("failed to load When-in-Rome index (needs cache or network)");
     println!("When-in-Rome index has {} analysis files.", corpus_index.len());
+
+    if let Some(ref export_dir) = args.export_dataset {
+        export_gpu_dataset(
+            &tracks,
+            &corpus_index,
+            export_dir,
+            args.min_align,
+            args.max_per_piece,
+            &cancel,
+        );
+        return;
+    }
 
     let candidates = select_diverse_candidates(&tracks, &corpus_index, args.max_tracks * 8);
     println!(
@@ -748,8 +1239,19 @@ fn main() {
             continue;
         };
         let dur_hint = track.audio.duration_ms;
-        let Ok(features) = decode_audio_features(Path::new(&track.path), dur_hint, &cancel) else {
-            continue;
+        let features = if args.compare_models {
+            let Ok((cached, raw_ml)) =
+                decode_audio_with_ml_features(Path::new(&track.path), dur_hint, &cancel)
+            else {
+                continue;
+            };
+            cached.with_raw_ml(raw_ml)
+        } else {
+            let Ok(cached) = decode_audio_features(Path::new(&track.path), dur_hint, &cancel)
+            else {
+                continue;
+            };
+            cached
         };
         let Some(aligned) = align_cached_features_to_score(&hint, &features, &parsed) else {
             continue;
@@ -789,6 +1291,212 @@ fn main() {
     if refs.is_empty() {
         eprintln!("No aligned reference pieces found.");
         std::process::exit(1);
+    }
+
+    if args.compare_models {
+        let split_map = load_split_map_by_corpus_path();
+        let baseline = TonalityTuningParams::baseline_v1();
+        let simple_v2 = TonalityTuningParams::default();
+
+        // Warm up ONNX model compilation once before timing
+        let _ = aria_playback::tonality_cqt::forward_cqt_onnx(&[[0.0f32; CQT_SEMITONE_BINS]; 8]);
+
+        let mut v1_evals = Vec::with_capacity(refs.len());
+        let mut v2_evals = Vec::with_capacity(refs.len());
+        let mut tcn_evals = Vec::with_capacity(refs.len());
+        let mut cqt_evals = Vec::with_capacity(refs.len());
+        let mut tcn_ms_total = 0.0f64;
+        let mut cqt_ms_total = 0.0f64;
+
+        for piece in &refs {
+            let s1 = analyze_cached_features_with_params(
+                &piece.label,
+                TonalityAnalysisMode::Simple,
+                TonalityEffectiveTier::Simple,
+                None,
+                &piece.hint,
+                &piece.features,
+                &baseline,
+            );
+            v1_evals.push(evaluate_snapshot(piece, &s1));
+
+            let s2 = analyze_cached_features_with_params(
+                &piece.label,
+                TonalityAnalysisMode::Simple,
+                TonalityEffectiveTier::Simple,
+                None,
+                &piece.hint,
+                &piece.features,
+                &simple_v2,
+            );
+            v2_evals.push(evaluate_snapshot(piece, &s2));
+
+            let t_tcn = Instant::now();
+            let s_tcn = reanalyze_cached_features(
+                &piece.label,
+                TonalityAnalysisMode::NeuralTcn,
+                TonalityEffectiveTier::NeuralTcn,
+                None,
+                &piece.hint,
+                &piece.features,
+            );
+            tcn_ms_total += t_tcn.elapsed().as_secs_f64() * 1000.0;
+            tcn_evals.push(evaluate_snapshot(piece, &s_tcn));
+
+            let t_cqt = Instant::now();
+            let s_cqt = reanalyze_cached_features(
+                &piece.label,
+                TonalityAnalysisMode::NeuralCqt,
+                TonalityEffectiveTier::NeuralCqt,
+                None,
+                &piece.hint,
+                &piece.features,
+            );
+            cqt_ms_total += t_cqt.elapsed().as_secs_f64() * 1000.0;
+            cqt_evals.push(evaluate_snapshot(piece, &s_cqt));
+        }
+
+        print_summary("SIMPLE v1 (Pre-tuning DSP)", &aggregate_from_piece_evals(&v1_evals));
+        println!();
+        print_summary("SIMPLE v2 (Tuned DSP)", &aggregate_from_piece_evals(&v2_evals));
+        println!();
+        print_summary(
+            &format!("OPTION 1: NEURAL TCN (avg {:.1} ms/track)", tcn_ms_total / refs.len() as f64),
+            &aggregate_from_piece_evals(&tcn_evals),
+        );
+        println!();
+        print_summary(
+            &format!("OPTION 2: NEURAL CQT ONNX (avg {:.1} ms/track)", cqt_ms_total / refs.len() as f64),
+            &aggregate_from_piece_evals(&cqt_evals),
+        );
+
+        // Breakdown by split (Unseen val+test vs train) so generalization is transparent
+        let unseen_idx: Vec<usize> = refs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                matches!(
+                    split_map.get(&p.corpus_path).map(|s| s.as_str()),
+                    Some("val" | "test") | None
+                )
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let train_idx: Vec<usize> = refs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| split_map.get(&p.corpus_path).map(|s| s.as_str()) == Some("train"))
+            .map(|(i, _)| i)
+            .collect();
+
+        for (group_name, indices) in [
+            ("UNSEEN PIECES (val + test)", &unseen_idx),
+            ("TRAINING-SPLIT PIECES", &train_idx),
+        ] {
+            if indices.is_empty() {
+                continue;
+            }
+            println!("\n=== {group_name} (n = {}) ===", indices.len());
+            for (name, all) in [
+                ("Simple v1", &v1_evals),
+                ("Simple v2", &v2_evals),
+                ("Neural TCN", &tcn_evals),
+                ("Neural CQT", &cqt_evals),
+            ] {
+                let sub: Vec<PieceEval> = indices.iter().map(|&i| all[i].clone()).collect();
+                let a = aggregate_from_piece_evals(&sub);
+                println!(
+                    "  {:<10} | WAcc {:5.2}% | Exact {:5.2}% | Segs {:3}/{:<3} ({:.2}x) | BPrec {:5.1}% BRec {:5.1}% BF1 {:5.1}% | FP={:3}",
+                    name,
+                    a.weighted_acc * 100.0,
+                    a.exact_acc * 100.0,
+                    a.total_auto_segs,
+                    a.total_human_segs,
+                    a.total_auto_segs as f64 / a.total_human_segs.max(1) as f64,
+                    a.boundary_prec * 100.0,
+                    a.boundary_rec * 100.0,
+                    a.boundary_f1 * 100.0,
+                    a.total_fp_bounds
+                );
+            }
+        }
+
+        // Per-era breakdown
+        for era in [EraProfile::BaroqueClassical, EraProfile::Romantic] {
+            let indices: Vec<usize> = refs
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.era == era)
+                .map(|(i, _)| i)
+                .collect();
+            if indices.is_empty() {
+                continue;
+            }
+            println!("\n[Era: {} (n = {})]", era.label(), indices.len());
+            for (name, all) in [
+                ("Simple v1", &v1_evals),
+                ("Simple v2", &v2_evals),
+                ("Neural TCN", &tcn_evals),
+                ("Neural CQT", &cqt_evals),
+            ] {
+                let sub: Vec<PieceEval> = indices.iter().map(|&i| all[i].clone()).collect();
+                let a = aggregate_from_piece_evals(&sub);
+                println!(
+                    "  {:<10} | WAcc {:5.2}% | Exact {:5.2}% | Segs {:3}/{:<3} ({:.2}x) | BPrec {:5.1}% BRec {:5.1}% BF1 {:5.1}% | FP={:3}",
+                    name,
+                    a.weighted_acc * 100.0,
+                    a.exact_acc * 100.0,
+                    a.total_auto_segs,
+                    a.total_human_segs,
+                    a.total_auto_segs as f64 / a.total_human_segs.max(1) as f64,
+                    a.boundary_prec * 100.0,
+                    a.boundary_rec * 100.0,
+                    a.boundary_f1 * 100.0,
+                    a.total_fp_bounds
+                );
+            }
+        }
+
+        // Per-piece 4-way table
+        println!("\n=== PER-PIECE 4-WAY COMPARISON (36 Reference Pieces) ===");
+        println!(
+            "{:<36} | {:<4} | {:<5} | {:>3} | {:>14} | {:>23} | {:>23}",
+            "Piece", "Era", "Split", "Hum", "Segs v2/TCN/CQ", "WAcc  v2 / TCN / CQT", "Exact v2 / TCN / CQT"
+        );
+        println!("{}", "-".repeat(126));
+        for i in 0..refs.len() {
+            let piece = &refs[i];
+            let era_s = match piece.era {
+                EraProfile::BaroqueClassical => "B/Cl",
+                EraProfile::Romantic => "Rom",
+                EraProfile::PostTonal => "Post",
+                EraProfile::Standard => "Std",
+            };
+            let split_s = split_map
+                .get(&piece.corpus_path)
+                .map(|s| s.as_str())
+                .unwrap_or("new");
+            let e2 = &v2_evals[i];
+            let et = &tcn_evals[i];
+            let ec = &cqt_evals[i];
+            println!(
+                "{:<36} | {:<4} | {:<5} | {:>3} | {:>3} / {:>3} / {:>3} | {:5.1}% / {:5.1}% / {:5.1}% | {:5.1}% / {:5.1}% / {:5.1}%",
+                piece.label.chars().take(36).collect::<String>(),
+                era_s,
+                split_s,
+                piece.human_segments.len(),
+                e2.auto_segs,
+                et.auto_segs,
+                ec.auto_segs,
+                e2.weighted_acc * 100.0,
+                et.weighted_acc * 100.0,
+                ec.weighted_acc * 100.0,
+                e2.exact_acc * 100.0,
+                et.exact_acc * 100.0,
+                ec.exact_acc * 100.0,
+            );
+        }
+        return;
     }
 
     let all_ptrs: Vec<&ReferencePiece> = refs.iter().collect();

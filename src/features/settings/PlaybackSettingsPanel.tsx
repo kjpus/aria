@@ -129,7 +129,9 @@ export function PlaybackSettingsPanel({
               value={tonalityAnalysis}
             >
               <option value="none">None (Off — hide tonality UI)</option>
-              <option value="simple">Simple (Live audio + metadata priors)</option>
+              <option value="simple">Simple (DSP + metadata priors)</option>
+              <option value="neural_tcn">Neural TCN (Compact pure-Rust chroma model)</option>
+              <option value="neural_cqt">Neural CQT (ONNX 6-octave harmonic model)</option>
               <option value="detailed">Detailed (Score-aligned + Simple fallback)</option>
             </select>
           </div>
@@ -138,7 +140,11 @@ export function PlaybackSettingsPanel({
               ? 'Tonality analysis is turned off and all key/tonality UI elements are hidden.'
               : tonalityAnalysis === 'simple'
                 ? 'Tracks local keys and modulations in the background using classical metadata priors (home key, era, and historical pitch anchoring) without touching the real-time audio path.'
-                : 'Aligns playback to human-annotated RomanText scores (local .rntxt sidecars or the When-in-Rome classical corpus, cached locally) for measure-synced keys and Roman-numeral chords. Automatically falls back to Simple when no score matches.'}
+                : tonalityAnalysis === 'neural_tcn'
+                  ? 'Runs Aria’s embedded ~500 KB pure-Rust dilated TCN over split bass/treble chroma with boundary-aware Viterbi decoding for higher key accuracy and fewer false modulations.'
+                  : tonalityAnalysis === 'neural_cqt'
+                    ? 'Runs Aria’s embedded ~2.6 MB ONNX 6-octave log-CQT harmonic sequence model via pure-Rust tract-onnx for richer orchestral and chromatic texture analysis.'
+                    : 'Aligns playback to human-annotated RomanText scores (local .rntxt sidecars or the When-in-Rome classical corpus, cached locally) for measure-synced keys and Roman-numeral chords. Automatically falls back to Simple when no score matches.'}
           </p>
         </>
       ) : null}

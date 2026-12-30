@@ -26,6 +26,13 @@ src-tauri/gen/android/app/src/main/jniLibs/
 src-tauri/gen/android/local.properties
 src-tauri/gen/android/.idea/
 
+# ML training datasets, virtualenvs, and transfer bundles (keep source scripts tracked)
+ml/tonality/.venv/
+ml/tonality/dataset/
+ml/tonality/artifacts/
+ml/tonality/*.zip
+ml/tonality/__pycache__/
+
 # Editor and OS noise
 .DS_Store
 Thumbs.db

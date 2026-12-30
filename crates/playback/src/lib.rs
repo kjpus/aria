@@ -15,6 +15,9 @@ pub(crate) mod resample;
 pub mod score_align;
 mod service;
 pub mod tonality;
+pub mod tonality_cqt;
+pub mod tonality_features;
+pub mod tonality_tcn;
 
 pub use service::{
     PlaybackError, PlaybackPollResult, PlaybackPreferencesUpdate, PlaybackService,

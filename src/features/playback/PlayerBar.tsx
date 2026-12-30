@@ -146,7 +146,11 @@ export function PlayerBar({
         ? 'Detailed · Score-aligned'
         : trackTonality.requestedMode === 'detailed' && trackTonality.status === 'analyzing'
           ? 'Detailed · Matching score…'
-          : 'Simple · Live analysis';
+          : trackTonality.effectiveTier === 'neural_cqt'
+            ? 'Neural CQT · ONNX'
+            : trackTonality.effectiveTier === 'neural_tcn'
+              ? 'Neural TCN'
+              : 'Simple · Live analysis';
     const lines = [`Tonality (${tierDesc})`];
     if (trackTonality.scoreSource) {
       lines.push(`Score: ${trackTonality.scoreSource}`);
