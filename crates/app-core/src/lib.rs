@@ -237,6 +237,17 @@ impl AppCore {
         self.tonality.current_snapshot()
     }
 
+    pub async fn set_tonality_expanded(&self, expanded: bool) -> Option<TonalitySnapshot> {
+        let upgraded = self.tonality.set_expanded(expanded);
+        if upgraded {
+            let analysis_mode = self.settings.snapshot().await.tonality_analysis;
+            if analysis_mode != TonalityAnalysisMode::None {
+                self.trigger_tonality_for_current_track(analysis_mode);
+            }
+        }
+        self.tonality.current_snapshot()
+    }
+
     pub async fn set_tonality_home_key(
         &self,
         track_id: String,
@@ -1901,9 +1912,13 @@ impl AppCore {
                 loop {
                     match events.blocking_recv() {
                         Ok(AppEvent::Settings(settings)) => {
-                            if settings.tonality_analysis != current_mode {
+                            let prev_enabled = current_mode != TonalityAnalysisMode::None;
+                            let next_enabled = settings.tonality_analysis != TonalityAnalysisMode::None;
+                            if next_enabled != prev_enabled {
                                 current_mode = settings.tonality_analysis;
                                 core.trigger_tonality_for_current_track(current_mode);
+                            } else {
+                                current_mode = settings.tonality_analysis;
                             }
                         }
                         Ok(AppEvent::Playback(PlaybackEvent::SnapshotChanged(snapshot))) => {

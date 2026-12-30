@@ -117,34 +117,21 @@ export function PlaybackSettingsPanel({
 
       {onTonalityAnalysisChange ? (
         <>
-          <div className="field-stack">
-            <label className="field-label" htmlFor="tonality-analysis-select">
-              Tonality analysis
-            </label>
-            <select
-              id="tonality-analysis-select"
+          <label className="checkbox-row" htmlFor="tonality-analysis-checkbox">
+            <input
+              checked={tonalityAnalysis !== 'none'}
+              id="tonality-analysis-checkbox"
               onChange={(event) =>
-                onTonalityAnalysisChange(event.target.value as TonalityAnalysisMode)
+                onTonalityAnalysisChange(event.target.checked ? 'simple' : 'none')
               }
-              value={tonalityAnalysis}
-            >
-              <option value="none">None (Off — hide tonality UI)</option>
-              <option value="simple">Simple (DSP + metadata priors)</option>
-              <option value="neural_tcn">Neural TCN (Compact pure-Rust chroma model)</option>
-              <option value="neural_cqt">Neural CQT (ONNX 6-octave harmonic model)</option>
-              <option value="detailed">Detailed (Score-aligned + Simple fallback)</option>
-            </select>
-          </div>
+              type="checkbox"
+            />
+            <span>Enable tonality analysis</span>
+          </label>
           <p className="dialog-section__note">
             {tonalityAnalysis === 'none'
               ? 'Tonality analysis is turned off and all key/tonality UI elements are hidden.'
-              : tonalityAnalysis === 'simple'
-                ? 'Tracks local keys and modulations in the background using classical metadata priors (home key, era, and historical pitch anchoring) without touching the real-time audio path.'
-                : tonalityAnalysis === 'neural_tcn'
-                  ? 'Runs Aria’s embedded ~500 KB pure-Rust dilated TCN over split bass/treble chroma with boundary-aware Viterbi decoding for higher key accuracy and fewer false modulations.'
-                  : tonalityAnalysis === 'neural_cqt'
-                    ? 'Runs Aria’s embedded ~2.6 MB ONNX 6-octave log-CQT harmonic sequence model via pure-Rust tract-onnx for richer orchestral and chromatic texture analysis.'
-                    : 'Aligns playback to human-annotated RomanText scores (local .rntxt sidecars or the When-in-Rome classical corpus, cached locally) for measure-synced keys and Roman-numeral chords. Automatically falls back to Simple when no score matches.'}
+              : 'Runs lightweight live key tracking on the player strip while collapsed. Expanding the Tonality panel on desktop upgrades to Neural TCN and automatically refines with human-annotated scores (local .rntxt / When-in-Rome) or Neural CQT for symphonies and concertos, updating the player strip as well. Mobile uses lightweight Simple analysis.'}
           </p>
         </>
       ) : null}

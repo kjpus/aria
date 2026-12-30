@@ -116,12 +116,8 @@ export function TonalityAnalysisCard({
   const canSetHomeKey = Boolean(
     tonality &&
       tonality.trackId &&
-      (mode === 'simple' ||
-        mode === 'neural_tcn' ||
-        mode === 'neural_cqt' ||
-        tonality.effectiveTier === 'simple' ||
-        tonality.effectiveTier === 'neural_tcn' ||
-        tonality.effectiveTier === 'neural_cqt'),
+      tonality.effectiveTier !== 'detailed' &&
+      tonality.effectiveTier !== 'none',
   );
 
   useEffect(() => {
@@ -216,13 +212,11 @@ export function TonalityAnalysisCard({
     tonality?.effectiveTier === 'detailed' && !isAnalyzing && Boolean(tonality?.scoreSource);
   const tierLabel = isDetailedAligned
     ? 'Detailed (Score-aligned)'
-    : mode === 'detailed' && isAnalyzing
-      ? 'Detailed (Matching score…)'
-      : tonality?.effectiveTier === 'neural_cqt' || (mode === 'neural_cqt' && isAnalyzing)
-        ? 'Neural CQT (ONNX)'
-        : tonality?.effectiveTier === 'neural_tcn' || (mode === 'neural_tcn' && isAnalyzing)
-          ? 'Neural TCN'
-          : 'Simple (Live analysis)';
+    : tonality?.effectiveTier === 'neural_cqt'
+      ? 'Neural CQT (ONNX)'
+      : tonality?.effectiveTier === 'neural_tcn'
+        ? 'Neural TCN'
+        : 'Simple (Live analysis)';
 
   const headerAction = (
     <div className="tonality-card__header-summary">

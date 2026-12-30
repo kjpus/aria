@@ -1517,24 +1517,20 @@ fn build_neural_snapshot_from_cached(
         rotate_chroma_in_place(&mut global_chroma, semitone_correction);
     }
 
-    let (resolved_home, home_source, effective_home_conf) = resolve_movement_home_key(
-        &chroma_frames,
-        &cached.frame_energies,
-        &global_chroma,
-        &profiles,
-        priors,
-        true,
-    );
-
     let extracted = raw_ml.fold_and_normalize(semitone_correction);
-    let (effective_tier, seg_res) = match requested_mode {
+    let (effective_tier, neural_out) = match requested_mode {
         TonalityAnalysisMode::NeuralTcn => (
             TonalityEffectiveTier::NeuralTcn,
-            crate::tonality_tcn::infer_tcn_segments(&extracted, &resolved_home, effective_home_conf),
+            crate::tonality_tcn::get_embedded_tcn().map(|model| {
+                let input = crate::tonality_tcn::build_tcn_input(&extracted);
+                let (k_lp, b_p) = model.forward(&input);
+                (k_lp, b_p, model.viterbi_cfg)
+            }),
         ),
         TonalityAnalysisMode::NeuralCqt => (
             TonalityEffectiveTier::NeuralCqt,
-            crate::tonality_cqt::infer_cqt_segments(&extracted, &resolved_home, effective_home_conf),
+            crate::tonality_cqt::forward_cqt_onnx(&extracted.cqt_72)
+                .map(|(k_lp, b_p)| (k_lp, b_p, crate::tonality_cqt::CQT_VITERBI_CONFIG)),
         ),
         _ => (
             TonalityEffectiveTier::Simple,
@@ -1542,26 +1538,45 @@ fn build_neural_snapshot_from_cached(
         ),
     };
 
-    match seg_res {
-        Ok(segments) => TonalitySnapshot {
-            track_id: track_id.to_string(),
-            requested_mode,
-            effective_tier,
-            status: TonalityAnalysisStatus::Ready,
-            analyzed_ms: cached.duration_ms,
-            duration_ms: cached.duration_ms,
-            home_key: Some(resolved_home),
-            home_key_source: home_source,
-            era_profile: Some(priors.era.label().into()),
-            tuning_cents,
-            tuning_hz,
-            tuning_label,
-            score_source: None,
-            segments,
-            chord_events: Vec::new(),
-            stub_notice: None,
-            error: None,
-        },
+    match neural_out {
+        Ok((key_log_probs, boundary_probs, viterbi_cfg)) => {
+            let (resolved_home, home_source, effective_home_conf) =
+                crate::tonality_tcn::resolve_neural_home_key(
+                    &key_log_probs,
+                    &boundary_probs,
+                    &cached.frame_energies,
+                    priors,
+                    &viterbi_cfg,
+                    cached.duration_ms,
+                );
+            let segments = crate::tonality_tcn::decode_neural_viterbi_segments(
+                &key_log_probs,
+                &boundary_probs,
+                &resolved_home,
+                effective_home_conf,
+                &viterbi_cfg,
+                cached.duration_ms,
+            );
+            TonalitySnapshot {
+                track_id: track_id.to_string(),
+                requested_mode,
+                effective_tier,
+                status: TonalityAnalysisStatus::Ready,
+                analyzed_ms: cached.duration_ms,
+                duration_ms: cached.duration_ms,
+                home_key: Some(resolved_home),
+                home_key_source: home_source,
+                era_profile: Some(priors.era.label().into()),
+                tuning_cents,
+                tuning_hz,
+                tuning_label,
+                score_source: None,
+                segments,
+                chord_events: Vec::new(),
+                stub_notice: None,
+                error: None,
+            }
+        }
         Err(err) => build_snapshot_from_frames(
             track_id,
             requested_mode,

@@ -132,6 +132,7 @@ pub fn run() {
             commands::playback::get_playback_snapshot,
             commands::playback::get_tonality_snapshot,
             commands::playback::set_tonality_home_key,
+            commands::playback::set_tonality_expanded,
             commands::playback::play,
             commands::playback::play_track,
             commands::playback::add_to_queue,

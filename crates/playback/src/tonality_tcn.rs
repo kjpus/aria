@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use aria_domain::{TonalityKey, TonalityMode, TonalitySegment};
 
 use crate::{
-    tonality::{describe_key_relation, make_key, HomeKeyConfidence},
+    tonality::{describe_key_relation, make_key, HomeKeyConfidence, ParsedMetadataPriors},
     tonality_features::{ExtractedMlFeatures, ML_FRAMES_PER_SECOND},
 };
 
@@ -414,6 +414,187 @@ fn signed_fifths(a: u8, b: u8) -> i8 {
     d
 }
 
+/// Resolve the movement's home key directly from the neural model's per-frame key probabilities
+/// and unconstrained Viterbi bookends (opening + closing keys), combined with metadata priors.
+///
+/// This prevents a movement whose true tonic frames the piece (`C -> G (long) -> C -> G -> C`)
+/// from being mislabeled with the dominant as home key when raw global chroma favors the dominant.
+pub fn resolve_neural_home_key(
+    key_log_probs: &[[f32; 24]],
+    boundary_probs: &[f32],
+    frame_energies: &[f32],
+    priors: &ParsedMetadataPriors,
+    cfg: &NeuralViterbiConfig,
+    total_ms: u64,
+) -> (TonalityKey, Option<String>, Option<HomeKeyConfidence>) {
+    if let (Some(manual_key), Some(HomeKeyConfidence::Manual)) =
+        (&priors.home_key, priors.home_key_confidence)
+    {
+        return (
+            manual_key.clone(),
+            Some("Manual".into()),
+            Some(HomeKeyConfidence::Manual),
+        );
+    }
+
+    let n = key_log_probs.len();
+    if n == 0 {
+        return (
+            priors
+                .home_key
+                .clone()
+                .unwrap_or_else(|| make_key(0, TonalityMode::Major)),
+            priors.home_key_source.clone(),
+            priors.home_key_confidence,
+        );
+    }
+
+    // 1. Collect indices of non-silent frames (fallback to all frames if track is very quiet)
+    let active_indices: Vec<usize> = (0..n)
+        .filter(|&i| frame_energies.get(i).copied().unwrap_or(1.0) > 0.002)
+        .collect();
+    let active: Vec<usize> = if active_indices.len() >= 8 {
+        active_indices
+    } else {
+        (0..n).collect()
+    };
+
+    let m = active.len();
+    let edge_len = (m / 10).clamp(8, 40).min(m); // ~10% of track, 2–10 s at 4 Hz
+
+    let avg_probs = |indices: &[usize]| -> [f32; 24] {
+        let mut acc = [0.0f32; 24];
+        if indices.is_empty() {
+            return acc;
+        }
+        for &t in indices {
+            for s in 0..24 {
+                acc[s] += key_log_probs[t][s].exp();
+            }
+        }
+        let inv = 1.0 / indices.len() as f32;
+        for v in &mut acc {
+            *v *= inv;
+        }
+        acc
+    };
+
+    let global_prob = avg_probs(&active);
+    let opening_prob = avg_probs(&active[..edge_len]);
+    let closing_prob = avg_probs(&active[m - edge_len..]);
+
+    // 2. Unconstrained neural Viterbi decode to inspect opening & closing key segments
+    let neutral_home = make_key(0, TonalityMode::Major);
+    let neutral_cfg = NeuralViterbiConfig {
+        home_bias: 0.0,
+        ..*cfg
+    };
+    let prelim_segs = decode_neural_viterbi_segments_inner(
+        key_log_probs,
+        boundary_probs,
+        &neutral_home,
+        None,
+        &neutral_cfg,
+        total_ms,
+        false,
+    );
+    let first_seg_state = prelim_segs
+        .first()
+        .and_then(|s| s.key.as_ref())
+        .map(key_to_state);
+    let last_seg_state = prelim_segs
+        .last()
+        .and_then(|s| s.key.as_ref())
+        .map(key_to_state);
+
+    // 3. Score each candidate tonic from neural opening + closing + global evidence + bookend framing
+    let mut scores = [0.0f32; 24];
+    for s in 0..24 {
+        let mut sc = 0.35 * global_prob[s] + 0.30 * opening_prob[s] + 0.35 * closing_prob[s];
+        if first_seg_state == Some(s) && last_seg_state == Some(s) {
+            sc += 0.28;
+        } else if last_seg_state == Some(s) {
+            sc += 0.10;
+        } else if first_seg_state == Some(s) {
+            sc += 0.05;
+        }
+        scores[s] = sc;
+    }
+
+    let (neural_best_state, neural_best_score) = scores
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(idx, &sc)| (idx, sc))
+        .unwrap_or((0, 0.0));
+
+    match (&priors.home_key, priors.home_key_confidence) {
+        (Some(meta_key), Some(HomeKeyConfidence::MovementOrTag)) => {
+            let meta_state = key_to_state(meta_key);
+            let meta_score = scores[meta_state];
+            if neural_best_state != meta_state
+                && neural_best_score - meta_score >= 0.45
+                && meta_score < 0.20
+            {
+                (
+                    state_to_key(neural_best_state),
+                    Some("Neural (movement)".into()),
+                    Some(HomeKeyConfidence::MovementOrTag),
+                )
+            } else {
+                (
+                    meta_key.clone(),
+                    priors.home_key_source.clone(),
+                    Some(HomeKeyConfidence::MovementOrTag),
+                )
+            }
+        }
+
+        (Some(work_key), Some(HomeKeyConfidence::WorkLevel)) => {
+            let work_state = key_to_state(work_key);
+            let work_framed = first_seg_state == Some(work_state)
+                || last_seg_state == Some(work_state)
+                || opening_prob[work_state] >= 0.25
+                || closing_prob[work_state] >= 0.25;
+            let work_bonus = if work_framed { 0.18 } else { 0.03 };
+
+            let mut best_state = 0usize;
+            let mut best_score = f32::NEG_INFINITY;
+            for (s, &base) in scores.iter().enumerate() {
+                let mut sc = base;
+                if s == work_state {
+                    sc += work_bonus;
+                } else {
+                    let ks = state_to_key(s);
+                    let fifths = signed_fifths(work_key.circle_index, ks.circle_index).abs();
+                    if fifths <= 2 || ks.pitch_class == work_key.pitch_class {
+                        sc += 0.025;
+                    }
+                }
+                if sc > best_score {
+                    best_score = sc;
+                    best_state = s;
+                }
+            }
+
+            let resolved = state_to_key(best_state);
+            let source = if best_state == work_state {
+                Some("Neural + Work metadata".into())
+            } else {
+                let (roman, _rel, _cat) = describe_key_relation(work_key, &resolved);
+                Some(format!("Neural · {} of {}", roman, work_key.short_label))
+            };
+            (resolved, source, Some(HomeKeyConfidence::MovementOrTag))
+        }
+
+        _ => (
+            state_to_key(neural_best_state),
+            Some("Neural estimate".into()),
+            Some(HomeKeyConfidence::WorkLevel),
+        ),
+    }
+}
+
 /// Shared neural-emission Viterbi HMM decoder used by both Option 1 (`NeuralTcn`) and Option 2 (`NeuralCqt`).
 ///
 /// Matches `ml/tonality/metrics.py::viterbi_decode_neural` so offline GPU validation scores match
@@ -425,6 +606,26 @@ pub fn decode_neural_viterbi_segments(
     home_conf: Option<HomeKeyConfidence>,
     cfg: &NeuralViterbiConfig,
     total_ms: u64,
+) -> Vec<TonalitySegment> {
+    decode_neural_viterbi_segments_inner(
+        key_log_probs,
+        boundary_probs,
+        home_key,
+        home_conf,
+        cfg,
+        total_ms,
+        true,
+    )
+}
+
+fn decode_neural_viterbi_segments_inner(
+    key_log_probs: &[[f32; 24]],
+    boundary_probs: &[f32],
+    home_key: &TonalityKey,
+    home_conf: Option<HomeKeyConfidence>,
+    cfg: &NeuralViterbiConfig,
+    total_ms: u64,
+    use_home_return_discount: bool,
 ) -> Vec<TonalitySegment> {
     let n = key_log_probs.len();
     if n == 0 {
@@ -438,7 +639,7 @@ pub fn decode_neural_viterbi_segments(
     };
 
     // Build 24x24 music-theoretic transition penalty matrix with 20% home-return discount
-    let home_mult = 0.80f32;
+    let home_mult = if use_home_return_discount { 0.80f32 } else { 1.0f32 };
     let mut trans = [[0.0f32; 24]; 24];
     for (p, row) in trans.iter_mut().enumerate() {
         let kp = state_to_key(p);
@@ -654,5 +855,70 @@ mod tests {
             max_bnd_diff < 1e-4,
             "TCN boundary_probs diverged from PyTorch: max_diff={max_bnd_diff}"
         );
+    }
+
+    #[test]
+    fn neural_home_key_prefers_bookend_tonic_over_longer_dominant_section() {
+        // Simulate Haydn Piano Trio in C Finale: C (15s) -> G (55s) -> C (15s) -> G (40s) -> C (15s)
+        // Even though G major has more total frames (95s vs 45s), C major both opens and closes
+        // the movement (bookend tonic), so home key must resolve to C major (I-V-I-V-I).
+        let make_lp = |winner: usize| -> [f32; 24] {
+            let mut lp = [-4.5f32; 24];
+            lp[winner] = -0.15;
+            lp
+        };
+        let mut key_lps = Vec::new();
+        for (frames, st) in [(60, 0usize), (220, 7), (60, 0), (160, 7), (60, 0)] {
+            for _ in 0..frames {
+                key_lps.push(make_lp(st));
+            }
+        }
+        let bnd = vec![0.05f32; key_lps.len()];
+        let energies = vec![0.1f32; key_lps.len()];
+        let cfg = NeuralViterbiConfig {
+            close_pen: 12.0,
+            distant_pen: 21.6,
+            boundary_alpha: 0.6,
+            home_bias: 0.0,
+            min_segment_ms: 5_000,
+            brief_return_merge_ms: 16_000,
+        };
+
+        // Even with ZERO metadata priors, bookend C major must beat G major
+        let priors_none = ParsedMetadataPriors {
+            home_key: None,
+            home_key_source: None,
+            home_key_confidence: None,
+            era: crate::tonality::EraProfile::BaroqueClassical,
+            allow_baroque_pitch: false,
+        };
+        let (home_none, _, _) = resolve_neural_home_key(
+            &key_lps,
+            &bnd,
+            &energies,
+            &priors_none,
+            &cfg,
+            (key_lps.len() as u64) * 250,
+        );
+        assert_eq!(home_none.label, "C major");
+
+        // And with WorkLevel "in C" metadata, it also resolves cleanly to C major
+        let priors_work = ParsedMetadataPriors {
+            home_key: Some(make_key(0, TonalityMode::Major)),
+            home_key_source: Some("Work metadata".into()),
+            home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
+            era: crate::tonality::EraProfile::BaroqueClassical,
+            allow_baroque_pitch: false,
+        };
+        let (home_work, src_work, _) = resolve_neural_home_key(
+            &key_lps,
+            &bnd,
+            &energies,
+            &priors_work,
+            &cfg,
+            (key_lps.len() as u64) * 250,
+        );
+        assert_eq!(home_work.label, "C major");
+        assert_eq!(src_work.as_deref(), Some("Neural + Work metadata"));
     }
 }

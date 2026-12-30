@@ -48,7 +48,8 @@ type PlayerPaneProps = {
   aiNotesSettings?: AiNotesSettings;
   tonalityMode?: TonalityAnalysisMode;
   tonality?: TonalitySnapshot | null;
-  tonalityExpandNonce?: number;
+  isTonalityCollapsed?: boolean;
+  onTonalityCollapsedChange?: (collapsed: boolean) => void;
   isMobile?: boolean;
   onClose: () => void;
   onOpenAlbum?: (albumId: string) => void;
@@ -66,22 +67,14 @@ function PlayerPaneImpl({
   aiNotesSettings,
   tonalityMode = 'simple',
   tonality = null,
-  tonalityExpandNonce = 0,
+  isTonalityCollapsed = true,
+  onTonalityCollapsedChange,
   isMobile: _isMobile,
   onClose,
   onOpenAlbum,
   onSeek,
 }: PlayerPaneProps) {
   const [isBackgroundCollapsed, setIsBackgroundCollapsed] = useState(true);
-  const [isTonalityCollapsed, setIsTonalityCollapsed] = useState(true);
-  const lastExpandNonceRef = useRef(tonalityExpandNonce);
-
-  useEffect(() => {
-    if (tonalityExpandNonce > lastExpandNonceRef.current) {
-      lastExpandNonceRef.current = tonalityExpandNonce;
-      setIsTonalityCollapsed(false);
-    }
-  }, [tonalityExpandNonce]);
 
   const [compositionNotes, setCompositionNotes] = useState<ContextNotesResponse | null>(null);
   const [compositionLoading, setCompositionLoading] = useState(false);
@@ -754,7 +747,7 @@ function PlayerPaneImpl({
               {tonalityMode !== 'none' ? (
                 <PlayerPaneInlineTonalityRow
                   activeTrackId={currentTrack?.id ?? playback.currentTrack?.id ?? null}
-                  onExpandTonality={() => setIsTonalityCollapsed(false)}
+                  onExpandTonality={() => onTonalityCollapsedChange?.(false)}
                   tonality={tonality}
                 />
               ) : null}
@@ -1329,7 +1322,7 @@ function PlayerPaneImpl({
               : (currentTrack?.audio.durationMs ?? 0)
           }
           mode={tonalityMode}
-          onCollapsedChange={setIsTonalityCollapsed}
+          onCollapsedChange={(collapsed) => onTonalityCollapsedChange?.(collapsed)}
           onSeek={(ms) => onSeek?.(ms)}
           tonality={
             tonality &&
@@ -1399,7 +1392,8 @@ function arePlayerPanePropsEqual(
   if (
     prev.tonalityMode !== next.tonalityMode ||
     prev.tonality !== next.tonality ||
-    prev.tonalityExpandNonce !== next.tonalityExpandNonce
+    prev.isTonalityCollapsed !== next.isTonalityCollapsed ||
+    prev.onTonalityCollapsedChange !== next.onTonalityCollapsedChange
   ) {
     return false;
   }

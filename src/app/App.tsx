@@ -83,6 +83,7 @@ import {
   updateAutoSyncOnStartup,
   updateRemoteStorageOnly,
   updateAndroidAutoTitleScroll,
+  setTonalityExpanded,
   updateTonalityAnalysisMode,
   updateTrackTableSettings,
   pickPlaylistFile,
@@ -276,7 +277,17 @@ export function App() {
   }
 
   const [tonality, setTonality] = useState<TonalitySnapshot | null>(null);
-  const [tonalityExpandNonce, setTonalityExpandNonce] = useState(0);
+  const [isTonalityCollapsed, setIsTonalityCollapsed] = useState(true);
+
+  const handleTonalityCollapsedChange = useCallback(
+    (collapsed: boolean) => {
+      setIsTonalityCollapsed(collapsed);
+      if (!isAndroidPlatform) {
+        void setTonalityExpanded(!collapsed).catch(() => {});
+      }
+    },
+    [isAndroidPlatform],
+  );
 
   const handleOpenTonality = useCallback(() => {
     setActivePane((current) => {
@@ -285,8 +296,8 @@ export function App() {
       }
       return 'player';
     });
-    setTonalityExpandNonce((n) => n + 1);
-  }, []);
+    handleTonalityCollapsedChange(false);
+  }, [handleTonalityCollapsedChange]);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [highlightTrackId, setHighlightTrackId] = useState<string | null>(null);
   const [sessionExportTags, setSessionExportTags] = useState<string[]>([]);
@@ -2577,9 +2588,10 @@ export function App() {
                 onPrevious={handlePreviousTrack}
                 onSeek={handleSeek}
                 onStop={handleStop}
+                isTonalityCollapsed={isTonalityCollapsed}
+                onTonalityCollapsedChange={handleTonalityCollapsedChange}
                 playback={bootstrap.playback}
                 tonality={tonality}
-                tonalityExpandNonce={tonalityExpandNonce}
                 tonalityMode={bootstrap.settings.tonalityAnalysis ?? 'simple'}
               />
             ) : null}

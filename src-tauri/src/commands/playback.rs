@@ -31,6 +31,14 @@ pub async fn set_tonality_home_key(
 }
 
 #[tauri::command]
+pub async fn set_tonality_expanded(
+    state: State<'_, AppState>,
+    expanded: bool,
+) -> Result<Option<TonalitySnapshot>, CommandError> {
+    Ok(state.core.set_tonality_expanded(expanded).await)
+}
+
+#[tauri::command]
 pub async fn play(state: State<'_, AppState>) -> Result<PlaybackSnapshot, CommandError> {
     Ok(state.core.play().await?)
 }

@@ -1636,6 +1636,17 @@ export async function setTonalityHomeKey(
   });
 }
 
+export async function setTonalityExpanded(
+  expanded: boolean,
+): Promise<import('../types/aria').TonalitySnapshot | null> {
+  if (!isTauriRuntime) {
+    return null;
+  }
+  return invoke<import('../types/aria').TonalitySnapshot | null>('set_tonality_expanded', {
+    expanded,
+  });
+}
+
 export async function updateAndroidAutoTitleScroll(
   enabled: boolean,
 ): Promise<SettingsSnapshot> {
