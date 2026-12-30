@@ -324,6 +324,7 @@ export function SettingsPane({
           collapsed={collapsedCards.has('playback')}
           collapsible
           currentOutputDevice={currentOutputDevice}
+          isAndroid={isAndroid}
           onAndroidAutoTitleScrollChange={onAndroidAutoTitleScrollChange}
           onChange={onPlaybackPreferencesChange}
           onCollapsedChange={(isCollapsed) => setCardCollapsed('playback', isCollapsed)}

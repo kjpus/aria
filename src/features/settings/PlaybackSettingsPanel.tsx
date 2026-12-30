@@ -12,6 +12,7 @@ type PlaybackSettingsPanelProps = {
   onChange: (playback: PlaybackPreferences) => void;
   androidAutoTitleScroll?: boolean;
   onAndroidAutoTitleScrollChange?: (enabled: boolean) => void;
+  isAndroid?: boolean;
   tonalityAnalysis?: TonalityAnalysisMode;
   onTonalityAnalysisChange?: (mode: TonalityAnalysisMode) => void;
   collapsible?: boolean;
@@ -26,6 +27,7 @@ export function PlaybackSettingsPanel({
   onChange,
   androidAutoTitleScroll = true,
   onAndroidAutoTitleScrollChange,
+  isAndroid = false,
   tonalityAnalysis = 'simple',
   onTonalityAnalysisChange,
   collapsible = false,
@@ -136,7 +138,7 @@ export function PlaybackSettingsPanel({
         </>
       ) : null}
 
-      {onAndroidAutoTitleScrollChange ? (
+      {isAndroid && onAndroidAutoTitleScrollChange ? (
         <>
           <label className="checkbox-row" htmlFor="android-auto-title-scroll-checkbox">
             <input

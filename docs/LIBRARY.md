@@ -97,7 +97,7 @@ Aria reads tags with `lofty` and supplements generic tag iteration with format-s
 - **Tag name normalization:** Uppercases standard tag keys while preserving the canonical `com.apple.iTunes` namespace casing for MP4 freeform atoms (`----:com.apple.iTunes:<NAME>`).
 - **Format-specific raw-tag recovery:**
   - **FLAC, Ogg Vorbis, Opus:** Merges raw `VorbisComments` so custom classical tags like `ENSEMBLE` and `WORKCOMPOSER` are always preserved.
-  - **MP4 / M4A:** Merges raw `Ilst` freeform atoms (`----:<mean>:<name>`) so custom iTunes freeform classical tags (`----:com.apple.iTunes:ENSEMBLE`, `CONDUCTOR`, `SOLOIST`, `CATALOGNUMBER`, etc.) are preserved even when `lofty`'s generic `Tag` view omits them.
+  - **MP4 / M4A:** Merges both raw `Ilst` freeform atoms (`----:<mean>:<name>`) and printable FourCC text atoms (`©con`, `©url`, `isrc`, etc.) so custom iTunes freeform classical tags (`----:com.apple.iTunes:ENSEMBLE`, `GENRE`, `CONDUCTOR`, `SOLOIST`, `CATALOGNUMBER`, etc.) and FourCC tags omitted by `lofty`'s generic `Tag` view (such as Mp3tag's `©con` conductor atom) are always preserved.
 
 ## Per-Format Database Field Mappings
 
@@ -135,8 +135,8 @@ Each `LibraryFieldMapping` has:
 | `title` | `TITLE` | `TIT2`, `TITLE` | `©NAM`, `TITLE` | `TIT2`, `INAM` (WAV) / `NAME` (AIFF), `TITLE` |
 | `catalog` | `CATALOGNUMBER`, `CATALOG` | `CATALOGNUMBER`, `CATALOG` | `----:com.apple.iTunes:CATALOGNUMBER`, `----:com.apple.iTunes:CATALOG`, `CATALOGNUMBER`, `CATALOG` | `CATALOGNUMBER`, `CATALOG` |
 | `composer` | `COMPOSER`, `WORKCOMPOSER`, `COMPOSERSORT` | `TCOM`, `COMPOSER`, `WORKCOMPOSER`, `COMPOSERSORT` | `©WRT`, `COMPOSER`, `----:com.apple.iTunes:COMPOSER`, `WORKCOMPOSER`, `COMPOSERSORT` | `TCOM`, `IMUS` (WAV), `COMPOSER`, `WORKCOMPOSER`, `COMPOSERSORT` |
-| `genre` | `GENRE` | `TCON`, `GENRE` | `©GEN`, `GNRE`, `GENRE` | `TCON`, `IGNR` (WAV), `GENRE` |
-| `conductor` | `CONDUCTOR` | `TPE3`, `CONDUCTOR` | `----:com.apple.iTunes:CONDUCTOR`, `CONDUCTOR` | `TPE3`, `CONDUCTOR` |
+| `genre` | `GENRE` | `TCON`, `GENRE` | `©GEN`, `GNRE`, `----:com.apple.iTunes:GENRE`, `GENRE` | `TCON`, `IGNR` (WAV), `GENRE` |
+| `conductor` | `CONDUCTOR` | `TPE3`, `CONDUCTOR` | `----:com.apple.iTunes:CONDUCTOR`, `©CON`, `CONDUCTOR` | `TPE3`, `CONDUCTOR` |
 | `ensemble` | `ENSEMBLE`, `ORCHESTRA`, `BAND`, `CHOIR`, `CHORUS` | `BAND`, `ORCHESTRA`, `ENSEMBLE`, `CHOIR`, `CHORUS` | `----:com.apple.iTunes:ENSEMBLE`, `ORCHESTRA`, `BAND`, `CHOIR`, plus plain fallbacks | `BAND`, `ORCHESTRA`, `ENSEMBLE`, `CHOIR`, `CHORUS` |
 | `soloist` | `SOLOIST`, `PERFORMER`, `ARTIST`, `ALBUMARTIST` | `SOLOIST`, `TPE1`, `ARTIST`, `PERFORMER`, `TPE2`, `ALBUMARTIST` | `----:com.apple.iTunes:SOLOIST`, `PERFORMER`, `SOLOIST`, `PERFORMER`, `©ART`, `ARTIST`, `AART`, `ALBUMARTIST` | `SOLOIST`, `TPE1`, `IART` (WAV) / `AUTH` (AIFF), `ARTIST`, `PERFORMER`, `TPE2`, `ALBUMARTIST` |
 | `year` | `DATE`, `YEAR` | `TDRC`, `TYER`, `TDOR`, `DATE`, `YEAR` | `©DAY`, `DATE`, `YEAR` | `TDRC`, `TYER`, `ICRD` (WAV), `DATE`, `YEAR` |
