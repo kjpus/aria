@@ -144,6 +144,7 @@ impl ExclusivePlayer {
         start_position: Duration,
         start_paused: bool,
         volume: f32,
+        visualizer_tap: Arc<crate::visualizer::VisualizerTap>,
     ) -> Result<Self, PlaybackError> {
         let endpoint_id = wasapi_endpoint_id(device_id).ok_or_else(|| {
             PlaybackError::Output(format!("unsupported Windows device id: {device_id}"))
@@ -172,6 +173,7 @@ impl ExclusivePlayer {
                     state_for_thread,
                     command_rx,
                     init_tx,
+                    visualizer_tap,
                 );
             })
             .map_err(|error| PlaybackError::Output(error.to_string()))?;
@@ -642,6 +644,7 @@ fn run_exclusive_thread(
     state: Arc<ExclusiveState>,
     commands: Receiver<ExclusiveCommand>,
     init_tx: Sender<Result<(), PlaybackError>>,
+    visualizer_tap: Arc<crate::visualizer::VisualizerTap>,
 ) {
     let com_initialized = unsafe { Com::CoInitializeEx(None, Com::COINIT_MULTITHREADED).is_ok() };
     let mmcss = register_current_thread_for_audio();
@@ -687,6 +690,7 @@ fn run_exclusive_thread(
             &state,
             &mut frames_rendered,
             &mut staging_buffer,
+            &visualizer_tap,
         ) {
             Ok(finished) => source_finished = finished,
             Err(error) => {
@@ -772,6 +776,7 @@ fn run_exclusive_thread(
                     &state,
                     &mut frames_rendered,
                     &mut staging_buffer,
+                    &visualizer_tap,
                 ) {
                     Ok(finished) => source_finished = finished,
                     Err(error) => {
@@ -992,6 +997,7 @@ fn fill_render_buffer(
     state: &ExclusiveState,
     frames_rendered: &mut u64,
     staging: &mut Vec<u8>,
+    visualizer_tap: &crate::visualizer::VisualizerTap,
 ) -> Result<bool, PlaybackError> {
     let byte_count = frames_available as usize * output_format.block_align() as usize;
     // Pull and process PCM bytes BEFORE acquiring the hardware WASAPI render buffer
@@ -1002,6 +1008,16 @@ fn fill_render_buffer(
     }
     staging.fill(0);
     let bytes_written = consumer.copy_next_bytes_into(staging)?;
+
+    if bytes_written > 0 && visualizer_tap.is_enabled() {
+        visualizer_tap.push_pcm_le_bytes(
+            &staging[..bytes_written],
+            output_format.container_bits(),
+            output_format.kind == WasapiSampleKind::F32,
+            output_format.channels,
+            output_format.sample_rate,
+        );
+    }
 
     let volume = current_volume(state);
     if bytes_written > 0 && volume < 0.999_9 {

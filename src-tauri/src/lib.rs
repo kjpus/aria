@@ -97,6 +97,23 @@ pub fn run() {
                 }
             });
 
+            #[cfg(not(target_os = "android"))]
+            {
+                let vis_app_handle = app.handle().clone();
+                let mut vis_events = setup_core.subscribe_visualizer();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        match vis_events.recv().await {
+                            Ok(frame) => {
+                                let _ = vis_app_handle.emit("aria://visualizer-frame", frame);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -131,6 +148,8 @@ pub fn run() {
             commands::library::rescan_tracks,
             commands::playback::get_playback_snapshot,
             commands::playback::get_tonality_snapshot,
+            commands::playback::get_track_waveform,
+            commands::playback::set_visualizer_active,
             commands::playback::set_tonality_home_key,
             commands::playback::set_tonality_expanded,
             commands::playback::play,

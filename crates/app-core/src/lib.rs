@@ -76,6 +76,7 @@ mod playlist_import;
 mod remote_secrets;
 pub mod score_source;
 mod tonality_worker;
+mod visualizer_worker;
 
 use context::ContextService;
 
@@ -91,6 +92,7 @@ use remote_secrets::{
 };
 pub use tonality_worker::build_metadata_hint_from_track;
 use tonality_worker::TonalityCoordinator;
+use visualizer_worker::{VisualizerCoordinator, WaveformCoordinator};
 
 static GLOBAL_PENDING_GDRIVE_AUTH: Mutex<Option<PendingAuthFlow>> = Mutex::const_new(None);
 static GLOBAL_LAST_COMPLETED_GDRIVE_TARGET: Mutex<Option<RemoteTarget>> = Mutex::const_new(None);
@@ -107,6 +109,8 @@ pub struct AppCore {
     cache_manager: Arc<RemoteCacheManager>,
     prefetcher: Arc<PlaybackPrefetcher>,
     tonality: Arc<TonalityCoordinator>,
+    visualizer: Arc<VisualizerCoordinator>,
+    waveform: Arc<WaveformCoordinator>,
 }
 
 impl AppCore {
@@ -170,6 +174,8 @@ impl AppCore {
             cache_manager,
             prefetcher,
             tonality: Arc::new(TonalityCoordinator::new()),
+            visualizer: Arc::new(VisualizerCoordinator::new()),
+            waveform: Arc::new(WaveformCoordinator::new()),
         };
 
         let current_library = core.library.snapshot_now();
@@ -188,11 +194,25 @@ impl AppCore {
         core.spawn_portable_playlist_sync_worker();
         core.spawn_catalog_export_worker();
         core.spawn_tonality_worker();
+        core.visualizer.spawn_worker(core.playback.clone());
+        core.spawn_waveform_worker();
         Ok(core)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AppEvent> {
         self.events.subscribe()
+    }
+
+    pub fn subscribe_visualizer(&self) -> broadcast::Receiver<aria_domain::VisualizerFrame> {
+        self.visualizer.subscribe()
+    }
+
+    pub fn set_visualizer_active(&self, active: bool) {
+        self.visualizer.set_active(active, &self.playback);
+    }
+
+    pub fn track_waveform_snapshot(&self) -> Option<aria_domain::TrackWaveformSnapshot> {
+        self.waveform.current_snapshot()
     }
 
     pub async fn bootstrap(&self) -> AppBootstrap {
@@ -226,6 +246,8 @@ impl AppCore {
     }
 
     pub fn shutdown(&self) {
+        self.visualizer.shutdown(&self.playback);
+        self.waveform.cancel_and_clear(&self.events);
         self.tonality.cancel_and_clear(&self.events);
         self.playback.shutdown();
     }
@@ -1945,6 +1967,88 @@ impl AppCore {
             })
             .expect("failed to spawn aria-tonality-coord worker");
     }
+
+    #[cfg(not(target_os = "android"))]
+    fn trigger_waveform_for_current_track(&self) {
+        let Some(req) = self.playback.current_track_request() else {
+            self.waveform.cancel_and_clear(&self.events);
+            return;
+        };
+
+        let track_id = req.queue_item.id.clone();
+        let track_details = self.library.track_by_id_now(&track_id);
+
+        let duration_ms = if req.queue_item.duration_ms > 0 {
+            req.queue_item.duration_ms
+        } else {
+            track_details
+                .as_ref()
+                .map(|t| t.audio.duration_ms)
+                .unwrap_or(0)
+        };
+
+        let audio_path = if !req.path.is_empty() && !req.path.starts_with("remote://") {
+            Some(std::path::PathBuf::from(&req.path))
+        } else if let Some(cached) = self.cache_manager.try_get_cached_path_in_memory(&track_id) {
+            Some(cached)
+        } else {
+            track_details
+                .as_ref()
+                .filter(|t| !t.path.starts_with("remote://"))
+                .map(|t| std::path::PathBuf::from(&t.path))
+        };
+
+        self.waveform.ensure_track_waveform(
+            track_id,
+            audio_path,
+            duration_ms,
+            self.events.clone(),
+        );
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn spawn_waveform_worker(&self) {
+        let core = self.clone();
+        let mut events = self.events.subscribe();
+
+        std::thread::Builder::new()
+            .name("aria-waveform-coord".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let mut last_track_id: Option<String> = None;
+
+                if let Some(req) = core.playback.current_track_request() {
+                    last_track_id = Some(req.queue_item.id.clone());
+                    core.trigger_waveform_for_current_track();
+                }
+
+                loop {
+                    match events.blocking_recv() {
+                        Ok(AppEvent::Playback(PlaybackEvent::SnapshotChanged(snapshot))) => {
+                            let next_track_id = snapshot.current_track.as_ref().map(|t| t.id.clone());
+                            let track_changed = next_track_id != last_track_id;
+                            let needs_retry_on_play = snapshot.status == PlaybackStatus::Playing
+                                && next_track_id
+                                    .as_deref()
+                                    .is_some_and(|id| !core.waveform.is_ready_or_active_for(id));
+                            if track_changed || needs_retry_on_play {
+                                last_track_id = next_track_id;
+                                core.trigger_waveform_for_current_track();
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            core.trigger_waveform_for_current_track();
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            })
+            .expect("failed to spawn aria-waveform-coord worker");
+    }
+
+    #[cfg(target_os = "android")]
+    fn spawn_waveform_worker(&self) {}
 
     fn spawn_catalog_export_worker(&self) {
         let core = self.clone();

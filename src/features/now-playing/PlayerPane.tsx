@@ -6,6 +6,7 @@ import {
   findActiveTonalitySegment,
   tonalityCategoryClass,
 } from './TonalityAnalysisCard';
+import { VisualizerCard } from './VisualizerCard';
 import { WikipediaArticleSections } from './WikipediaArticleSections';
 import {
   AI_DEPTH_OPTIONS,
@@ -27,6 +28,7 @@ import type {
   ScannedTrack,
   TonalityAnalysisMode,
   TonalitySnapshot,
+  VisualizerMode,
 } from '../../types/aria';
 import {
   albumIdForTrack,
@@ -50,6 +52,12 @@ type PlayerPaneProps = {
   tonality?: TonalitySnapshot | null;
   isTonalityCollapsed?: boolean;
   onTonalityCollapsedChange?: (collapsed: boolean) => void;
+  visualizerMode?: VisualizerMode;
+  isVisualizerCollapsed?: boolean;
+  isVisualizerTheaterOpen?: boolean;
+  onVisualizerModeChange?: (mode: VisualizerMode) => void;
+  onVisualizerCollapsedChange?: (collapsed: boolean) => void;
+  onVisualizerTheaterOpenChange?: (open: boolean) => void;
   isMobile?: boolean;
   onClose: () => void;
   onOpenAlbum?: (albumId: string) => void;
@@ -69,12 +77,47 @@ function PlayerPaneImpl({
   tonality = null,
   isTonalityCollapsed = true,
   onTonalityCollapsedChange,
-  isMobile: _isMobile,
+  visualizerMode = 'spectrum',
+  isVisualizerCollapsed = true,
+  isVisualizerTheaterOpen = false,
+  onVisualizerModeChange,
+  onVisualizerCollapsedChange,
+  onVisualizerTheaterOpenChange,
+  isMobile = false,
   onClose,
   onOpenAlbum,
+  onPlay,
+  onStop,
+  onPrevious,
+  onNext,
   onSeek,
 }: PlayerPaneProps) {
   const [isBackgroundCollapsed, setIsBackgroundCollapsed] = useState(true);
+  const [isTouchOrNarrowViewport, setIsTouchOrNarrowViewport] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      Boolean((window as any).AriaAndroid) ||
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+      (typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse), (max-width: 768px)').matches)
+    );
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia('(pointer: coarse), (max-width: 768px)');
+    const update = () => {
+      setIsTouchOrNarrowViewport(
+        Boolean((window as any).AriaAndroid) ||
+          /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+          media.matches,
+      );
+    };
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
+
+  const showDesktopVisualizer = !isMobile && !isTouchOrNarrowViewport;
 
   const [compositionNotes, setCompositionNotes] = useState<ContextNotesResponse | null>(null);
   const [compositionLoading, setCompositionLoading] = useState(false);
@@ -756,6 +799,39 @@ function PlayerPaneImpl({
         </div>
       </SectionCard>
 
+      {showDesktopVisualizer ? (
+        <VisualizerCard
+          artSrc={art}
+          collapsed={isVisualizerCollapsed}
+          credits={[composer, conductor, ensemble, soloist].filter(Boolean).join(' • ')}
+          durationMs={
+            (playback.currentTrack?.durationMs ?? 0) > 0
+              ? playback.currentTrack!.durationMs
+              : (currentTrack?.audio.durationMs ?? 0)
+          }
+          isTheaterOpen={isVisualizerTheaterOpen}
+          mode={visualizerMode}
+          onCollapsedChange={(nextCollapsed) => onVisualizerCollapsedChange?.(nextCollapsed)}
+          onModeChange={(nextMode) => onVisualizerModeChange?.(nextMode)}
+          onNext={onNext}
+          onPlay={onPlay}
+          onPrevious={onPrevious}
+          onStop={onStop}
+          onTheaterOpenChange={(open) => onVisualizerTheaterOpenChange?.(open)}
+          playback={playback}
+          title={movement || title}
+          tonality={
+            tonality &&
+            tonality.trackId === (currentTrack?.id ?? playback.currentTrack?.id ?? '')
+              ? tonality
+              : null
+          }
+          tonalityMode={tonalityMode}
+          trackId={currentTrack?.id ?? playback.currentTrack?.id ?? null}
+          work={work}
+        />
+      ) : null}
+
       <SectionCard
         collapsed={isBackgroundCollapsed}
         collapsible
@@ -1393,7 +1469,13 @@ function arePlayerPanePropsEqual(
     prev.tonalityMode !== next.tonalityMode ||
     prev.tonality !== next.tonality ||
     prev.isTonalityCollapsed !== next.isTonalityCollapsed ||
-    prev.onTonalityCollapsedChange !== next.onTonalityCollapsedChange
+    prev.onTonalityCollapsedChange !== next.onTonalityCollapsedChange ||
+    prev.visualizerMode !== next.visualizerMode ||
+    prev.isVisualizerCollapsed !== next.isVisualizerCollapsed ||
+    prev.isVisualizerTheaterOpen !== next.isVisualizerTheaterOpen ||
+    prev.onVisualizerModeChange !== next.onVisualizerModeChange ||
+    prev.onVisualizerCollapsedChange !== next.onVisualizerCollapsedChange ||
+    prev.onVisualizerTheaterOpenChange !== next.onVisualizerTheaterOpenChange
   ) {
     return false;
   }

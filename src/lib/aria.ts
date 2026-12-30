@@ -1654,6 +1654,56 @@ export async function setTonalityExpanded(
   });
 }
 
+export const VISUALIZER_EVENT_NAME = 'aria://visualizer-frame';
+
+export async function getTrackWaveform(): Promise<
+  import('../types/aria').TrackWaveformSnapshot | null
+> {
+  if (!isTauriRuntime) {
+    const current = previewBootstrap.playback.currentTrack;
+    if (!current) {
+      return null;
+    }
+    const peaks: number[] = [];
+    const buckets = 160;
+    for (let i = 0; i < buckets; i += 1) {
+      const u = i / (buckets - 1);
+      const env =
+        0.16 +
+        0.2 * Math.sin(u * Math.PI) +
+        0.54 * Math.exp(-Math.pow((u - 0.62) / 0.14, 2)) +
+        0.18 * Math.exp(-Math.pow((u - 0.27) / 0.1, 2));
+      peaks.push(Math.max(12, Math.min(255, Math.round(env * 255))));
+    }
+    return {
+      trackId: current.id,
+      durationMs: current.durationMs,
+      peaks,
+    };
+  }
+  return invoke<import('../types/aria').TrackWaveformSnapshot | null>('get_track_waveform');
+}
+
+export async function setVisualizerActive(active: boolean): Promise<void> {
+  if (!isTauriRuntime) {
+    return;
+  }
+  await invoke<void>('set_visualizer_active', { active });
+}
+
+export async function listenToVisualizerFrames(
+  handler: (frame: import('../types/aria').VisualizerFrame) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime) {
+    return () => {
+      void handler;
+    };
+  }
+  return listen<import('../types/aria').VisualizerFrame>(VISUALIZER_EVENT_NAME, (event) => {
+    handler(event.payload);
+  });
+}
+
 export async function updateAndroidAutoTitleScroll(
   enabled: boolean,
 ): Promise<SettingsSnapshot> {

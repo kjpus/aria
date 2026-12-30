@@ -612,6 +612,23 @@ export type LibraryEvent =
       payload: ScanProgress;
     };
 
+export type VisualizerMode = 'spectrum' | 'spectrogram' | 'soundstage' | 'halo';
+
+export type VisualizerFrame = {
+  bins: number[];
+  rmsDb: number;
+  peakDb: number;
+  sampleRate: number;
+  sequence: number;
+  active: boolean;
+};
+
+export type TrackWaveformSnapshot = {
+  trackId: string;
+  durationMs: number;
+  peaks: number[];
+};
+
 export type PlaybackEvent =
   | {
       kind: 'snapshot_changed';
@@ -628,6 +645,10 @@ export type PlaybackEvent =
   | {
       kind: 'tonality_changed';
       payload: TonalitySnapshot;
+    }
+  | {
+      kind: 'waveform_changed';
+      payload: TrackWaveformSnapshot;
     };
 
 export type PlaylistEvent = {

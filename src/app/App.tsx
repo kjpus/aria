@@ -45,6 +45,7 @@ import {
   exportPlaylistM3u,
   getPlaybackSnapshot,
   getTonalitySnapshot,
+  getTrackWaveform,
   importLibraryFolder,
   inspectLibraryRootIndex,
   listOutputDevices,
@@ -131,8 +132,10 @@ import type {
   TonalitySnapshot,
   TrackTagEditUpdate,
   TrackTableSettings,
+  TrackWaveformSnapshot,
   UploadFailedItem,
   UploadProgressEvent,
+  VisualizerMode,
 } from '../types/aria';
 
 type PaneKey = 'library' | 'album' | 'tracks' | 'playlist' | 'queue' | 'settings' | 'player';
@@ -357,6 +360,50 @@ export function App() {
     });
     handleTonalityCollapsedChange(false);
   }, [handleTonalityCollapsedChange]);
+
+  const [waveform, setWaveform] = useState<TrackWaveformSnapshot | null>(null);
+  const [isVisualizerTheaterOpen, setIsVisualizerTheaterOpen] = useState(false);
+
+  const handleVisualizerCollapsedChange = useCallback((collapsed: boolean) => {
+    setUiPrefs((prev) => {
+      if (prev.visualizerCollapsed === collapsed) {
+        return prev;
+      }
+      const next = { ...prev, visualizerCollapsed: collapsed };
+      saveUiPreferences(next);
+      return next;
+    });
+  }, []);
+
+  const handleVisualizerModeChange = useCallback((mode: VisualizerMode) => {
+    setUiPrefs((prev) => {
+      if (prev.visualizerMode === mode) {
+        return prev;
+      }
+      const next = { ...prev, visualizerMode: mode };
+      saveUiPreferences(next);
+      return next;
+    });
+  }, []);
+
+  const handleOpenVisualizer = useCallback(() => {
+    if (isAndroidPlatform) {
+      return;
+    }
+    setActivePane((current) => {
+      if (current !== 'player') {
+        setPreviousPane(current);
+      }
+      return 'player';
+    });
+    handleVisualizerCollapsedChange(false);
+  }, [isAndroidPlatform, handleVisualizerCollapsedChange]);
+
+  useEffect(() => {
+    if (activePane !== 'player' && isVisualizerTheaterOpen) {
+      setIsVisualizerTheaterOpen(false);
+    }
+  }, [activePane, isVisualizerTheaterOpen]);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
   const [highlightTrackId, setHighlightTrackId] = useState<string | null>(null);
   const [sessionExportTags, setSessionExportTags] = useState<string[]>([]);
@@ -518,6 +565,16 @@ export function App() {
       })
       .catch(() => {});
 
+    if (!isAndroidPlatform) {
+      void getTrackWaveform()
+        .then((initialWaveform) => {
+          if (active && initialWaveform && initialWaveform.peaks.length > 0) {
+            setWaveform(initialWaveform);
+          }
+        })
+        .catch(() => {});
+    }
+
     const unlistenPromise = listenToAppEvents((event) => {
       if (
         event.topic === 'playback' &&
@@ -542,6 +599,19 @@ export function App() {
       ) {
         const nextTonality = event.payload.payload;
         setTonality(nextTonality.requestedMode === 'none' ? null : nextTonality);
+        return;
+      }
+
+      if (
+        event.topic === 'playback' &&
+        event.payload.kind === 'waveform_changed'
+      ) {
+        if (!isAndroidPlatform) {
+          const nextWaveform = event.payload.payload;
+          setWaveform(
+            nextWaveform.trackId && nextWaveform.peaks.length > 0 ? nextWaveform : null,
+          );
+        }
         return;
       }
 
@@ -819,7 +889,7 @@ export function App() {
       }
 
       if (event.key === 'Escape') {
-        if (document.querySelector('[role="dialog"]')) {
+        if (document.querySelector('dialog[open], [role="dialog"]')) {
           return;
         }
         if (activePane === 'album') {
@@ -2648,6 +2718,9 @@ export function App() {
                 aiNotesSettings={bootstrap.settings.aiNotes}
                 currentTrack={currentTrackDetails}
                 isMobile={isAndroidPlatform}
+                isTonalityCollapsed={isTonalityCollapsed}
+                isVisualizerCollapsed={uiPrefs.visualizerCollapsed}
+                isVisualizerTheaterOpen={isVisualizerTheaterOpen}
                 mappings={bootstrap.library.fieldMappings}
                 onClose={handleClosePlayerPane}
                 onNext={handleNextTrack}
@@ -2656,11 +2729,14 @@ export function App() {
                 onPrevious={handlePreviousTrack}
                 onSeek={handleSeek}
                 onStop={handleStop}
-                isTonalityCollapsed={isTonalityCollapsed}
                 onTonalityCollapsedChange={handleTonalityCollapsedChange}
+                onVisualizerCollapsedChange={handleVisualizerCollapsedChange}
+                onVisualizerModeChange={handleVisualizerModeChange}
+                onVisualizerTheaterOpenChange={setIsVisualizerTheaterOpen}
                 playback={bootstrap.playback}
                 tonality={tonality}
                 tonalityMode={bootstrap.settings.tonalityAnalysis ?? 'simple'}
+                visualizerMode={uiPrefs.visualizerMode}
               />
             ) : null}
 
@@ -2821,9 +2897,15 @@ export function App() {
         currentTrack={currentTrackDetails}
         isFavorited={isCurrentTrackFavorited}
         isPlayerPaneActive={activePane === 'player'}
+        isVisualizerOpen={
+          !isAndroidPlatform &&
+          activePane === 'player' &&
+          (!uiPrefs.visualizerCollapsed || isVisualizerTheaterOpen)
+        }
         onFavorite={handleFavoriteCurrentTrack}
         onNext={handleNextTrack}
         onOpenTonality={handleOpenTonality}
+        onOpenVisualizer={isAndroidPlatform ? undefined : handleOpenVisualizer}
         onPlay={handlePlay}
         onPrevious={handlePreviousTrack}
         onSeek={handleSeek}
@@ -2835,6 +2917,7 @@ export function App() {
         tonality={tonality}
         tonalityMode={bootstrap.settings.tonalityAnalysis ?? 'simple'}
         volume={bootstrap.settings.playback.volume}
+        waveform={isAndroidPlatform ? null : waveform}
       />
 
       {playlistPickerState ? (

@@ -69,6 +69,7 @@ pub enum PlaybackError {
 pub struct PlaybackService {
     state: Arc<RwLock<PlaybackSnapshot>>,
     backend: Arc<Mutex<PlaybackBackend>>,
+    visualizer_tap: Arc<crate::visualizer::VisualizerTap>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +113,7 @@ struct PlaybackBackend {
     ordered_queue: Vec<PlayTrackRequest>,
     current_queue_index: Option<usize>,
     preferences: PlaybackPreferences,
+    visualizer_tap: Arc<crate::visualizer::VisualizerTap>,
 }
 
 enum ActivePlayback {
@@ -226,6 +228,7 @@ impl Default for PlaybackBackend {
             ordered_queue: Vec::new(),
             current_queue_index: None,
             preferences,
+            visualizer_tap: Arc::new(crate::visualizer::VisualizerTap::new()),
         }
     }
 }
@@ -274,6 +277,7 @@ impl PlaybackService {
             position_ms: 0,
             output_device: output_device.clone(),
         };
+        let visualizer_tap = Arc::new(crate::visualizer::VisualizerTap::new());
 
         Self {
             state: Arc::new(RwLock::new(snapshot)),
@@ -294,8 +298,30 @@ impl PlaybackService {
                 ordered_queue: normalized_session.ordered_queue,
                 current_queue_index: normalized_session.current_queue_index,
                 preferences,
+                visualizer_tap: visualizer_tap.clone(),
             })),
+            visualizer_tap,
         }
+    }
+
+    pub fn visualizer_tap(&self) -> Arc<crate::visualizer::VisualizerTap> {
+        self.visualizer_tap.clone()
+    }
+
+    pub fn set_visualizer_enabled(&self, enabled: bool) {
+        self.visualizer_tap.set_enabled(enabled);
+    }
+
+    pub fn is_actively_playing(&self) -> bool {
+        self.backend
+            .try_lock()
+            .map(|backend| {
+                backend
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| !active.is_paused() && !active.empty())
+            })
+            .unwrap_or(false)
     }
 
     pub async fn snapshot(&self) -> PlaybackSnapshot {
@@ -838,6 +864,7 @@ impl PlaybackService {
             let backend = self.backend.lock().expect("playback backend poisoned");
             if let Some(active) = backend.active.as_ref() {
                 active.pause();
+                backend.visualizer_tap.clear();
                 #[cfg(target_os = "android")]
                 exclusive_android::update_playback_service(
                     Some(&active.request().queue_item.title),
@@ -869,6 +896,7 @@ impl PlaybackService {
                 std::thread::spawn(move || drop(stale));
             }
             backend.active = None;
+            backend.visualizer_tap.clear();
         }
 
         #[cfg(target_os = "android")]
@@ -920,6 +948,8 @@ impl PlaybackService {
             backend.active = None;
             backend.saved_position = None;
             backend.shared_output = None;
+            backend.visualizer_tap.set_enabled(false);
+            backend.visualizer_tap.clear();
         }
 
         #[cfg(target_os = "android")]
@@ -1142,6 +1172,7 @@ fn start_request(
     }
     backend.active = None;
     backend.saved_position = None;
+    backend.visualizer_tap.clear();
 
     let should_use_exclusive = backend.preferences.exclusive_mode || {
         #[cfg(target_os = "android")]
@@ -1229,6 +1260,7 @@ fn start_request(
                     start_position,
                     start_paused,
                     backend.preferences.volume,
+                    backend.visualizer_tap.clone(),
                 )
                 .map(|player| (player, target.snapshot))
             }) {
@@ -1325,7 +1357,11 @@ fn start_request(
             .expect("shared output created")
             .mixer(),
     );
-    player.append(decoder);
+    let tapped_decoder = crate::visualizer::VisualizerTapSource::new(
+        decoder,
+        backend.visualizer_tap.clone(),
+    );
+    player.append(tapped_decoder);
     player.set_volume(backend.preferences.volume);
     if start_position > Duration::ZERO {
         let _ = player.try_seek(start_position);

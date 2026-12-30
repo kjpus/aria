@@ -13,6 +13,7 @@ pub mod playlist;
 pub mod remote;
 pub mod settings;
 pub mod tonality;
+pub mod visualizer;
 
 pub use ai_library::{
     AiLibraryRequest, AiLibraryResponse, AiLibraryTaskMode, AiLibraryTrackPick,
@@ -62,6 +63,9 @@ pub use tonality::{
     TonalityAnalysisMode, TonalityAnalysisStatus, TonalityCategory, TonalityChordEvent,
     TonalityEffectiveTier, TonalityKey, TonalityMetadataHint, TonalityMode, TonalitySegment,
     TonalitySnapshot,
+};
+pub use visualizer::{
+    TrackWaveformSnapshot, VisualizerFrame, TRACK_WAVEFORM_BUCKETS, VISUALIZER_PITCH_BINS,
 };
 
 use serde::{Deserialize, Serialize};

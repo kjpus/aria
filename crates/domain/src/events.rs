@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     LibrarySnapshot, LibraryTracksDelta, OutputDeviceSnapshot, PlaybackSnapshot, PlaylistSnapshot,
-    ScanProgress, SettingsSnapshot, TonalitySnapshot,
+    ScanProgress, SettingsSnapshot, TonalitySnapshot, TrackWaveformSnapshot,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,6 +26,7 @@ pub enum PlaybackEvent {
     PositionChanged(PlaybackPositionUpdate),
     OutputDevicesChanged(Vec<OutputDeviceSnapshot>),
     TonalityChanged(TonalitySnapshot),
+    WaveformChanged(TrackWaveformSnapshot),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

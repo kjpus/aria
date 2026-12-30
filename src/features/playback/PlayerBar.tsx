@@ -7,6 +7,7 @@ import type {
   ScannedTrack,
   TonalityAnalysisMode,
   TonalitySnapshot,
+  TrackWaveformSnapshot,
 } from '../../types/aria';
 import { buildPlayerSubtitle, formatDuration, joinField } from '../library/view-models';
 import { ChevronDownIcon, PlayerToggleIcon } from '../../components/Icons';
@@ -24,8 +25,10 @@ type PlayerBarProps = {
   volume: number;
   isFavorited: boolean;
   isPlayerPaneActive?: boolean;
+  isVisualizerOpen?: boolean;
   tonalityMode?: TonalityAnalysisMode;
   tonality?: TonalitySnapshot | null;
+  waveform?: TrackWaveformSnapshot | null;
   onPrevious: () => void;
   onPlay: () => void;
   onStop: () => void;
@@ -36,6 +39,7 @@ type PlayerBarProps = {
   onUnfavorite: () => void;
   onTogglePlayerPane?: () => void;
   onOpenTonality?: () => void;
+  onOpenVisualizer?: () => void;
 };
 
 export function PlayerBar({
@@ -44,8 +48,10 @@ export function PlayerBar({
   volume,
   isFavorited,
   isPlayerPaneActive = false,
+  isVisualizerOpen = false,
   tonalityMode = 'simple',
   tonality = null,
+  waveform = null,
   onPrevious,
   onPlay,
   onStop,
@@ -56,6 +62,7 @@ export function PlayerBar({
   onUnfavorite,
   onTogglePlayerPane,
   onOpenTonality,
+  onOpenVisualizer,
 }: PlayerBarProps) {
   const progressRef = useRef<HTMLDivElement>(null);
   const sleepMenuRef = useRef<HTMLDivElement>(null);
@@ -122,6 +129,10 @@ export function PlayerBar({
   const outputMode = formatOutputMode(playback.outputDevice.backend);
 
   const activeTrackId = currentTrack?.id ?? playback.currentTrack?.id ?? null;
+  const trackWaveformPeaks =
+    waveform && activeTrackId && waveform.trackId === activeTrackId && waveform.peaks.length > 0
+      ? waveform.peaks
+      : null;
   const trackTonality =
     tonalityMode !== 'none' && tonality && activeTrackId && tonality.trackId === activeTrackId
       ? tonality
@@ -456,12 +467,26 @@ export function PlayerBar({
           <span>{formatDuration(displayPositionMs)}</span>
           <div className="player-progress-stack">
             <div
-              className="player-progress"
+              className={`player-progress${!isMobileOrTablet && trackWaveformPeaks ? ' player-progress--waveform' : ''}`}
               onPointerLeave={handlePreviewLeave}
               onPointerMove={(event) => handlePreviewMove(event.clientX)}
               ref={progressRef}
             >
-              <div className="player-progress__fill" style={{ width: `${progress}%` }} />
+              {!isMobileOrTablet && trackWaveformPeaks ? (
+                <>
+                  <PlayerBarWaveformSvg
+                    peaks={trackWaveformPeaks}
+                    progress={progress}
+                  />
+                  <div
+                    aria-hidden="true"
+                    className="player-progress__playhead"
+                    style={{ left: `${progress}%` }}
+                  />
+                </>
+              ) : (
+                <div className="player-progress__fill" style={{ width: `${progress}%` }} />
+              )}
               {previewMs !== null ? (
                 <div
                   className="player-progress__preview"
@@ -547,6 +572,21 @@ export function PlayerBar({
             {activeTonalitySeg && activeTonalitySeg.romanNumeral !== '—' ? (
               <span className="tonality-pill__rel">· {activeTonalitySeg.romanNumeral}</span>
             ) : null}
+          </button>
+        ) : null}
+
+        {!isMobileOrTablet && onOpenVisualizer ? (
+          <button
+            aria-label="Open desktop visualizer"
+            className={`ghost-button player-bar__visualizer-button${isVisualizerOpen ? ' player-bar__visualizer-button--active' : ''}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenVisualizer();
+            }}
+            title="Open Visualizer in Player view"
+            type="button"
+          >
+            <VisualizerWaveIcon />
           </button>
         ) : null}
 
@@ -903,6 +943,73 @@ function ThumbDownIcon() {
       strokeLinejoin="round"
     >
       <path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3" />
+    </svg>
+  );
+}
+
+function PlayerBarWaveformSvg({
+  peaks,
+  progress,
+}: {
+  peaks: number[];
+  progress: number;
+}) {
+  const pathData = useMemo(() => {
+    const count = peaks.length;
+    if (count === 0) return '';
+    const height = 16;
+    const step = 1000 / count;
+    const barW = Math.max(2.2, step * 0.68);
+    const parts: string[] = new Array(count);
+    for (let i = 0; i < count; i += 1) {
+      const amp = Math.max(0.1, (peaks[i] ?? 0) / 255);
+      const h = Math.max(1.6, amp * (height - 1.5));
+      const x = (i * step + (step - barW) * 0.5).toFixed(1);
+      const y = (height - h).toFixed(1);
+      parts[i] = `M${x} ${height}V${y}h${barW.toFixed(1)}V${height}Z`;
+    }
+    return parts.join('');
+  }, [peaks]);
+
+  const clampedProgress = Math.max(0, Math.min(100, progress));
+
+  return (
+    <div aria-hidden="true" className="player-progress__waveform">
+      <svg
+        className="player-progress__waveform-svg player-progress__waveform-svg--base"
+        preserveAspectRatio="none"
+        viewBox="0 0 1000 16"
+      >
+        <path d={pathData} />
+      </svg>
+      <svg
+        className="player-progress__waveform-svg player-progress__waveform-svg--played"
+        preserveAspectRatio="none"
+        style={{ clipPath: `inset(0 ${(100 - clampedProgress).toFixed(3)}% 0 0)` }}
+        viewBox="0 0 1000 16"
+      >
+        <path d={pathData} />
+      </svg>
+    </div>
+  );
+}
+
+function VisualizerWaveIcon() {
+  return (
+    <svg
+      aria-hidden="true"
+      className="player-bar__visualizer-icon"
+      fill="none"
+      height="15"
+      viewBox="0 0 16 16"
+      width="15"
+    >
+      <path
+        d="M2 10.5V5.5M5 12.5V3.5M8 14V2M11 11.5V4.5M14 9.5V6.5"
+        stroke="currentColor"
+        strokeLinecap="round"
+        strokeWidth="1.6"
+      />
     </svg>
   );
 }

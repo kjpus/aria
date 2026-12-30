@@ -1,4 +1,6 @@
-use aria_domain::{PlayTrackRequest, PlaybackSnapshot, TonalityMode, TonalitySnapshot};
+use aria_domain::{
+    PlayTrackRequest, PlaybackSnapshot, TonalityMode, TonalitySnapshot, TrackWaveformSnapshot,
+};
 use tauri::State;
 
 use crate::{error::CommandError, AppState};
@@ -15,6 +17,22 @@ pub fn get_tonality_snapshot(
     state: State<'_, AppState>,
 ) -> Result<Option<TonalitySnapshot>, CommandError> {
     Ok(state.core.tonality_snapshot())
+}
+
+#[tauri::command]
+pub fn get_track_waveform(
+    state: State<'_, AppState>,
+) -> Result<Option<TrackWaveformSnapshot>, CommandError> {
+    Ok(state.core.track_waveform_snapshot())
+}
+
+#[tauri::command]
+pub fn set_visualizer_active(
+    state: State<'_, AppState>,
+    active: bool,
+) -> Result<(), CommandError> {
+    state.core.set_visualizer_active(active);
+    Ok(())
 }
 
 #[tauri::command]

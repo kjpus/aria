@@ -18,12 +18,14 @@ pub mod tonality;
 pub mod tonality_cqt;
 pub mod tonality_features;
 pub mod tonality_tcn;
+pub mod visualizer;
 
 pub use service::{
     PlaybackError, PlaybackPollResult, PlaybackPreferencesUpdate, PlaybackService,
 };
 #[cfg(target_os = "android")]
 pub use service::{refresh_playback_service, register_android_context};
+pub use visualizer::VisualizerTap;
 
 
 

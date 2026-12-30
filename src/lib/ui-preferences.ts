@@ -1,3 +1,5 @@
+import type { VisualizerMode } from '../types/aria';
+
 export type AccentColorKey =
   | 'gold'
   | 'blue'
@@ -78,6 +80,8 @@ export interface UiPreferences {
   gridSize: AlbumGridSize;
   fontScale: FontScale;
   sidebarCollapsed: boolean;
+  visualizerCollapsed: boolean;
+  visualizerMode: VisualizerMode;
 }
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
@@ -87,9 +91,23 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   gridSize: 'medium',
   fontScale: 'normal',
   sidebarCollapsed: false,
+  visualizerCollapsed: true,
+  visualizerMode: 'spectrum',
 };
 
 const STORAGE_KEY = 'aria_ui_preferences_v2';
+
+function normalizeVisualizerMode(raw: unknown): VisualizerMode {
+  if (
+    raw === 'spectrum' ||
+    raw === 'spectrogram' ||
+    raw === 'soundstage' ||
+    raw === 'halo'
+  ) {
+    return raw;
+  }
+  return DEFAULT_UI_PREFERENCES.visualizerMode;
+}
 
 export function loadUiPreferences(): UiPreferences {
   try {
@@ -105,6 +123,11 @@ export function loadUiPreferences(): UiPreferences {
       gridSize: parsed.gridSize === 'small' || parsed.gridSize === 'large' ? parsed.gridSize : 'medium',
       fontScale: parsed.fontScale === 'compact' || parsed.fontScale === 'large' ? parsed.fontScale : 'normal',
       sidebarCollapsed: Boolean(parsed.sidebarCollapsed),
+      visualizerCollapsed:
+        typeof parsed.visualizerCollapsed === 'boolean'
+          ? parsed.visualizerCollapsed
+          : DEFAULT_UI_PREFERENCES.visualizerCollapsed,
+      visualizerMode: normalizeVisualizerMode(parsed.visualizerMode),
     };
   } catch {
     return DEFAULT_UI_PREFERENCES;
