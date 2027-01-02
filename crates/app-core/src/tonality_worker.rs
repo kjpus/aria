@@ -52,6 +52,7 @@ pub(crate) struct TonalityCoordinator {
     cache: Mutex<VecDeque<((String, bool), TonalitySnapshot)>>,
     active_job: Mutex<Option<ActiveTonalityJob>>,
     manual_home_keys: Mutex<HashMap<String, TonalityKey>>,
+    baroque_pitch_overrides: Mutex<HashMap<String, u8>>,
     last_features: Mutex<Option<CachedTrackFeatures>>,
     expanded: AtomicBool,
 }
@@ -251,6 +252,9 @@ impl TonalityCoordinator {
                 .map(|c| {
                     let mut hint = c.base_hint.clone();
                     hint.manual_home_key = key.clone();
+                    if let Ok(bp) = self.baroque_pitch_overrides.lock() {
+                        hint.manual_baroque_pitch_semitones = bp.get(track_id).copied();
+                    }
                     let snap = reanalyze_cached_features(
                         track_id,
                         c.requested_mode,
@@ -283,6 +287,79 @@ impl TonalityCoordinator {
         None
     }
 
+    /// Set (or clear when `None`) the Baroque historical pitch override for a track
+    /// (`0` = A=440 Hz, `1` = A≈415 Hz, `2` = A≈392 Hz) and instantly recompute analysis.
+    pub(crate) fn set_baroque_pitch(
+        &self,
+        track_id: &str,
+        semitones: Option<u8>,
+        events: &broadcast::Sender<AppEvent>,
+    ) -> Option<TonalitySnapshot> {
+        let clamped = semitones.map(|s| s.min(2));
+        if let Ok(mut overrides) = self.baroque_pitch_overrides.lock() {
+            match clamped {
+                Some(st) => {
+                    overrides.insert(track_id.to_string(), st);
+                }
+                None => {
+                    overrides.remove(track_id);
+                }
+            }
+        }
+
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|((id, _), _)| id != track_id);
+        }
+
+        let recomputed = if let Ok(guard) = self.last_features.lock() {
+            guard
+                .as_ref()
+                .filter(|c| {
+                    c.track_id == track_id
+                        && matches!(
+                            c.effective_tier,
+                            TonalityEffectiveTier::Simple
+                                | TonalityEffectiveTier::NeuralTcn
+                                | TonalityEffectiveTier::NeuralCqt
+                        )
+                })
+                .map(|c| {
+                    let mut hint = c.base_hint.clone();
+                    hint.manual_baroque_pitch_semitones = clamped;
+                    if let Ok(hk) = self.manual_home_keys.lock() {
+                        hint.manual_home_key = hk.get(track_id).cloned();
+                    }
+                    let snap = reanalyze_cached_features(
+                        track_id,
+                        c.requested_mode,
+                        c.effective_tier,
+                        c.stub_notice.clone(),
+                        &hint,
+                        &c.features,
+                    );
+                    let is_expanded_tier = c.effective_tier != TonalityEffectiveTier::Simple;
+                    (is_expanded_tier, snap)
+                })
+        } else {
+            None
+        };
+
+        if let Some((is_expanded_tier, snapshot)) = recomputed {
+            self.store_cache_entry(track_id, is_expanded_tier, snapshot.clone());
+            self.publish_snapshot(snapshot.clone(), events);
+            return Some(snapshot);
+        }
+
+        if let Ok(mut active) = self.active_job.lock() {
+            if active.as_ref().is_some_and(|j| j.track_id == track_id) {
+                if let Some(prev) = active.take() {
+                    prev.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_track_analysis(
         self: &Arc<Self>,
@@ -303,6 +380,11 @@ impl TonalityCoordinator {
         if let Ok(overrides) = self.manual_home_keys.lock() {
             if let Some(manual_key) = overrides.get(&track_id) {
                 hint.manual_home_key = Some(manual_key.clone());
+            }
+        }
+        if let Ok(overrides) = self.baroque_pitch_overrides.lock() {
+            if let Some(&st) = overrides.get(&track_id) {
+                hint.manual_baroque_pitch_semitones = Some(st);
             }
         }
 
@@ -644,6 +726,16 @@ fn run_desktop_expanded_pipeline(
                         tuning_cents: aligned.tuning_cents,
                         tuning_hz: aligned.tuning_hz,
                         tuning_label: aligned.tuning_label,
+                        is_baroque_repertoire: priors.allow_baroque_pitch,
+                        baroque_pitch_semitones: if !priors.allow_baroque_pitch {
+                            0
+                        } else if (aligned.tuning_cents + 200.0).abs() < 45.0 {
+                            2
+                        } else if (aligned.tuning_cents + 100.0).abs() < 45.0 {
+                            1
+                        } else {
+                            0
+                        },
                         score_source: Some(src.source_label),
                         segments: aligned.segments,
                         chord_events: aligned.chord_events,
@@ -736,6 +828,7 @@ pub fn build_metadata_hint_from_track(track: &ScannedTrack) -> TonalityMetadataH
         catalog: first_field("catalog"),
         key_tag,
         manual_home_key: None,
+        manual_baroque_pitch_semitones: None,
     }
 }
 

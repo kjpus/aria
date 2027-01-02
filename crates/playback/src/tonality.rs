@@ -63,7 +63,7 @@ const MAJOR_NAMES: [&str; 12] = [
 ];
 
 const MINOR_NAMES: [&str; 12] = [
-    "C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "G♯", "A", "B♭", "B",
+    "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "B♭", "B",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -271,6 +271,10 @@ pub struct ParsedMetadataPriors {
     /// Prevents Classical/Beethoven inner movements in mediant keys (e.g. E major inside a
     /// C major sonata) from being falsely shifted +1 semitone onto F major.
     pub allow_baroque_pitch: bool,
+    /// Optional explicit user toggle for Baroque historical pitch:
+    /// `Some(0)` = modern A=440 Hz, `Some(1)` = A≈415 Hz, `Some(2)` = French Baroque A≈392 Hz,
+    /// `None` = auto.
+    pub manual_baroque_pitch_semitones: Option<u8>,
     /// True only for vocal / Lieder / opera / choral repertoire where singing a piece
     /// transposed by ±2..±5 semitones from the published key is standard practice.
     /// Prevents instrumental works (e.g. piano impromptus, sonatas, symphonies) from being
@@ -359,12 +363,12 @@ pub fn describe_key_relation(
             TonalityMode::Major => (
                 "I".into(),
                 "Parallel major".into(),
-                TonalityCategory::Parallel,
+                TonalityCategory::Home,
             ),
             TonalityMode::Minor => (
                 "i".into(),
                 "Parallel minor".into(),
-                TonalityCategory::Parallel,
+                TonalityCategory::Home,
             ),
         };
     }
@@ -375,12 +379,12 @@ pub fn describe_key_relation(
             (TonalityMode::Minor, TonalityMode::Major) => (
                 "III".into(),
                 "Relative major".into(),
-                TonalityCategory::Flat,
+                TonalityCategory::Mediant,
             ),
             (TonalityMode::Major, TonalityMode::Minor) => (
                 "vi".into(),
                 "Relative minor".into(),
-                TonalityCategory::Flat,
+                TonalityCategory::Mediant,
             ),
             _ => unreachable!(),
         };
@@ -404,12 +408,14 @@ pub fn describe_key_relation(
         _ => "Distant key",
     };
 
-    let category = if fifths.abs() >= 3 {
-        TonalityCategory::Remote
-    } else if fifths > 0 {
-        TonalityCategory::Sharp
-    } else {
-        TonalityCategory::Flat
+    // Consistent cross-track harmonic role based on semitone distance from the tonic,
+    // so V/v, IV/ii, and III/vi map identically in both major- and minor-key tracks.
+    let category = match semitones {
+        0 => TonalityCategory::Home,
+        7 => TonalityCategory::Dominant,
+        2 | 5 => TonalityCategory::Subdominant,
+        3 | 4 | 8 | 9 => TonalityCategory::Mediant,
+        _ => TonalityCategory::Distant,
     };
 
     (roman.into(), relation.into(), category)
@@ -469,6 +475,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
         hint.genre.as_deref(),
     );
     let allow_vocal_transposition = is_vocal_or_lieder_repertoire(hint);
+    let manual_baroque_pitch_semitones = hint.manual_baroque_pitch_semitones.map(|s| s.min(2));
 
     if let Some(ref manual_key) = hint.manual_home_key {
         return ParsedMetadataPriors {
@@ -477,6 +484,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
             home_key_confidence: Some(HomeKeyConfidence::Manual),
             era,
             allow_baroque_pitch,
+            manual_baroque_pitch_semitones,
             allow_vocal_transposition,
         };
     }
@@ -489,6 +497,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                 era,
                 allow_baroque_pitch,
+                manual_baroque_pitch_semitones,
                 allow_vocal_transposition,
             };
         }
@@ -503,6 +512,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                     home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                     era,
                     allow_baroque_pitch,
+                    manual_baroque_pitch_semitones,
                     allow_vocal_transposition,
                 };
             }
@@ -513,6 +523,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                     home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
                     era,
                     allow_baroque_pitch,
+                    manual_baroque_pitch_semitones,
                     allow_vocal_transposition,
                 };
             }
@@ -523,6 +534,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                 era,
                 allow_baroque_pitch,
+                manual_baroque_pitch_semitones,
                 allow_vocal_transposition,
             };
         }
@@ -537,6 +549,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                     home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                     era,
                     allow_baroque_pitch,
+                    manual_baroque_pitch_semitones,
                     allow_vocal_transposition,
                 };
             }
@@ -551,6 +564,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
                 era,
                 allow_baroque_pitch,
+                manual_baroque_pitch_semitones,
                 allow_vocal_transposition,
             };
         }
@@ -564,6 +578,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
                 era,
                 allow_baroque_pitch,
+                manual_baroque_pitch_semitones,
                 allow_vocal_transposition,
             };
         }
@@ -575,6 +590,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
         home_key_confidence: None,
         era,
         allow_baroque_pitch,
+        manual_baroque_pitch_semitones,
         allow_vocal_transposition,
     }
 }
@@ -971,7 +987,25 @@ fn parse_key_phrase_prefix(text: &str) -> Option<TonalityKey> {
     };
 
     let pc = (base_pc + accidental).rem_euclid(12) as u8;
-    Some(make_key(pc, mode))
+    let mut key = make_key(pc, mode);
+    // Preserve explicit enharmonic spelling from the title/tag (e.g. "in E-flat minor"
+    // stays "E♭ minor" instead of the standard Circle-of-Fifths default "D♯ minor").
+    if accidental != 0 {
+        let letter_upper = letter.to_ascii_uppercase();
+        let acc_sym = if accidental > 0 { "♯" } else { "♭" };
+        let spelled = format!("{letter_upper}{acc_sym}");
+        match mode {
+            TonalityMode::Major => {
+                key.label = format!("{spelled} major");
+                key.short_label = format!("{spelled} maj");
+            }
+            TonalityMode::Minor => {
+                key.label = format!("{spelled} minor");
+                key.short_label = format!("{spelled} min");
+            }
+        }
+    }
+    Some(key)
 }
 
 fn parse_accidental_prefix(rest: &str) -> (i8, &str) {
@@ -1080,6 +1114,8 @@ pub fn initial_snapshot(
         tuning_cents: 0.0,
         tuning_hz: 440.0,
         tuning_label: None,
+        is_baroque_repertoire: priors.allow_baroque_pitch,
+        baroque_pitch_semitones: priors.manual_baroque_pitch_semitones.unwrap_or(0),
         score_source: None,
         segments: Vec::new(),
         chord_events: Vec::new(),
@@ -1535,6 +1571,16 @@ where
                         tuning_cents: aligned.tuning_cents,
                         tuning_hz: aligned.tuning_hz,
                         tuning_label: aligned.tuning_label,
+                        is_baroque_repertoire: priors.allow_baroque_pitch,
+                        baroque_pitch_semitones: if !priors.allow_baroque_pitch {
+                            0
+                        } else if (aligned.tuning_cents + 200.0).abs() < 45.0 {
+                            2
+                        } else if (aligned.tuning_cents + 100.0).abs() < 45.0 {
+                            1
+                        } else {
+                            0
+                        },
                         score_source: Some(source_label),
                         segments: aligned.segments,
                         chord_events: aligned.chord_events,
@@ -1678,7 +1724,7 @@ fn build_neural_snapshot_from_cached(
 
     match neural_out {
         Ok((key_log_probs, boundary_probs, viterbi_cfg)) => {
-            let (resolved_home, home_source, effective_home_conf) =
+            let (mut resolved_home, home_source, effective_home_conf) =
                 crate::tonality_tcn::resolve_neural_home_key(
                     &key_log_probs,
                     &boundary_probs,
@@ -1687,7 +1733,7 @@ fn build_neural_snapshot_from_cached(
                     &viterbi_cfg,
                     cached.duration_ms,
                 );
-            let segments = crate::tonality_tcn::decode_neural_viterbi_segments(
+            let mut segments = crate::tonality_tcn::decode_neural_viterbi_segments(
                 &key_log_probs,
                 &boundary_probs,
                 &resolved_home,
@@ -1695,6 +1741,7 @@ fn build_neural_snapshot_from_cached(
                 &viterbi_cfg,
                 cached.duration_ms,
             );
+            apply_enharmonic_spelling_hint(&mut resolved_home, &mut segments, priors);
             TonalitySnapshot {
                 track_id: track_id.to_string(),
                 requested_mode,
@@ -1708,6 +1755,14 @@ fn build_neural_snapshot_from_cached(
                 tuning_cents,
                 tuning_hz,
                 tuning_label,
+                is_baroque_repertoire: priors.allow_baroque_pitch,
+                baroque_pitch_semitones: if priors.allow_baroque_pitch
+            && (1..=2).contains(&semitone_correction)
+        {
+            semitone_correction as u8
+        } else {
+            0
+        },
                 score_source: None,
                 segments,
                 chord_events: Vec::new(),
@@ -1995,6 +2050,8 @@ fn error_snapshot(
         tuning_cents: 0.0,
         tuning_hz: 440.0,
         tuning_label: None,
+        is_baroque_repertoire: priors.allow_baroque_pitch,
+        baroque_pitch_semitones: priors.manual_baroque_pitch_semitones.unwrap_or(0),
         score_source: None,
         segments: Vec::new(),
         chord_events: Vec::new(),
@@ -2154,6 +2211,8 @@ fn build_snapshot_from_frames(
             tuning_cents: 0.0,
             tuning_hz: 440.0,
             tuning_label: None,
+            is_baroque_repertoire: priors.allow_baroque_pitch,
+            baroque_pitch_semitones: priors.manual_baroque_pitch_semitones.unwrap_or(0),
             score_source: None,
             segments: Vec::new(),
             chord_events: Vec::new(),
@@ -2206,7 +2265,7 @@ fn build_snapshot_from_frames(
     // 5. Resolve effective movement home key from boundary-weighted audio chroma + metadata priors.
     //    For multi-movement works (WorkLevel key), never force the parent work key onto an inner
     //    movement (e.g., Mozart K. 525 II Romance in C major inside a G major Serenade).
-    let (resolved_home, home_source, effective_home_conf) = resolve_movement_home_key(
+    let (mut resolved_home, home_source, effective_home_conf) = resolve_movement_home_key(
         &chroma_frames,
         frame_energies,
         &global_chroma,
@@ -2224,7 +2283,7 @@ fn build_snapshot_from_frames(
     );
 
     // 7. Run 24-state music-theoretic Viterbi HMM anchored on this movement's home key
-    let segments = infer_segments_viterbi(
+    let mut segments = infer_segments_viterbi(
         &chroma_frames,
         &smoothed,
         frame_energies,
@@ -2235,6 +2294,7 @@ fn build_snapshot_from_frames(
         analyzed_ms,
         params,
     );
+    apply_enharmonic_spelling_hint(&mut resolved_home, &mut segments, priors);
 
     TonalitySnapshot {
         track_id: track_id.to_string(),
@@ -2249,6 +2309,14 @@ fn build_snapshot_from_frames(
         tuning_cents,
         tuning_hz,
         tuning_label,
+        is_baroque_repertoire: priors.allow_baroque_pitch,
+        baroque_pitch_semitones: if priors.allow_baroque_pitch
+            && (1..=2).contains(&semitone_correction)
+        {
+            semitone_correction as u8
+        } else {
+            0
+        },
         score_source: None,
         segments,
         chord_events: Vec::new(),
@@ -2502,6 +2570,34 @@ fn best_related_key_corr(
     best
 }
 
+fn apply_enharmonic_spelling_hint(
+    resolved_home: &mut TonalityKey,
+    segments: &mut [TonalitySegment],
+    priors: &ParsedMetadataPriors,
+) {
+    if matches!(
+        priors.home_key_confidence,
+        Some(HomeKeyConfidence::MovementOrTag | HomeKeyConfidence::WorkLevel)
+    ) {
+        if let Some(ref hinted) = priors.home_key {
+            if hinted.pitch_class == resolved_home.pitch_class
+                && hinted.mode == resolved_home.mode
+            {
+                resolved_home.label.clone_from(&hinted.label);
+                resolved_home.short_label.clone_from(&hinted.short_label);
+                for seg in segments.iter_mut() {
+                    if let Some(ref mut sk) = seg.key {
+                        if sk.pitch_class == hinted.pitch_class && sk.mode == hinted.mode {
+                            sk.label.clone_from(&hinted.label);
+                            sk.short_label.clone_from(&hinted.short_label);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn resolve_tuning_anchor(
     global_chroma: &[f32; 12],
     profiles: &[[f32; 12]; 24],
@@ -2510,26 +2606,64 @@ fn resolve_tuning_anchor(
 ) -> (i8, f32, f32, Option<String>) {
     let base_hz = 440.0 * 2.0f32.powf(fine_cents / 1200.0);
 
+    // Explicit user override from the Baroque pitch (A=440 / A≈415 / A≈392) toggle.
+    if priors.allow_baroque_pitch {
+        match priors.manual_baroque_pitch_semitones {
+            Some(2) => {
+                let total_cents = -200.0 + fine_cents;
+                let hz = 440.0 * 2.0f32.powf(total_cents / 1200.0);
+                return (
+                    2,
+                    total_cents,
+                    hz,
+                    Some(format!("A ≈ {:.0} Hz · French Baroque pitch (manual)", hz)),
+                );
+            }
+            Some(1) => {
+                let total_cents = -100.0 + fine_cents;
+                let hz = 440.0 * 2.0f32.powf(total_cents / 1200.0);
+                return (
+                    1,
+                    total_cents,
+                    hz,
+                    Some(format!("A ≈ {:.0} Hz · Baroque pitch (manual)", hz)),
+                );
+            }
+            Some(0) => {
+                return (
+                    0,
+                    fine_cents,
+                    base_hz,
+                    Some(format!("A ≈ {:.0} Hz · Modern pitch (manual)", base_hz)),
+                );
+            }
+            _ => {}
+        }
+    }
+
     if let Some(ref home_key) = priors.home_key {
         let home_state = key_to_state(home_key);
 
-        // Compare unshifted vs Baroque (+1 st) against the movement key (or work's closely-related
-        // key family for multi-movement works, so an inner movement in IV/III at A=440 is never
-        // falsely treated as a Baroque pitch shift).
-        let (unshifted_corr, baroque_corr) =
+        // Compare unshifted vs Baroque (+1 st, A≈415 Hz) vs French Baroque (+2 st, A≈392 Hz)
+        // against the movement key (or work's closely-related key family for multi-movement works,
+        // so an inner movement in IV/III at A=440 is never falsely treated as a pitch shift).
+        let mut up1 = *global_chroma;
+        rotate_chroma_in_place(&mut up1, 1);
+        let mut up2 = *global_chroma;
+        rotate_chroma_in_place(&mut up2, 2);
+
+        let (unshifted_corr, baroque_corr, french_baroque_corr) =
             if priors.home_key_confidence == Some(HomeKeyConfidence::WorkLevel) {
-                let mut up1 = *global_chroma;
-                rotate_chroma_in_place(&mut up1, 1);
                 (
                     best_related_key_corr(global_chroma, profiles, home_key),
                     best_related_key_corr(&up1, profiles, home_key),
+                    best_related_key_corr(&up2, profiles, home_key),
                 )
             } else {
-                let mut up1 = *global_chroma;
-                rotate_chroma_in_place(&mut up1, 1);
                 (
                     pearson_corr(global_chroma, &profiles[home_state]),
                     pearson_corr(&up1, &profiles[home_state]),
+                    pearson_corr(&up2, &profiles[home_state]),
                 )
             };
 
@@ -2540,6 +2674,25 @@ fn resolve_tuning_anchor(
             } else {
                 0.12
             };
+
+            // Check low French Baroque pitch (A≈392 Hz, -2 st) when clearly stronger than both
+            // modern pitch and standard Baroque A≈415 Hz.
+            if french_baroque_corr > 0.62
+                && french_baroque_corr - unshifted_corr >= baroque_margin
+                && french_baroque_corr > baroque_corr + 0.04
+            {
+                let total_cents = -200.0 + fine_cents;
+                let hz = 440.0 * 2.0f32.powf(total_cents / 1200.0);
+                return (
+                    2,
+                    total_cents,
+                    hz,
+                    Some(format!(
+                        "A ≈ {:.0} Hz · French Baroque pitch (notated key)",
+                        hz
+                    )),
+                );
+            }
 
             if baroque_corr > 0.58 && baroque_corr - unshifted_corr >= baroque_margin {
                 let total_cents = -100.0 + fine_cents;
@@ -3123,16 +3276,36 @@ mod tests {
         let c_min = make_key(0, TonalityMode::Minor);
         let eb_maj = make_key(3, TonalityMode::Major);
         let c_maj = make_key(0, TonalityMode::Major);
+        let g_maj = make_key(7, TonalityMode::Major);
+        let g_min = make_key(7, TonalityMode::Minor);
+        let d_min = make_key(2, TonalityMode::Minor);
+        let f_maj = make_key(5, TonalityMode::Major);
+        let a_min = make_key(9, TonalityMode::Minor);
+        let db_maj = make_key(1, TonalityMode::Major);
 
+        // Minor-key relative major (III) and parallel major (I)
         let (roman, rel, cat) = describe_key_relation(&c_min, &eb_maj);
         assert_eq!(roman, "III");
         assert_eq!(rel, "Relative major");
-        assert_eq!(cat, TonalityCategory::Flat);
+        assert_eq!(cat, TonalityCategory::Mediant);
 
         let (roman_p, rel_p, cat_p) = describe_key_relation(&c_min, &c_maj);
         assert_eq!(roman_p, "I");
         assert_eq!(rel_p, "Parallel major");
-        assert_eq!(cat_p, TonalityCategory::Parallel);
+        assert_eq!(cat_p, TonalityCategory::Home);
+
+        // Consistent cross-track dominant: V in minor AND V/v in major both map to Dominant
+        assert_eq!(describe_key_relation(&c_min, &g_maj).2, TonalityCategory::Dominant);
+        assert_eq!(describe_key_relation(&c_min, &g_min).2, TonalityCategory::Dominant);
+        assert_eq!(describe_key_relation(&c_maj, &g_maj).2, TonalityCategory::Dominant);
+        assert_eq!(describe_key_relation(&c_maj, &g_min).2, TonalityCategory::Dominant);
+
+        // Subdominant / predominant (IV, ii) and relative minor (vi) separated cleanly
+        assert_eq!(describe_key_relation(&c_maj, &f_maj).2, TonalityCategory::Subdominant);
+        assert_eq!(describe_key_relation(&c_maj, &d_min).2, TonalityCategory::Subdominant);
+        assert_eq!(describe_key_relation(&c_maj, &a_min).2, TonalityCategory::Mediant);
+        assert_eq!(describe_key_relation(&c_maj, &db_maj).2, TonalityCategory::Distant);
+        assert_eq!(describe_key_relation(&c_min, &db_maj).2, TonalityCategory::Distant);
     }
 
     #[test]
@@ -3808,5 +3981,92 @@ m8 C: I
             label_text.contains("Transposed -3 st") && label_text.contains("B min"),
             "unexpected vocal transposition label: {label_text}"
         );
+    }
+
+    #[test]
+    fn circle_of_fifths_spelling_and_title_enharmonic_hint() {
+        // Without a title hint, pitch class 3 minor uses standard Circle-of-Fifths spelling (D♯ minor)
+        let default_key = make_key(3, TonalityMode::Minor);
+        assert_eq!(default_key.label, "D♯ minor");
+        assert_eq!(default_key.short_label, "D♯ min");
+
+        // With an explicit flat spelling in the title, preserve E♭ minor on home & matching segments
+        let hint = TonalityMetadataHint {
+            composer: Some("Johannes Brahms".into()),
+            title: Some("Intermezzo in E-flat minor, Op. 118 No. 6".into()),
+            ..Default::default()
+        };
+        let priors = parse_metadata_priors(&hint);
+        let mut resolved = make_key(3, TonalityMode::Minor);
+        let mut segs = vec![TonalitySegment {
+            start_ms: 0,
+            end_ms: 10_000,
+            key: Some(make_key(3, TonalityMode::Minor)),
+            roman_numeral: "i".into(),
+            relation_label: "Tonic (Home)".into(),
+            category: TonalityCategory::Home,
+            confidence: 0.9,
+            measure: None,
+            section: None,
+            chord: None,
+        }];
+        apply_enharmonic_spelling_hint(&mut resolved, &mut segs, &priors);
+        assert_eq!(resolved.label, "E♭ minor");
+        assert_eq!(segs[0].key.as_ref().map(|k| k.label.as_str()), Some("E♭ minor"));
+
+        // Manual Baroque A=415 toggle shifts an untagged Corelli piece up +1 semitone (D♯m -> Em)
+        let profiles = normalized_key_profiles();
+        let corelli_auto = parse_metadata_priors(&TonalityMetadataHint {
+            composer: Some("Arcangelo Corelli".into()),
+            title: Some("III. Sarabanda (Largo)".into()),
+            ..Default::default()
+        });
+        assert!(corelli_auto.allow_baroque_pitch);
+        let (shift_auto, _, _, _) =
+            resolve_tuning_anchor(&profiles[15], &profiles, &corelli_auto, 0.0);
+        assert_eq!(shift_auto, 0);
+
+        let corelli_415 = parse_metadata_priors(&TonalityMetadataHint {
+            composer: Some("Arcangelo Corelli".into()),
+            title: Some("III. Sarabanda (Largo)".into()),
+            manual_baroque_pitch_semitones: Some(1),
+            ..Default::default()
+        });
+        let (shift_415, cents_415, _, label_415) =
+            resolve_tuning_anchor(&profiles[15], &profiles, &corelli_415, 0.0);
+        assert_eq!(shift_415, 1);
+        assert!((cents_415 + 100.0).abs() < 1e-3);
+        assert!(label_415.as_deref().is_some_and(|l| l.contains("Baroque pitch (manual)")));
+
+        let corelli_392 = parse_metadata_priors(&TonalityMetadataHint {
+            composer: Some("Arcangelo Corelli".into()),
+            title: Some("III. Sarabanda (Largo)".into()),
+            manual_baroque_pitch_semitones: Some(2),
+            ..Default::default()
+        });
+        let (shift_392, cents_392, _, label_392) =
+            resolve_tuning_anchor(&profiles[15], &profiles, &corelli_392, 0.0);
+        assert_eq!(shift_392, 2);
+        assert!((cents_392 + 200.0).abs() < 1e-3);
+        assert!(label_392
+            .as_deref()
+            .is_some_and(|l| l.contains("French Baroque pitch (manual)")));
+
+        // Bach Brandenburg Concerto No. 3 in G Major played at French Baroque A≈392 Hz (sounds F major):
+        // auto-detection should shift +2 semitones back to G major!
+        let brandenburg_priors = parse_metadata_priors(&TonalityMetadataHint {
+            composer: Some("Johann Sebastian Bach".into()),
+            work: Some("Brandenburg Concerto No. 3 in G Major, BWV 1048".into()),
+            title: Some("Brandenburg Concerto No. 3 in G Major, BWV 1048: III. Allegro".into()),
+            ..Default::default()
+        });
+        let f_major_chroma = profiles[5];
+        let (brand_shift, brand_cents, _, brand_label) =
+            resolve_tuning_anchor(&f_major_chroma, &profiles, &brandenburg_priors, 12.0);
+        assert_eq!(brand_shift, 2);
+        assert!((brand_cents + 188.0).abs() < 1e-2);
+        assert!(brand_label
+            .as_deref()
+            .is_some_and(|l| l.contains("French Baroque pitch")));
     }
 }

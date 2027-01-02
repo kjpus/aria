@@ -45,10 +45,10 @@ pub enum TonalityMode {
 pub enum TonalityCategory {
     #[default]
     Home,
-    Sharp,
-    Flat,
-    Parallel,
-    Remote,
+    Dominant,
+    Subdominant,
+    Mediant,
+    Distant,
     Ambiguous,
 }
 
@@ -125,6 +125,10 @@ pub struct TonalitySnapshot {
     #[serde(default)]
     pub tuning_label: Option<String>,
     #[serde(default)]
+    pub is_baroque_repertoire: bool,
+    #[serde(default)]
+    pub baroque_pitch_semitones: u8,
+    #[serde(default)]
     pub score_source: Option<String>,
     #[serde(default)]
     pub segments: Vec<TonalitySegment>,
@@ -154,4 +158,6 @@ pub struct TonalityMetadataHint {
     pub key_tag: Option<String>,
     #[serde(default)]
     pub manual_home_key: Option<TonalityKey>,
+    #[serde(default)]
+    pub manual_baroque_pitch_semitones: Option<u8>,
 }

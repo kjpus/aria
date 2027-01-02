@@ -1643,6 +1643,19 @@ export async function setTonalityHomeKey(
   });
 }
 
+export async function setTonalityBaroquePitch(
+  trackId: string,
+  semitones: number | null,
+): Promise<import('../types/aria').TonalitySnapshot | null> {
+  if (!isTauriRuntime) {
+    return null;
+  }
+  return invoke<import('../types/aria').TonalitySnapshot | null>('set_tonality_baroque_pitch', {
+    trackId,
+    semitones,
+  });
+}
+
 export async function setTonalityExpanded(
   expanded: boolean,
 ): Promise<import('../types/aria').TonalitySnapshot | null> {

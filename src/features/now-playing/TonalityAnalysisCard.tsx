@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { ContextMenu } from '../../components/ContextMenu';
 import { SectionCard } from '../../components/SectionCard';
-import { setTonalityHomeKey } from '../../lib/aria';
+import { setTonalityBaroquePitch, setTonalityHomeKey } from '../../lib/aria';
 import { usePlaybackPositionMs } from '../../lib/playback-position';
 import type {
   TonalityAnalysisMode,
@@ -15,7 +15,7 @@ import { formatDuration } from '../library/view-models';
 
 const MAJOR_CIRCLE_LABELS = ['C', 'G', 'D', 'A', 'E', 'B', 'F♯', 'D♭', 'A♭', 'E♭', 'B♭', 'F'] as const;
 const MINOR_CIRCLE_LABELS = ['a', 'e', 'b', 'f♯', 'c♯', 'g♯', 'd♯', 'b♭', 'f', 'c', 'g', 'd'] as const;
-const MINOR_CIRCLE_FULL_NAMES = ['A', 'E', 'B', 'F♯', 'C♯', 'G♯', 'E♭', 'B♭', 'F', 'C', 'G', 'D'] as const;
+const MINOR_CIRCLE_FULL_NAMES = ['A', 'E', 'B', 'F♯', 'C♯', 'G♯', 'D♯', 'B♭', 'F', 'C', 'G', 'D'] as const;
 
 function circleNodePitchClass(circleIndex: number, mode: TonalityMode): number {
   return mode === 'major' ? (circleIndex * 7) % 12 : (circleIndex * 7 + 9) % 12;
@@ -72,8 +72,28 @@ export function findActiveChordEvent(
   return events[Math.max(0, Math.min(lo, events.length - 1))];
 }
 
-export function tonalityCategoryClass(category: TonalityCategory): string {
-  return `tonality-cat--${category}`;
+export function tonalityCategoryClass(
+  category: TonalityCategory,
+  mode?: TonalityMode | null,
+): string {
+  const modeCls = mode === 'minor' ? ' tonality-mode--minor' : '';
+  return `tonality-cat--${category}${modeCls}`;
+}
+
+function tonalityRoleForInterval(homePitchClass: number, localPitchClass: number): Exclude<TonalityCategory, 'ambiguous'> {
+  const semitones = ((localPitchClass - homePitchClass) % 12 + 12) % 12;
+  if (semitones === 0) return 'home';
+  if (semitones === 7) return 'dominant';
+  if (semitones === 2 || semitones === 5) return 'subdominant';
+  if (semitones === 3 || semitones === 4 || semitones === 8 || semitones === 9) return 'mediant';
+  return 'distant';
+}
+
+function formatTonalityRoman(seg: TonalitySegment): string {
+  if (!seg.romanNumeral || seg.romanNumeral === '—') {
+    return '—';
+  }
+  return seg.relationLabel.startsWith('Parallel') ? `${seg.romanNumeral} ∥` : seg.romanNumeral;
 }
 
 function signedFifthsDistance(fromIdx: number, toIdx: number): number {
@@ -231,17 +251,17 @@ export function TonalityAnalysisCard({
       ) : null}
       {activeSeg ? (
         <span
-          className={`tonality-pill ${tonalityCategoryClass(activeSeg.category)}`}
+          className={`tonality-pill ${tonalityCategoryClass(activeSeg.category, activeSeg.key?.mode)}`}
           title={`${activeSeg.key?.label ?? 'Chromatic / ambiguous'} (${activeSeg.relationLabel})`}
         >
           <span className="tonality-pill__dot" />
           <span>{activeSeg.key?.shortLabel ?? 'Chromatic'}</span>
           {activeSeg.romanNumeral && activeSeg.romanNumeral !== '—' ? (
-            <span className="tonality-pill__rel">· {activeSeg.romanNumeral}</span>
+            <span className="tonality-pill__rel">· {formatTonalityRoman(activeSeg)}</span>
           ) : null}
         </span>
       ) : tonality?.homeKey ? (
-        <span className="tonality-pill tonality-cat--home">
+        <span className={`tonality-pill ${tonalityCategoryClass('home', tonality.homeKey.mode)}`}>
           <span className="tonality-pill__dot" />
           <span>{tonality.homeKey.shortLabel}</span>
           {isAnalyzing ? <span className="tonality-pill__rel">· Analyzing…</span> : null}
@@ -310,12 +330,12 @@ export function TonalityAnalysisCard({
 
               {activeSeg ? (
                 <span
-                  className={`tonality-pill ${tonalityCategoryClass(activeSeg.category)}`}
+                  className={`tonality-pill ${tonalityCategoryClass(activeSeg.category, activeSeg.key?.mode)}`}
                 >
                   <span className="tonality-pill__dot" />
                   <span>
                     {activeSeg.romanNumeral !== '—'
-                      ? `${activeSeg.romanNumeral} · ${activeSeg.relationLabel}`
+                      ? `${formatTonalityRoman(activeSeg)} · ${activeSeg.relationLabel}`
                       : activeSeg.relationLabel}
                   </span>
                 </span>
@@ -349,6 +369,34 @@ export function TonalityAnalysisCard({
                 <strong>{tonality.scoreSource}</strong>
               </span>
             ) : null}
+            {tonality?.isBaroqueRepertoire &&
+            tonality.trackId &&
+            tonality.effectiveTier !== 'detailed' &&
+            tonality.effectiveTier !== 'none'
+              ? (() => {
+                  const st = tonality.baroquePitchSemitones ?? 0;
+                  const nextSt = st === 0 ? 1 : st === 1 ? 2 : 0;
+                  const pitchText = st === 2 ? 'A≈392' : st === 1 ? 'A≈415' : 'A=440';
+                  const titleText =
+                    st === 2
+                      ? 'French Baroque pitch active (A ≈ 392 Hz, +2 semitones). Click to return to modern pitch (A = 440 Hz).'
+                      : st === 1
+                        ? 'Baroque pitch active (A ≈ 415 Hz, +1 semitone). Click to switch to French Baroque pitch (A ≈ 392 Hz, +2 semitones).'
+                        : 'Modern pitch (A = 440 Hz). Click to switch to Baroque pitch (A ≈ 415 Hz, +1 semitone).';
+                  return (
+                    <button
+                      aria-pressed={st > 0}
+                      className={`tonality-meta-chip tonality-meta-chip--toggle${st > 0 ? ' tonality-meta-chip--toggle-active' : ''}`}
+                      onClick={() => void setTonalityBaroquePitch(tonality.trackId, nextSt)}
+                      title={titleText}
+                      type="button"
+                    >
+                      <span className="tonality-meta-chip__label">Pitch</span>
+                      <strong>{pitchText}</strong>
+                    </button>
+                  );
+                })()
+              : null}
             {tonality?.tuningLabel ? (
               <span className="tonality-meta-chip tonality-meta-chip--accent">
                 {tonality.tuningLabel}
@@ -376,24 +424,46 @@ export function TonalityAnalysisCard({
               </span>
               <div className="tonality-legend" aria-hidden="true">
                 <span className="tonality-legend__item">
-                  <span className="tonality-legend__swatch tonality-cat--home" />
-                  Home
+                  <span className="tonality-legend__swatch-pair">
+                    <span className="tonality-legend__swatch-half tonality-cat--home" />
+                    <span className="tonality-legend__swatch-half tonality-cat--home tonality-mode--minor" />
+                  </span>
+                  Tonic (I/i)
                 </span>
                 <span className="tonality-legend__item">
-                  <span className="tonality-legend__swatch tonality-cat--sharp" />
-                  Sharp
+                  <span className="tonality-legend__swatch-pair">
+                    <span className="tonality-legend__swatch-half tonality-cat--dominant" />
+                    <span className="tonality-legend__swatch-half tonality-cat--dominant tonality-mode--minor" />
+                  </span>
+                  Dom. (V/v)
                 </span>
                 <span className="tonality-legend__item">
-                  <span className="tonality-legend__swatch tonality-cat--flat" />
-                  Flat
+                  <span className="tonality-legend__swatch-pair">
+                    <span className="tonality-legend__swatch-half tonality-cat--subdominant" />
+                    <span className="tonality-legend__swatch-half tonality-cat--subdominant tonality-mode--minor" />
+                  </span>
+                  Subdom. (IV/ii)
                 </span>
                 <span className="tonality-legend__item">
-                  <span className="tonality-legend__swatch tonality-cat--parallel" />
-                  Parallel
+                  <span className="tonality-legend__swatch-pair">
+                    <span className="tonality-legend__swatch-half tonality-cat--mediant" />
+                    <span className="tonality-legend__swatch-half tonality-cat--mediant tonality-mode--minor" />
+                  </span>
+                  Rel./Med. (III/vi)
+                </span>
+                <span className="tonality-legend__item">
+                  <span className="tonality-legend__swatch-pair">
+                    <span className="tonality-legend__swatch-half tonality-cat--distant" />
+                    <span className="tonality-legend__swatch-half tonality-cat--distant tonality-mode--minor" />
+                  </span>
+                  Distant
                 </span>
                 <span className="tonality-legend__item">
                   <span className="tonality-legend__swatch tonality-cat--ambiguous" />
                   Chromatic
+                </span>
+                <span className="tonality-legend__item" style={{ opacity: 0.78 }}>
+                  Solid: Maj · Striped: min
                 </span>
               </div>
             </div>
@@ -407,9 +477,10 @@ export function TonalityAnalysisCard({
                 const isActive = idx === activeIdx;
                 const isFutureInLive =
                   tonality.status === 'analyzing' && seg.startMs > tonality.analyzedMs;
+                const displayRoman = formatTonalityRoman(seg);
                 return (
                   <button
-                    className={`tonality-ribbon__seg ${tonalityCategoryClass(seg.category)}${isActive ? ' tonality-ribbon__seg--active' : ''}`}
+                    className={`tonality-ribbon__seg ${tonalityCategoryClass(seg.category, seg.key?.mode)}${isActive ? ' tonality-ribbon__seg--active' : ''}`}
                     key={`${seg.startMs}-${idx}`}
                     onClick={() => void onSeek(seg.startMs)}
                     onMouseEnter={() => setHoveredIdx(idx)}
@@ -418,13 +489,17 @@ export function TonalityAnalysisCard({
                       width: `${widthPct}%`,
                       opacity: isFutureInLive ? 0.28 : undefined,
                     }}
-                    title={`${seg.key?.label ?? 'Chromatic / ambiguous'} (${seg.romanNumeral})${seg.measure ? ` · ${seg.measure}` : ''} · ${formatDuration(seg.startMs)}`}
+                    title={`${seg.key?.label ?? 'Chromatic / ambiguous'} (${displayRoman})${seg.measure ? ` · ${seg.measure}` : ''} · ${formatDuration(seg.startMs)}`}
                     type="button"
                   >
-                    {widthPct >= 12 ? (
+                    {widthPct >= 11 ? (
                       <span className="tonality-ribbon__seg-label">
-                        {seg.key?.shortLabel ?? 'Chrom.'}
+                        {seg.key?.shortLabel
+                          ? `${seg.key.shortLabel} · ${displayRoman}`
+                          : 'Chrom.'}
                       </span>
+                    ) : widthPct >= 5 ? (
+                      <span className="tonality-ribbon__seg-label">{displayRoman}</span>
                     ) : null}
                   </button>
                 );
@@ -489,7 +564,7 @@ export function TonalityAnalysisCard({
                     <span className="tonality-trail__item" key={`${seg.startMs}-${idx}`}>
                       {idx > 0 ? <span className="tonality-trail__arrow">→</span> : null}
                       <span
-                        className={`tonality-trail__chip ${tonalityCategoryClass(seg.category)}${idx === recentTrail.length - 1 ? ' tonality-trail__chip--active' : ''}`}
+                        className={`tonality-trail__chip ${tonalityCategoryClass(seg.category, seg.key?.mode)}${idx === recentTrail.length - 1 ? ' tonality-trail__chip--active' : ''}`}
                       >
                         {seg.key?.shortLabel ?? 'Chrom.'}
                       </span>
@@ -537,12 +612,12 @@ export function TonalityAnalysisCard({
                       type="button"
                     >
                       <span
-                        className={`tonality-outline-row__dot ${tonalityCategoryClass(seg.category)}`}
+                        className={`tonality-outline-row__dot ${tonalityCategoryClass(seg.category, seg.key?.mode)}`}
                       />
                       <span className="tonality-outline-row__key">
                         {seg.key?.label ?? 'Chromatic'}
                       </span>
-                      <span className="tonality-outline-row__roman">{seg.romanNumeral}</span>
+                      <span className="tonality-outline-row__roman">{formatTonalityRoman(seg)}</span>
                       <span className="tonality-outline-row__rel">{detailText}</span>
                       <span className="tonality-outline-row__time">
                         {formatDuration(seg.startMs)}
@@ -627,9 +702,13 @@ function CircleOfFifthsSvg({
   }
 
   const activeCategoryVar = activeSeg
-    ? `var(--tonal-${activeSeg.category})`
+    ? activeSeg.key?.mode === 'minor' && activeSeg.category !== 'ambiguous'
+      ? `var(--tonal-${activeSeg.category}-minor)`
+      : `var(--tonal-${activeSeg.category})`
     : 'var(--accent)';
 
+  const homeVar = homeKey?.mode === 'minor' ? 'var(--tonal-home-minor)' : 'var(--tonal-home)';
+  const homeBgVar = homeKey?.mode === 'minor' ? 'var(--tonal-home-minor-bg)' : 'var(--tonal-home-bg)';
   const homePos = homeKey ? nodePos(homeKey.circleIndex, homeKey.mode) : null;
 
   // Collect all 24 nodes and paint tonic / active nodes last so rings & badges stay on top
@@ -651,6 +730,18 @@ function CircleOfFifthsSvg({
       role="img"
       viewBox="0 0 520 520"
     >
+      <defs>
+        <pattern
+          height="7"
+          id="tonality-cof-minor-hatch"
+          patternTransform="rotate(45)"
+          patternUnits="userSpaceOnUse"
+          width="7"
+        >
+          <line stroke="var(--tonal-minor-stripe)" strokeWidth="2.2" x1="0" x2="0" y1="0" y2="7" />
+        </pattern>
+      </defs>
+
       <circle
         cx={cx}
         cy={cy}
@@ -678,7 +769,7 @@ function CircleOfFifthsSvg({
           <line
             key={`spoke-${i}`}
             opacity={isHomeSpoke ? '0.88' : '0.55'}
-            stroke={isHomeSpoke ? 'var(--tonal-home)' : 'var(--panel-border)'}
+            stroke={isHomeSpoke ? homeVar : 'var(--panel-border)'}
             strokeWidth={isHomeSpoke ? '2.4' : '1.2'}
             x1={p1.x}
             x2={p2.x}
@@ -692,7 +783,7 @@ function CircleOfFifthsSvg({
       {homePos ? (
         <line
           opacity="0.75"
-          stroke="var(--tonal-home)"
+          stroke={homeVar}
           strokeDasharray="6 4"
           strokeLinecap="round"
           strokeWidth="3.2"
@@ -708,11 +799,15 @@ function CircleOfFifthsSvg({
         if (!prev.key || !curr.key) return null;
         const p1 = nodePos(prev.key.circleIndex, prev.key.mode);
         const p2 = nodePos(curr.key.circleIndex, curr.key.mode);
+        const trailColorVar =
+          curr.key.mode === 'minor' && curr.category !== 'ambiguous'
+            ? `var(--tonal-${curr.category}-minor)`
+            : `var(--tonal-${curr.category})`;
         return (
           <line
             key={`trail-${idx}`}
-            opacity={0.42 + ((idx + 1) / recentTrail.length) * 0.55}
-            stroke={`var(--tonal-${curr.category})`}
+            opacity={0.48 + ((idx + 1) / recentTrail.length) * 0.5}
+            stroke={trailColorVar}
             strokeLinecap="round"
             strokeWidth="3.5"
             x1={p1.x}
@@ -728,9 +823,9 @@ function CircleOfFifthsSvg({
         cy={cy}
         fill="var(--bg-soft)"
         r={rHub}
-        stroke={homeKey ? 'var(--tonal-home)' : 'var(--panel-border)'}
-        strokeOpacity={homeKey ? 0.78 : 1}
-        strokeWidth={homeKey ? 2.4 : 1.4}
+        stroke={homeKey ? homeVar : 'var(--panel-border)'}
+        strokeOpacity={homeKey ? 0.85 : 1}
+        strokeWidth={homeKey ? 2.6 : 1.4}
       />
       <text
         fill="var(--muted)"
@@ -761,7 +856,7 @@ function CircleOfFifthsSvg({
         x={cx}
         y={cy + 34}
       >
-        {activeSeg ? (activeSeg.romanNumeral === '—' ? 'Chrom.' : activeSeg.romanNumeral) : ''}
+        {activeSeg ? (activeSeg.romanNumeral === '—' ? 'Chrom.' : formatTonalityRoman(activeSeg)) : ''}
       </text>
 
       {allNodes.map((item) => {
@@ -773,22 +868,38 @@ function CircleOfFifthsSvg({
           (t) => t.key?.circleIndex === item.idx && t.key?.mode === item.mode,
         );
 
+        const fullLabel = circleNodeFullLabel(item.idx, item.mode);
+        const pitchClass = circleNodePitchClass(item.idx, item.mode);
+        const role = homeKey ? tonalityRoleForInterval(homeKey.pitchClass, pitchClass) : null;
+        const roleVar = role
+          ? item.mode === 'minor'
+            ? `var(--tonal-${role}-minor)`
+            : `var(--tonal-${role})`
+          : null;
+        const roleFgVar = role
+          ? item.mode === 'minor'
+            ? `var(--tonal-${role}-minor-fg)`
+            : `var(--tonal-${role}-fg)`
+          : 'var(--text)';
+
         const rNode = isHome ? item.baseR + 3 : item.baseR;
         const fill = isActive
-          ? activeCategoryVar
+          ? (roleVar ?? activeCategoryVar)
           : isHome
-            ? 'var(--tonal-home-bg)'
-            : wasVisited
-              ? 'var(--bg-soft)'
-              : 'var(--panel)';
-        const stroke = isHome
-          ? 'var(--tonal-home)'
-          : isActive
-            ? activeCategoryVar
+            ? (roleVar ?? homeBgVar)
+            : roleVar
+              ? roleVar
+              : wasVisited
+                ? 'var(--bg-soft)'
+                : 'var(--panel)';
+        const stroke = isHome || isActive
+          ? 'var(--tonal-active-ring)'
+          : item.mode === 'minor'
+            ? 'rgba(255, 255, 255, 0.45)'
             : 'var(--panel-border)';
-        const textFill = isActive
-          ? '#11151e'
-          : isHome || wasVisited
+        const textFill = isActive || isHome || roleVar
+          ? roleFgVar
+          : wasVisited
             ? 'var(--text)'
             : 'var(--muted)';
 
@@ -797,10 +908,7 @@ function CircleOfFifthsSvg({
         const badgeX = cx + badgeRadius * Math.cos(p.angle);
         const badgeY = cy + badgeRadius * Math.sin(p.angle);
         const fontSize =
-          item.mode === 'major' ? (isHome ? 28 : 26) : isHome ? 24 : 22;
-
-        const fullLabel = circleNodeFullLabel(item.idx, item.mode);
-        const pitchClass = circleNodePitchClass(item.idx, item.mode);
+          item.mode === 'major' ? (isHome ? 28 : 25) : isHome ? 24 : 21;
 
         return (
           <g
@@ -830,7 +938,7 @@ function CircleOfFifthsSvg({
                 <circle
                   cx={p.x}
                   cy={p.y}
-                  fill="var(--tonal-home)"
+                  fill={homeVar}
                   opacity={isActive ? '0.32' : '0.2'}
                   r={rNode + 11}
                 />
@@ -839,7 +947,7 @@ function CircleOfFifthsSvg({
                   cy={p.y}
                   fill="none"
                   r={rNode + 5.5}
-                  stroke="var(--tonal-home)"
+                  stroke={homeVar}
                   strokeWidth="2.8"
                 />
               </>
@@ -847,8 +955,8 @@ function CircleOfFifthsSvg({
               <circle
                 cx={p.x}
                 cy={p.y}
-                fill={activeCategoryVar}
-                opacity="0.26"
+                fill={roleVar ?? activeCategoryVar}
+                opacity="0.28"
                 r={rNode + 8}
               />
             ) : null}
@@ -858,14 +966,26 @@ function CircleOfFifthsSvg({
               cx={p.x}
               cy={p.y}
               fill={fill}
+              opacity={isHome || isActive || wasVisited ? 1 : 0.88}
               r={rNode}
               stroke={stroke}
-              strokeWidth={isHome ? 3.8 : isActive ? 2.8 : 1.3}
+              strokeDasharray={item.mode === 'minor' && !isHome && !isActive ? '4 2.5' : undefined}
+              strokeWidth={isHome ? 3.6 : isActive ? 3.0 : 1.4}
             />
+            {item.mode === 'minor' && roleVar ? (
+              <circle
+                cx={p.x}
+                cy={p.y}
+                fill="url(#tonality-cof-minor-hatch)"
+                opacity={isHome || isActive || wasVisited ? 1 : 0.85}
+                pointerEvents="none"
+                r={rNode}
+              />
+            ) : null}
             <text
               fill={textFill}
               fontSize={fontSize}
-              fontWeight={isHome || isActive ? 800 : 600}
+              fontWeight={isHome || isActive ? 800 : 700}
               pointerEvents="none"
               textAnchor="middle"
               x={p.x}
@@ -879,13 +999,13 @@ function CircleOfFifthsSvg({
                 <circle
                   cx={badgeX}
                   cy={badgeY}
-                  fill="var(--tonal-home)"
+                  fill={homeVar}
                   r={12}
                   stroke="var(--bg-soft)"
                   strokeWidth="2"
                 />
                 <text
-                  fill="#11151e"
+                  fill={roleFgVar}
                   fontSize="14"
                   fontWeight="800"
                   textAnchor="middle"

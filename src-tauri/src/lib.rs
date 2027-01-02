@@ -151,6 +151,7 @@ pub fn run() {
             commands::playback::get_track_waveform,
             commands::playback::set_visualizer_active,
             commands::playback::set_tonality_home_key,
+            commands::playback::set_tonality_baroque_pitch,
             commands::playback::set_tonality_expanded,
             commands::playback::play,
             commands::playback::play_track,

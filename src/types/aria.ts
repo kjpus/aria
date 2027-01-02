@@ -363,7 +363,13 @@ export type TonalityEffectiveTier =
   | 'detailed';
 export type TonalityAnalysisStatus = 'idle' | 'analyzing' | 'ready' | 'error';
 export type TonalityMode = 'major' | 'minor';
-export type TonalityCategory = 'home' | 'sharp' | 'flat' | 'parallel' | 'remote' | 'ambiguous';
+export type TonalityCategory =
+  | 'home'
+  | 'dominant'
+  | 'subdominant'
+  | 'mediant'
+  | 'distant'
+  | 'ambiguous';
 
 export type TonalityKey = {
   pitchClass: number;
@@ -407,6 +413,8 @@ export type TonalitySnapshot = {
   tuningCents: number;
   tuningHz: number;
   tuningLabel?: string | null;
+  isBaroqueRepertoire?: boolean;
+  baroquePitchSemitones?: number;
   scoreSource?: string | null;
   segments: TonalitySegment[];
   chordEvents?: TonalityChordEvent[];

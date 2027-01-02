@@ -537,7 +537,7 @@ export function PlayerBar({
               <div aria-hidden="true" className="player-bar__tonality-ribbon">
                 {trackTonality.segments.map((seg, idx) => (
                   <span
-                    className={`player-bar__tonality-seg ${tonalityCategoryClass(seg.category)}`}
+                    className={`player-bar__tonality-seg ${tonalityCategoryClass(seg.category, seg.key?.mode)}`}
                     key={`${seg.startMs}-${idx}`}
                     style={{
                       width: `${Math.max(0.5, ((seg.endMs - seg.startMs) / tonalityDurationMs) * 100)}%`,
@@ -556,8 +556,8 @@ export function PlayerBar({
           <button
             className={`tonality-pill tonality-pill--button player-bar__tonality-pill ${
               activeTonalitySeg
-                ? tonalityCategoryClass(activeTonalitySeg.category)
-                : 'tonality-cat--home'
+                ? tonalityCategoryClass(activeTonalitySeg.category, activeTonalitySeg.key?.mode)
+                : tonalityCategoryClass('home', trackTonality.homeKey?.mode)
             }`}
             onClick={() => onOpenTonality?.()}
             title={tonalityPillTooltip}

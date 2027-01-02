@@ -83,21 +83,22 @@ function readCanvasPalette(): CanvasPalette {
   const accentStrong =
     style.getPropertyValue('--accent-strong').trim() || (isLight ? '#8d6620' : '#e8c988');
   const homeColor = style.getPropertyValue('--tonal-home').trim() || accentHex;
-  const flatColor = style.getPropertyValue('--tonal-flat').trim() || (isLight ? '#3c75a6' : '#6b9bc4');
+  const flatColor =
+    style.getPropertyValue('--tonal-subdominant').trim() || (isLight ? '#2479cc' : '#4696eb');
   const sharpColor =
-    style.getPropertyValue('--tonal-sharp').trim() || (isLight ? '#c46535' : '#d98254');
+    style.getPropertyValue('--tonal-dominant').trim() || (isLight ? '#d9530f' : '#e06020');
   const parallelColor =
-    style.getPropertyValue('--tonal-parallel').trim() || (isLight ? '#338569' : '#6fb39a');
+    style.getPropertyValue('--tonal-mediant').trim() || (isLight ? '#2aa882' : '#6cd6b0');
   const remoteColor =
-    style.getPropertyValue('--tonal-remote').trim() || (isLight ? '#7d5da6' : '#a285c7');
+    style.getPropertyValue('--tonal-distant').trim() || (isLight ? '#bd4f8f' : '#c968a2');
   const ambiguousColor =
     style.getPropertyValue('--tonal-ambiguous').trim() || (isLight ? '#64748b' : '#6e7b8a');
   const muted = style.getPropertyValue('--muted').trim() || (isLight ? '#64748b' : '#8b99a7');
   const textStrong = style.getPropertyValue('--text').trim() || (isLight ? '#1a202c' : '#edf2f7');
 
   const accentRgb = parseCssColorToRgb(accentHex, isLight ? [176, 133, 51] : [212, 175, 101]);
-  const flatRgb = parseCssColorToRgb(flatColor, isLight ? [60, 117, 166] : [107, 155, 196]);
-  const sharpRgb = parseCssColorToRgb(sharpColor, isLight ? [196, 101, 53] : [217, 130, 84]);
+  const flatRgb = parseCssColorToRgb(flatColor, isLight ? [36, 121, 204] : [70, 150, 235]);
+  const sharpRgb = parseCssColorToRgb(sharpColor, isLight ? [217, 83, 15] : [224, 96, 32]);
   const [ar, ag, ab] = accentRgb;
 
   return {
@@ -126,13 +127,13 @@ function tonalityCategoryColor(category: TonalityCategory, pal: CanvasPalette): 
   switch (category) {
     case 'home':
       return pal.homeColor;
-    case 'sharp':
+    case 'dominant':
       return pal.sharpColor;
-    case 'flat':
+    case 'subdominant':
       return pal.flatColor;
-    case 'parallel':
+    case 'mediant':
       return pal.parallelColor;
-    case 'remote':
+    case 'distant':
       return pal.remoteColor;
     default:
       return pal.ambiguousColor;

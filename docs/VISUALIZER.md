@@ -243,13 +243,13 @@ Runs a single-pass Symphonia decode on the `aria-waveform` background thread (wi
 | Mode | Visual Representation | Key Details | Live Readouts |
 | --- | --- | --- | --- |
 | **Spectrum** | Smooth quadratic-bezier log-pitch curve + gradient fill + peak-hold whisper ridge | `C2–C7` octave guides, `-18`/`-48 dB` lines, asymmetric attack (`0.32`) / release (`0.095`) | `Dynamic`, `Peak`, `Stream` |
-| **Spectrogram** | Scrolling harmonic waterfall (`480 × 72` offscreen canvas) | Advances **only when `frame.sequence` changes** so scroll speed is identical on 60/120/144 Hz monitors; color ramp interpolates `--tonal-flat` → `--accent` → `--tonal-sharp` | `Dynamic`, `Peak`, `Stream` |
+| **Spectrogram** | Scrolling harmonic waterfall (`480 × 72` offscreen canvas) | Advances **only when `frame.sequence` changes** so scroll speed is identical on 60/120/144 Hz monitors; color ramp interpolates `--tonal-subdominant` → `--accent` → `--tonal-dominant` | `Dynamic`, `Peak`, `Stream` |
 | **Soundstage** | 45° acoustic hall fan goniometer + flanking `L`/`R` meters + phase correlation bar | 5-frame phosphor decay trail; lower hemisphere folds by negating **both** `x` and `y` (`if (sy < 0) { sx = -sx; sy = -sy; }`) to preserve true left/right diagonal angles | `Dynamic`, `Stereo Width`, `Phase` |
 | **Halo** | Radial 12-pitch Circle-of-Fifths harmonic bloom + outer peak outline | Reads `getPlaybackPositionMs()` & `findActiveTonalitySegment()` directly inside `rAF`; rings home & active local keys with Aria's tonal relationship colors and labels the center medallion with the active key / Roman numeral | `Dynamic`, `Dominant Pitch`, `Tonality` |
 
 ### Theming, Accessibility & Performance
 
-- **Live theme & accent sync:** A `MutationObserver` watches `data-theme` and `style` on `document.documentElement`, re-reading `--accent`, `--accent-strong`, `--tonal-home`, `--tonal-flat`, `--tonal-sharp`, `--tonal-parallel`, `--tonal-remote`, `--tonal-ambiguous`, `--muted`, and `--text` whenever the user switches dark/light mode or any of Aria's 6 accent presets.
+- **Live theme & accent sync:** A `MutationObserver` watches `data-theme` and `style` on `document.documentElement`, re-reading `--accent`, `--accent-strong`, `--tonal-home`, `--tonal-subdominant`, `--tonal-dominant`, `--tonal-mediant`, `--tonal-distant`, `--tonal-ambiguous`, `--muted`, and `--text` whenever the user switches dark/light mode or any of Aria's 6 accent presets.
 - **Reduced motion (`prefers-reduced-motion: reduce`):** Softens attack/release smoothing, shortens spectrogram scroll step (`1px` vs `2px`), and trims soundstage phosphor trails (`2` frames vs `5`).
 - **Idle shutdown:** When paused and all smoothed values/trails decay below `0.002`, `requestAnimationFrame` stops scheduling itself until woken by playback, mode change, resize, theme change, or visibility restore.
 - **HiDPI efficiency:** Single `ResizeObserver` on the stage container, canvas `devicePixelRatio` capped at `2`, and direct DOM `textContent` updates for the 3 footer readouts throttled to ~7 Hz (`140 ms`).

@@ -1437,7 +1437,7 @@ function PlayerPaneInlineTonalityRow({
         {trackTonality?.homeKey ? <span>{trackTonality.homeKey.label}</span> : null}
         {activeSeg ? (
           <button
-            className={`tonality-pill tonality-pill--button ${tonalityCategoryClass(activeSeg.category)}`}
+            className={`tonality-pill tonality-pill--button ${tonalityCategoryClass(activeSeg.category, activeSeg.key?.mode)}`}
             onClick={onExpandTonality}
             title="Expand Tonality Analysis"
             type="button"

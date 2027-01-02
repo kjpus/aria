@@ -49,6 +49,18 @@ pub async fn set_tonality_home_key(
 }
 
 #[tauri::command]
+pub async fn set_tonality_baroque_pitch(
+    state: State<'_, AppState>,
+    track_id: String,
+    semitones: Option<u8>,
+) -> Result<Option<TonalitySnapshot>, CommandError> {
+    Ok(state
+        .core
+        .set_tonality_baroque_pitch(track_id, semitones)
+        .await)
+}
+
+#[tauri::command]
 pub async fn set_tonality_expanded(
     state: State<'_, AppState>,
     expanded: bool,

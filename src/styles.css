@@ -48,18 +48,42 @@
   --body-background: #0c0f14;
   --shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
   --player-strip-height: 76px;
-  --tonal-home: #d4af65;
-  --tonal-home-bg: rgba(212, 175, 101, 0.18);
-  --tonal-sharp: #d98254;
-  --tonal-sharp-bg: rgba(217, 130, 84, 0.2);
-  --tonal-flat: #6b9bc4;
-  --tonal-flat-bg: rgba(107, 155, 196, 0.22);
-  --tonal-parallel: #6fb39a;
-  --tonal-parallel-bg: rgba(111, 179, 154, 0.2);
-  --tonal-remote: #a285c7;
-  --tonal-remote-bg: rgba(162, 133, 199, 0.22);
+  /* Colorblind-safe Okabe-Ito-inspired harmonic role palette (major / minor pairs) */
+  --tonal-home: #f5d24a;
+  --tonal-home-fg: #0f141d;
+  --tonal-home-bg: rgba(245, 210, 74, 0.18);
+  --tonal-home-minor: #a38518;
+  --tonal-home-minor-fg: #0f141d;
+  --tonal-home-minor-bg: rgba(163, 133, 24, 0.24);
+  --tonal-dominant: #e06020;
+  --tonal-dominant-fg: #0f141d;
+  --tonal-dominant-bg: rgba(224, 96, 32, 0.2);
+  --tonal-dominant-minor: #853008;
+  --tonal-dominant-minor-fg: #f8fafc;
+  --tonal-dominant-minor-bg: rgba(133, 48, 8, 0.28);
+  --tonal-subdominant: #4696eb;
+  --tonal-subdominant-fg: #0f141d;
+  --tonal-subdominant-bg: rgba(70, 150, 235, 0.2);
+  --tonal-subdominant-minor: #184d8c;
+  --tonal-subdominant-minor-fg: #f8fafc;
+  --tonal-subdominant-minor-bg: rgba(24, 77, 140, 0.3);
+  --tonal-mediant: #6cd6b0;
+  --tonal-mediant-fg: #0f141d;
+  --tonal-mediant-bg: rgba(108, 214, 176, 0.18);
+  --tonal-mediant-minor: #21735a;
+  --tonal-mediant-minor-fg: #f8fafc;
+  --tonal-mediant-minor-bg: rgba(33, 115, 90, 0.28);
+  --tonal-distant: #c968a2;
+  --tonal-distant-fg: #0f141d;
+  --tonal-distant-bg: rgba(201, 104, 162, 0.2);
+  --tonal-distant-minor: #6e2c55;
+  --tonal-distant-minor-fg: #f8fafc;
+  --tonal-distant-minor-bg: rgba(110, 44, 85, 0.3);
   --tonal-ambiguous: #6e7b8a;
+  --tonal-ambiguous-fg: #e2e8f0;
   --tonal-ambiguous-bg: rgba(110, 123, 138, 0.2);
+  --tonal-active-ring: #ffffff;
+  --tonal-minor-stripe: rgba(255, 255, 255, 0.22);
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Inter", sans-serif;
   line-height: 1.5;
   font-weight: 400;
@@ -106,18 +130,41 @@
   --player-progress-rail-border: rgba(0, 0, 0, 0.06);
   --body-background: #f8f6f0;
   --shadow: 0 16px 40px rgba(0, 0, 0, 0.08);
-  --tonal-home: #b08533;
-  --tonal-home-bg: rgba(176, 133, 51, 0.16);
-  --tonal-sharp: #c46535;
-  --tonal-sharp-bg: rgba(196, 101, 53, 0.16);
-  --tonal-flat: #3c75a6;
-  --tonal-flat-bg: rgba(60, 117, 166, 0.16);
-  --tonal-parallel: #338569;
-  --tonal-parallel-bg: rgba(51, 133, 105, 0.16);
-  --tonal-remote: #7d5da6;
-  --tonal-remote-bg: rgba(125, 93, 166, 0.16);
+  --tonal-home: #e3b314;
+  --tonal-home-fg: #0f141d;
+  --tonal-home-bg: rgba(227, 179, 20, 0.18);
+  --tonal-home-minor: #8a6b00;
+  --tonal-home-minor-fg: #f8fafc;
+  --tonal-home-minor-bg: rgba(138, 107, 0, 0.16);
+  --tonal-dominant: #d9530f;
+  --tonal-dominant-fg: #0f141d;
+  --tonal-dominant-bg: rgba(217, 83, 15, 0.16);
+  --tonal-dominant-minor: #7d2b00;
+  --tonal-dominant-minor-fg: #f8fafc;
+  --tonal-dominant-minor-bg: rgba(125, 43, 0, 0.16);
+  --tonal-subdominant: #2479cc;
+  --tonal-subdominant-fg: #f8fafc;
+  --tonal-subdominant-bg: rgba(36, 121, 204, 0.16);
+  --tonal-subdominant-minor: #0e4178;
+  --tonal-subdominant-minor-fg: #f8fafc;
+  --tonal-subdominant-minor-bg: rgba(14, 65, 120, 0.18);
+  --tonal-mediant: #2aa882;
+  --tonal-mediant-fg: #0f141d;
+  --tonal-mediant-bg: rgba(42, 168, 130, 0.16);
+  --tonal-mediant-minor: #125c46;
+  --tonal-mediant-minor-fg: #f8fafc;
+  --tonal-mediant-minor-bg: rgba(18, 92, 70, 0.18);
+  --tonal-distant: #bd4f8f;
+  --tonal-distant-fg: #f8fafc;
+  --tonal-distant-bg: rgba(189, 79, 143, 0.16);
+  --tonal-distant-minor: #6b204d;
+  --tonal-distant-minor-fg: #f8fafc;
+  --tonal-distant-minor-bg: rgba(107, 32, 77, 0.18);
   --tonal-ambiguous: #64748b;
+  --tonal-ambiguous-fg: #334155;
   --tonal-ambiguous-bg: rgba(100, 116, 139, 0.16);
+  --tonal-active-ring: #0f172a;
+  --tonal-minor-stripe: rgba(255, 255, 255, 0.24);
 }
 
 /* UI Density */
@@ -5394,31 +5441,67 @@ button:disabled {
 .tonality-cat--home {
   --tonal-color: var(--tonal-home);
   --tonal-bg: var(--tonal-home-bg);
+  --tonal-fg: var(--tonal-home-fg);
 }
 
-.tonality-cat--sharp {
-  --tonal-color: var(--tonal-sharp);
-  --tonal-bg: var(--tonal-sharp-bg);
+.tonality-cat--home.tonality-mode--minor {
+  --tonal-color: var(--tonal-home-minor);
+  --tonal-bg: var(--tonal-home-minor-bg);
+  --tonal-fg: var(--tonal-home-minor-fg);
 }
 
-.tonality-cat--flat {
-  --tonal-color: var(--tonal-flat);
-  --tonal-bg: var(--tonal-flat-bg);
+.tonality-cat--dominant {
+  --tonal-color: var(--tonal-dominant);
+  --tonal-bg: var(--tonal-dominant-bg);
+  --tonal-fg: var(--tonal-dominant-fg);
 }
 
-.tonality-cat--parallel {
-  --tonal-color: var(--tonal-parallel);
-  --tonal-bg: var(--tonal-parallel-bg);
+.tonality-cat--dominant.tonality-mode--minor {
+  --tonal-color: var(--tonal-dominant-minor);
+  --tonal-bg: var(--tonal-dominant-minor-bg);
+  --tonal-fg: var(--tonal-dominant-minor-fg);
 }
 
-.tonality-cat--remote {
-  --tonal-color: var(--tonal-remote);
-  --tonal-bg: var(--tonal-remote-bg);
+.tonality-cat--subdominant {
+  --tonal-color: var(--tonal-subdominant);
+  --tonal-bg: var(--tonal-subdominant-bg);
+  --tonal-fg: var(--tonal-subdominant-fg);
+}
+
+.tonality-cat--subdominant.tonality-mode--minor {
+  --tonal-color: var(--tonal-subdominant-minor);
+  --tonal-bg: var(--tonal-subdominant-minor-bg);
+  --tonal-fg: var(--tonal-subdominant-minor-fg);
+}
+
+.tonality-cat--mediant {
+  --tonal-color: var(--tonal-mediant);
+  --tonal-bg: var(--tonal-mediant-bg);
+  --tonal-fg: var(--tonal-mediant-fg);
+}
+
+.tonality-cat--mediant.tonality-mode--minor {
+  --tonal-color: var(--tonal-mediant-minor);
+  --tonal-bg: var(--tonal-mediant-minor-bg);
+  --tonal-fg: var(--tonal-mediant-minor-fg);
+}
+
+.tonality-cat--distant {
+  --tonal-color: var(--tonal-distant);
+  --tonal-bg: var(--tonal-distant-bg);
+  --tonal-fg: var(--tonal-distant-fg);
+}
+
+.tonality-cat--distant.tonality-mode--minor {
+  --tonal-color: var(--tonal-distant-minor);
+  --tonal-bg: var(--tonal-distant-minor-bg);
+  --tonal-fg: var(--tonal-distant-minor-fg);
 }
 
 .tonality-cat--ambiguous {
   --tonal-color: var(--tonal-ambiguous);
   --tonal-bg: var(--tonal-ambiguous-bg);
+  --tonal-fg: var(--tonal-ambiguous-fg);
 }
 
 .player-pane__tonality-inline {
@@ -5453,11 +5536,24 @@ button:disabled {
 }
 
 .tonality-pill__dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--tonal-color, var(--accent));
   flex-shrink: 0;
+}
+
+.tonality-pill.tonality-mode--minor .tonality-pill__dot {
+  border-radius: 2px;
+  background-color: var(--tonal-color, var(--accent));
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--tonal-minor-stripe) 0px,
+    var(--tonal-minor-stripe) 1.5px,
+    transparent 1.5px,
+    transparent 4px
+  );
+  box-shadow: 0 0 0 1px var(--tonal-color, var(--accent));
 }
 
 .tonality-pill__rel {
@@ -5592,6 +5688,23 @@ button:disabled {
   color: var(--text);
 }
 
+.tonality-meta-chip--toggle {
+  cursor: pointer;
+  font: inherit;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.tonality-meta-chip--toggle:hover {
+  border-color: var(--accent);
+  background: var(--hover-surface);
+}
+
+.tonality-meta-chip--toggle-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
 .tonality-ribbon-wrap {
   display: flex;
   flex-direction: column;
@@ -5629,10 +5742,35 @@ button:disabled {
 }
 
 .tonality-legend__swatch {
-  width: 9px;
-  height: 9px;
+  width: 10px;
+  height: 10px;
   border-radius: 2px;
   background: var(--tonal-color);
+  border: 1px solid rgba(0, 0, 0, 0.22);
+}
+
+.tonality-legend__swatch-pair {
+  display: inline-flex;
+  border-radius: 2px;
+  overflow: hidden;
+  border: 1px solid rgba(0, 0, 0, 0.24);
+}
+
+.tonality-legend__swatch-half {
+  width: 8px;
+  height: 10px;
+  background-color: var(--tonal-color);
+}
+
+.tonality-legend__swatch-half.tonality-mode--minor,
+.tonality-legend__swatch.tonality-mode--minor {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--tonal-minor-stripe) 0px,
+    var(--tonal-minor-stripe) 2px,
+    transparent 2px,
+    transparent 5.5px
+  );
 }
 
 .tonality-legend__swatch.tonality-cat--ambiguous {
@@ -5650,7 +5788,7 @@ button:disabled {
 .tonality-ribbon {
   position: relative;
   display: flex;
-  height: 22px;
+  height: 24px;
   border-radius: 7px;
   overflow: hidden;
   border: 1px solid var(--panel-border);
@@ -5661,33 +5799,49 @@ button:disabled {
   position: relative;
   height: 100%;
   border: 0;
-  border-right: 1px solid var(--panel);
+  border-right: 1.5px solid var(--panel);
   padding: 0;
   margin: 0;
   cursor: pointer;
-  background: var(--tonal-color);
-  opacity: 0.62;
-  transition: opacity 0.16s ease;
+  background-color: var(--tonal-color);
+  opacity: 1;
+  transition: box-shadow 0.14s ease, filter 0.14s ease;
   overflow: hidden;
+}
+
+.tonality-ribbon__seg.tonality-mode--minor {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--tonal-minor-stripe) 0px,
+    var(--tonal-minor-stripe) 2.5px,
+    transparent 2.5px,
+    transparent 7px
+  );
 }
 
 .tonality-ribbon__seg:last-of-type {
   border-right: 0;
 }
 
-.tonality-ribbon__seg:hover,
+.tonality-ribbon__seg:hover {
+  filter: brightness(1.06);
+}
+
 .tonality-ribbon__seg--active {
-  opacity: 0.94;
+  box-shadow:
+    inset 0 2px 0 0 var(--tonal-active-ring),
+    inset 0 -2px 0 0 var(--tonal-active-ring);
+  z-index: 1;
 }
 
 .tonality-ribbon__seg.tonality-cat--ambiguous {
-  background-color: transparent;
+  background-color: var(--tonal-ambiguous-bg);
   background-image: repeating-linear-gradient(
     -45deg,
     var(--tonal-ambiguous) 0px,
-    var(--tonal-ambiguous) 4px,
-    transparent 4px,
-    transparent 8px
+    var(--tonal-ambiguous) 3px,
+    transparent 3px,
+    transparent 7px
   );
 }
 
@@ -5699,12 +5853,26 @@ button:disabled {
   justify-content: center;
   padding: 0 4px;
   font-size: 0.72rem;
-  font-weight: 600;
-  color: var(--bg);
+  font-weight: 700;
+  color: var(--tonal-fg, var(--bg));
   pointer-events: none;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.tonality-ribbon__seg.tonality-mode--minor .tonality-ribbon__seg-label {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
+.tonality-ribbon__seg.tonality-cat--home.tonality-mode--minor .tonality-ribbon__seg-label {
+  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.2);
+}
+
+:root[data-theme='light']
+  .tonality-ribbon__seg.tonality-cat--home.tonality-mode--minor
+  .tonality-ribbon__seg-label {
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
 .tonality-ribbon__playhead {
@@ -5850,10 +6018,21 @@ button:disabled {
 }
 
 .tonality-outline-row__dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--tonal-color);
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background-color: var(--tonal-color);
+  border: 1px solid rgba(0, 0, 0, 0.22);
+}
+
+.tonality-outline-row__dot.tonality-mode--minor {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--tonal-minor-stripe) 0px,
+    var(--tonal-minor-stripe) 1.5px,
+    transparent 1.5px,
+    transparent 4px
+  );
 }
 
 .tonality-outline-row__key {
@@ -5903,12 +6082,23 @@ button:disabled {
 .player-bar__tonality-seg {
   display: block;
   height: 100%;
-  background: var(--tonal-color);
-  opacity: 0.72;
+  background-color: var(--tonal-color);
+  opacity: 1;
+}
+
+.player-bar__tonality-seg.tonality-mode--minor {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    var(--tonal-minor-stripe) 0px,
+    var(--tonal-minor-stripe) 1.5px,
+    transparent 1.5px,
+    transparent 4px
+  );
 }
 
 .player-bar__tonality-seg.tonality-cat--ambiguous {
-  opacity: 0.35;
+  background-color: var(--tonal-ambiguous-bg);
+  opacity: 0.55;
 }
 
 .player-bar__tonality-pill {

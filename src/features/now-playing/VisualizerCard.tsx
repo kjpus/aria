@@ -279,7 +279,9 @@ function TheaterTonalityBadge({
   return (
     <span
       className={`tonality-pill ${
-        activeSeg ? tonalityCategoryClass(activeSeg.category) : 'tonality-cat--home'
+        activeSeg
+          ? tonalityCategoryClass(activeSeg.category, activeSeg.key?.mode)
+          : tonalityCategoryClass('home', trackTonality.homeKey?.mode)
       }`}
     >
       <span className="tonality-pill__dot" />

@@ -288,6 +288,22 @@ impl AppCore {
         self.tonality.current_snapshot()
     }
 
+    pub async fn set_tonality_baroque_pitch(
+        &self,
+        track_id: String,
+        semitones: Option<u8>,
+    ) -> Option<TonalitySnapshot> {
+        if let Some(snapshot) = self
+            .tonality
+            .set_baroque_pitch(&track_id, semitones, &self.events)
+        {
+            return Some(snapshot);
+        }
+        let analysis_mode = self.settings.snapshot().await.tonality_analysis;
+        self.trigger_tonality_for_current_track(analysis_mode);
+        self.tonality.current_snapshot()
+    }
+
     pub async fn fetch_context_notes(
         &self,
         request: ContextLookupRequest,

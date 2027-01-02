@@ -260,7 +260,7 @@ Implemented in `crates/app-core/src/score_source.rs` and `crates/playback/src/sc
 Every segment's local key is expressed relative to the resolved movement `home_key` via `describe_key_relation` (`crates/playback/src/tonality.rs`), computing:
 - **Roman numeral** (e.g., `I`, `V`, `IV`, `vi`, `iii`, `i`, `♭III`, `♭VI`, `#iv`),
 - **Human relation label** (e.g., `Tonic (Home)`, `Dominant`, `Subdominant`, `Relative minor`, `Parallel minor`, `Chromatic mediant`),
-- **Semantic `TonalityCategory`** (`tonic`, `dominant`, `subdominant`, `relative`, `parallel`, `mediant`, `distant`, `ambiguous`) driving consistent theme-aware palette tokens across both dark and light modes.
+- **Semantic `TonalityCategory`** (`home`, `dominant`, `subdominant`, `mediant`, `distant`, `ambiguous`) assigned consistently by semitone distance from the tonic across both major- and minor-key tracks (`0` = Home/Parallel `∥`, `7` = Dominant `V/v`, `2|5` = Subdominant `IV/iv/ii/II`, `3|4|8|9` = Relative/Mediant `III/iii/VI/vi`, others = Distant). Paired with a colorblind-safe Okabe-Ito-inspired palette across dark and light themes where **Major** renders as a brighter solid fill (uppercase numeral) and **Minor** renders as a darker shade with a `−45°` diagonal stripe pattern (lowercase numeral, dashed node ring on the Circle of Fifths). All ribbon segments keep consistent full color with an inset top/bottom ring marking the active segment.
 
 In the frontend (`src/features/now-playing/TonalityAnalysisCard.tsx`, `PlayerPane.tsx`, `PlaybackBar.tsx`):
 - **Player strip:** Displays the active key and Roman numeral in sync with playback position, automatically reflecting upgraded tiers (`NeuralTcn`, `NeuralCqt`, `Detailed`) as soon as they publish.
