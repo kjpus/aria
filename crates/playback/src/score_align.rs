@@ -835,13 +835,14 @@ pub fn align_audio_to_score(
     total_duration_ms: u64,
     fine_cents: f32,
     is_baroque_classical: bool,
+    allow_vocal_transposition: bool,
     score: &ParsedRomanTextScore,
 ) -> Option<AlignedScoreResult> {
     if audio_chroma.len() < 12 || score.events.is_empty() || total_duration_ms == 0 {
         return None;
     }
 
-    // 1. Check pitch alignment (concert pitch, Baroque A=415 Hz, or vocal transposition)
+    // 1. Check pitch alignment (concert pitch, Baroque A=415 Hz, or vocal/Lieder transposition)
     let mut audio_global = [0.0f32; 12];
     for (c, &e) in audio_chroma.iter().zip(audio_energies.iter()) {
         if e > 0.002 {
@@ -875,7 +876,7 @@ pub fn align_audio_to_score(
                 hz,
                 Some(format!("A ≈ {:.0} Hz · Baroque pitch (notated key)", hz)),
             )
-        } else {
+        } else if allow_vocal_transposition {
             let mut best_shift = 0i8;
             let mut best_s = base_sim;
             for shift in [-5i8, -4, -3, -2, 2, 3, 4, 5] {
@@ -907,6 +908,13 @@ pub fn align_audio_to_score(
                 };
                 (0, fine_cents, base_hz, lbl)
             }
+        } else {
+            let lbl = if fine_cents.abs() >= 10.0 {
+                Some(format!("A ≈ {:.0} Hz ({:+.0}¢)", base_hz, fine_cents))
+            } else {
+                None
+            };
+            (0, fine_cents, base_hz, lbl)
         };
 
     // 2. Apply pitch correction & resample both audio and score onto compact DTW grid
@@ -1119,6 +1127,7 @@ m12 I
             40_000,
             0.0,
             true,
+            false,
             &parsed,
         )
         .expect("matching audio should align to score");
@@ -1140,6 +1149,7 @@ m12 I
             40_000,
             0.0,
             true,
+            false,
             &parsed,
         );
         assert!(
@@ -1169,5 +1179,53 @@ m226 i
         assert!(parsed.events.iter().any(|e| e.chord_label == "iiø65"));
         assert!(parsed.events.iter().any(|e| e.chord_label == "vii°7"));
         assert!(parsed.events.iter().any(|e| e.chord_label == "ii/o65"));
+    }
+
+    #[test]
+    fn score_alignment_only_allows_vocal_transposition_when_enabled() {
+        let parsed = parse_romantext(MOZART_K545_SAMPLE).expect("valid romantext");
+        // Transpose synthetic audio chroma down 3 semitones (sounding A major vs notated C major)
+        let mut transposed_chroma = Vec::new();
+        let mut energies = Vec::new();
+        for ev in &parsed.events {
+            let mut shifted = [0.0f32; 12];
+            for pc in 0..12 {
+                shifted[(pc + 9) % 12] = ev.chroma[pc];
+            }
+            for _ in 0..4 {
+                transposed_chroma.push(shifted);
+                energies.push(0.15);
+            }
+        }
+
+        let blocked = align_audio_to_score(
+            &transposed_chroma,
+            &energies,
+            40_000,
+            0.0,
+            false,
+            false,
+            &parsed,
+        );
+        assert!(
+            blocked.is_none(),
+            "instrumental score alignment must not allow 3-semitone transposition"
+        );
+
+        let allowed = align_audio_to_score(
+            &transposed_chroma,
+            &energies,
+            40_000,
+            0.0,
+            false,
+            true,
+            &parsed,
+        )
+        .expect("vocal score alignment should allow 3-semitone transposition");
+        let label = allowed.tuning_label.as_deref().unwrap_or_default();
+        assert!(
+            label.contains("Transposed -3 st"),
+            "expected transposition label, got {label:?}"
+        );
     }
 }

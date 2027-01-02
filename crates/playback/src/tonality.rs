@@ -271,6 +271,11 @@ pub struct ParsedMetadataPriors {
     /// Prevents Classical/Beethoven inner movements in mediant keys (e.g. E major inside a
     /// C major sonata) from being falsely shifted +1 semitone onto F major.
     pub allow_baroque_pitch: bool,
+    /// True only for vocal / Lieder / opera / choral repertoire where singing a piece
+    /// transposed by ±2..±5 semitones from the published key is standard practice.
+    /// Prevents instrumental works (e.g. piano impromptus, sonatas, symphonies) from being
+    /// falsely pitch-rotated when a file carries a wrong KEY tag.
+    pub allow_vocal_transposition: bool,
 }
 
 /// Reserved stub structure for future Tier 3 score-aligned packs (e.g., When-in-Rome / DCML).
@@ -463,6 +468,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
         hint.year.as_deref(),
         hint.genre.as_deref(),
     );
+    let allow_vocal_transposition = is_vocal_or_lieder_repertoire(hint);
 
     if let Some(ref manual_key) = hint.manual_home_key {
         return ParsedMetadataPriors {
@@ -471,6 +477,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
             home_key_confidence: Some(HomeKeyConfidence::Manual),
             era,
             allow_baroque_pitch,
+            allow_vocal_transposition,
         };
     }
 
@@ -482,6 +489,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                 era,
                 allow_baroque_pitch,
+                allow_vocal_transposition,
             };
         }
     }
@@ -495,6 +503,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                     home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                     era,
                     allow_baroque_pitch,
+                    allow_vocal_transposition,
                 };
             }
             if let Some(key) = parse_key_from_classical_title(before_colon) {
@@ -504,6 +513,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                     home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
                     era,
                     allow_baroque_pitch,
+                    allow_vocal_transposition,
                 };
             }
         } else if let Some(key) = parse_key_from_classical_title(movement) {
@@ -513,6 +523,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                 era,
                 allow_baroque_pitch,
+                allow_vocal_transposition,
             };
         }
     }
@@ -526,6 +537,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                     home_key_confidence: Some(HomeKeyConfidence::MovementOrTag),
                     era,
                     allow_baroque_pitch,
+                    allow_vocal_transposition,
                 };
             }
         }
@@ -539,6 +551,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
                 era,
                 allow_baroque_pitch,
+                allow_vocal_transposition,
             };
         }
     }
@@ -551,6 +564,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
                 home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
                 era,
                 allow_baroque_pitch,
+                allow_vocal_transposition,
             };
         }
     }
@@ -561,6 +575,7 @@ pub fn parse_metadata_priors(hint: &TonalityMetadataHint) -> ParsedMetadataPrior
         home_key_confidence: None,
         era,
         allow_baroque_pitch,
+        allow_vocal_transposition,
     }
 }
 
@@ -602,6 +617,128 @@ fn is_baroque_pitch_repertoire(
                 return true;
             }
         }
+    }
+    false
+}
+
+/// Returns `true` only when metadata indicates vocal / Lieder / solo song repertoire where
+/// performing a piece transposed by ±2..±5 semitones for voice range is standard practice.
+fn is_vocal_or_lieder_repertoire(hint: &TonalityMetadataHint) -> bool {
+    let combined = format!(
+        "{} {} {} {}",
+        hint.genre.as_deref().unwrap_or_default().to_lowercase(),
+        hint.work.as_deref().unwrap_or_default().to_lowercase(),
+        hint.title.as_deref().unwrap_or_default().to_lowercase(),
+        hint.movement.as_deref().unwrap_or_default().to_lowercase(),
+    );
+
+    // Explicit instrumental works whose titles contain vocal words ("Songs Without Words",
+    // Bach's "Goldberg Variations: Aria", etc.) must never be treated as vocal transpositions.
+    const INSTRUMENTAL_EXCLUSIONS: &[&str] = &[
+        "lieder ohne worte",
+        "lied ohne worte",
+        "songs without words",
+        "song without words",
+        "goldberg variations",
+        "goldberg-variationen",
+        "goldberg variationen",
+    ];
+    if INSTRUMENTAL_EXCLUSIONS
+        .iter()
+        .any(|phrase| contains_word_phrase(&combined, phrase))
+    {
+        return false;
+    }
+
+    const VOCAL_PHRASES: &[&str] = &[
+        // Genres, forms, and voice classifications
+        "vocal",
+        "lieder",
+        "lied",
+        "art song",
+        "art songs",
+        "song cycle",
+        "liederzyklus",
+        "liederkreis",
+        "song",
+        "songs",
+        "chanson",
+        "chansons",
+        "mélodie",
+        "melodie",
+        "mélodies",
+        "melodies",
+        "gesang",
+        "gesänge",
+        "gesange",
+        "wiegenlied",
+        "aria",
+        "arias",
+        "arie",
+        "arien",
+        "opera",
+        "opéra",
+        "recitative",
+        "recitativo",
+        "rezitativ",
+        "ave maria",
+        "voice",
+        "voices",
+        "soprano",
+        "sopran",
+        "mezzo-soprano",
+        "mezzosoprano",
+        "contralto",
+        "countertenor",
+        "tenor",
+        "baritone",
+        "bariton",
+        "bass-baritone",
+        "gesangsstimme",
+        "singstimme",
+        // Canonical Lieder cycles whose movement titles often omit "Lied" / "Song"
+        "winterreise",
+        "schöne müllerin",
+        "schone mullerin",
+        "schwanengesang",
+        "dichterliebe",
+        "frauenliebe",
+        "wesendonck",
+        "kindertotenlieder",
+        "rückert-lieder",
+        "ruckert-lieder",
+        "knaben wunderhorn",
+        "vier letzte lieder",
+        "an die ferne geliebte",
+        "erlkönig",
+        "erlkonig",
+        "gretchen am spinnrade",
+        "spanisches liederbuch",
+        "italienisches liederbuch",
+    ];
+
+    VOCAL_PHRASES
+        .iter()
+        .any(|phrase| contains_word_phrase(&combined, phrase))
+}
+
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphabetic());
+        let right_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphabetic());
+        if left_ok && right_ok {
+            return true;
+        }
+        start = end;
     }
     false
 }
@@ -1373,6 +1510,7 @@ where
                 final_duration_ms,
                 fine_cents,
                 priors.era == EraProfile::BaroqueClassical,
+                priors.allow_vocal_transposition,
                 &parsed,
             ) {
                 let cached = CachedTonalityFeatures {
@@ -1820,6 +1958,7 @@ pub fn align_cached_features_to_score(
         cached.duration_ms,
         fine_cents,
         priors.era == EraProfile::BaroqueClassical,
+        priors.allow_vocal_transposition,
         parsed,
     )
 }
@@ -2414,8 +2553,12 @@ fn resolve_tuning_anchor(
             }
         }
 
-        // Check broader vocal/instrumental transposition (±2..±5 semitones) if movement/tag key is known
-        if priors.home_key_confidence == Some(HomeKeyConfidence::MovementOrTag) {
+        // Check vocal/Lieder transposition (±2..±5 semitones) only for vocal/Lieder repertoire
+        // when the movement/tag key is known. Instrumental works must never be transposed here so
+        // a wrong KEY/TKEY tag cannot silently rotate the chromagram into the wrong key.
+        if priors.allow_vocal_transposition
+            && priors.home_key_confidence == Some(HomeKeyConfidence::MovementOrTag)
+        {
             let mut best_shift = 0i8;
             let mut best_corr = unshifted_corr;
             for shift in [-5i8, -4, -3, -2, 2, 3, 4, 5] {
@@ -3512,5 +3655,158 @@ m8 C: I
         }
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn vocal_transposition_gate_matches_vocal_and_excludes_instrumental() {
+        let instrumental_cases = [
+            TonalityMetadataHint {
+                composer: Some("Franz Schubert".into()),
+                work: Some("4 Impromptus, D. 899 (Op. 90)".into()),
+                title: Some("4 Impromptus, D. 899 (Op. 90): No. 3 in G-Flat Major. Andante".into()),
+                genre: Some("Classical".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Ludwig van Beethoven".into()),
+                work: Some("Piano Sonata No. 23 in F minor, Op. 57 'Appassionata'".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Wolfgang Amadeus Mozart".into()),
+                work: Some("12 Variations in C major, K. 265".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Ludwig van Beethoven".into()),
+                work: Some("Symphony No. 9 in D minor, Op. 125 'Choral'".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Ludwig van Beethoven".into()),
+                work: Some("String Quartet No. 13 in B-flat major, Op. 130".into()),
+                movement: Some("V. Cavatina: Adagio molto espressivo".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Felix Mendelssohn".into()),
+                work: Some("Songs Without Words, Op. 19".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Felix Mendelssohn".into()),
+                work: Some("Lieder ohne Worte, Op. 30".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Johann Sebastian Bach".into()),
+                work: Some("Goldberg Variations, BWV 988".into()),
+                movement: Some("Aria".into()),
+                ..Default::default()
+            },
+        ];
+        for hint in &instrumental_cases {
+            let priors = parse_metadata_priors(hint);
+            assert!(
+                !priors.allow_vocal_transposition,
+                "instrumental work should NOT allow vocal transposition: {hint:?}"
+            );
+        }
+
+        let vocal_cases = [
+            TonalityMetadataHint {
+                composer: Some("Franz Schubert".into()),
+                work: Some("Winterreise, D. 911".into()),
+                movement: Some("I. Gute Nacht".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Robert Schumann".into()),
+                work: Some("Dichterliebe, Op. 48".into()),
+                movement: Some("I. Im wunderschönen Monat Mai".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Johannes Brahms".into()),
+                work: Some("5 Lieder, Op. 49".into()),
+                movement: Some("No. 4 Wiegenlied".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Gabriel Fauré".into()),
+                work: Some("Trois Mélodies, Op. 7".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Wolfgang Amadeus Mozart".into()),
+                work: Some("Le nozze di Figaro, K. 492".into()),
+                movement: Some("Aria: Voi che sapete".into()),
+                ..Default::default()
+            },
+            TonalityMetadataHint {
+                composer: Some("Franz Schubert".into()),
+                title: Some("An die Musik, D. 547".into()),
+                genre: Some("Lieder".into()),
+                ..Default::default()
+            },
+        ];
+        for hint in &vocal_cases {
+            let priors = parse_metadata_priors(hint);
+            assert!(
+                priors.allow_vocal_transposition,
+                "vocal/Lieder work SHOULD allow vocal transposition: {hint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_tuning_anchor_blocks_transposition_for_instrumental_and_allows_vocal() {
+        let profiles = normalized_key_profiles();
+
+        // Schubert Impromptu D. 899 No. 3 in Gb/F# major with a bogus KEY=D tag:
+        // must NOT rotate the chromagram by -4 semitones to match D major.
+        let impromptu_hint = TonalityMetadataHint {
+            composer: Some("Franz Schubert".into()),
+            work: Some("4 Impromptus, D. 899 (Op. 90)".into()),
+            title: Some("4 Impromptus, D. 899 (Op. 90): No. 3 in G-Flat Major. Andante".into()),
+            key_tag: Some("D".into()),
+            ..Default::default()
+        };
+        let impromptu_priors = parse_metadata_priors(&impromptu_hint);
+        assert!(!impromptu_priors.allow_vocal_transposition);
+        assert_eq!(
+            impromptu_priors.home_key_confidence,
+            Some(HomeKeyConfidence::MovementOrTag)
+        );
+        // Synthetic chroma matching F#/Gb major (state 6)
+        let gb_major_chroma = profiles[6];
+        let (shift, _, _, label) =
+            resolve_tuning_anchor(&gb_major_chroma, &profiles, &impromptu_priors, 0.0);
+        assert_eq!(
+            shift, 0,
+            "instrumental piece with bogus KEY=D tag must not transpose, got shift={shift}, label={label:?}"
+        );
+        assert!(label.is_none());
+
+        // Schubert Winterreise notated in D minor (state 14) sung down 3 semitones in B minor (state 23):
+        // SHOULD detect vocal transposition (+3 semitones back to notated D minor, sounding B min).
+        let lieder_hint = TonalityMetadataHint {
+            composer: Some("Franz Schubert".into()),
+            work: Some("Winterreise, D. 911".into()),
+            movement: Some("I. Gute Nacht".into()),
+            key_tag: Some("Dm".into()),
+            ..Default::default()
+        };
+        let lieder_priors = parse_metadata_priors(&lieder_hint);
+        assert!(lieder_priors.allow_vocal_transposition);
+        let b_minor_chroma = profiles[23]; // B minor (12 + 11)
+        let (vocal_shift, _, _, vocal_label) =
+            resolve_tuning_anchor(&b_minor_chroma, &profiles, &lieder_priors, 0.0);
+        assert_eq!(vocal_shift, 3);
+        let label_text = vocal_label.expect("expected transposition label for vocal piece");
+        assert!(
+            label_text.contains("Transposed -3 st") && label_text.contains("B min"),
+            "unexpected vocal transposition label: {label_text}"
+        );
     }
 }

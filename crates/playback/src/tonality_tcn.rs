@@ -891,6 +891,7 @@ mod tests {
             home_key_confidence: None,
             era: crate::tonality::EraProfile::BaroqueClassical,
             allow_baroque_pitch: false,
+            allow_vocal_transposition: false,
         };
         let (home_none, _, _) = resolve_neural_home_key(
             &key_lps,
@@ -909,6 +910,7 @@ mod tests {
             home_key_confidence: Some(HomeKeyConfidence::WorkLevel),
             era: crate::tonality::EraProfile::BaroqueClassical,
             allow_baroque_pitch: false,
+            allow_vocal_transposition: false,
         };
         let (home_work, src_work, _) = resolve_neural_home_key(
             &key_lps,
