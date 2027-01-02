@@ -1,8 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlbumPane } from '../features/albums/AlbumPane';
-import { AddDirectoryIndexDialog } from '../features/library/AddDirectoryIndexDialog';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LibraryPane, type AlbumSortOption } from '../features/library/LibraryPane';
-import { PlayerPane } from '../features/now-playing/PlayerPane';
 import {
   albumIdForTrack,
   tracksForAlbum,
@@ -21,16 +18,58 @@ import {
   selectInitialFieldMappingFormat,
 } from '../lib/field-mapping-presets';
 import { PlayerBar } from '../features/playback/PlayerBar';
-import { PlaylistPickerDialog } from '../features/playlists/PlaylistPickerDialog';
-import { AiPlaylistDialog } from '../features/playlists/AiPlaylistDialog';
-import { PlaylistPane } from '../features/playlists/PlaylistPane';
-import { PlaylistImportDialog } from '../features/playlists/PlaylistImportDialog';
-import { QueuePane } from '../features/queue/QueuePane';
-import { RemoteUploadDialog } from '../features/remote/RemoteUploadDialog';
-import { RemotePlaylistUploadDialog } from '../features/remote/RemotePlaylistUploadDialog';
-import { RemoteUploadFailureDialog } from '../features/remote/RemoteUploadFailureDialog';
-import { SettingsPane } from '../features/settings/SettingsPane';
 import { TrackPane } from '../features/tracks/TrackPane';
+
+const AlbumPane = lazy(() =>
+  import('../features/albums/AlbumPane').then((module) => ({ default: module.AlbumPane }))
+);
+const PlayerPane = lazy(() =>
+  import('../features/now-playing/PlayerPane').then((module) => ({ default: module.PlayerPane }))
+);
+const PlaylistPane = lazy(() =>
+  import('../features/playlists/PlaylistPane').then((module) => ({ default: module.PlaylistPane }))
+);
+const QueuePane = lazy(() =>
+  import('../features/queue/QueuePane').then((module) => ({ default: module.QueuePane }))
+);
+const SettingsPane = lazy(() =>
+  import('../features/settings/SettingsPane').then((module) => ({ default: module.SettingsPane }))
+);
+const AddDirectoryIndexDialog = lazy(() =>
+  import('../features/library/AddDirectoryIndexDialog').then((module) => ({
+    default: module.AddDirectoryIndexDialog,
+  }))
+);
+const PlaylistPickerDialog = lazy(() =>
+  import('../features/playlists/PlaylistPickerDialog').then((module) => ({
+    default: module.PlaylistPickerDialog,
+  }))
+);
+const AiPlaylistDialog = lazy(() =>
+  import('../features/playlists/AiPlaylistDialog').then((module) => ({
+    default: module.AiPlaylistDialog,
+  }))
+);
+const PlaylistImportDialog = lazy(() =>
+  import('../features/playlists/PlaylistImportDialog').then((module) => ({
+    default: module.PlaylistImportDialog,
+  }))
+);
+const RemoteUploadDialog = lazy(() =>
+  import('../features/remote/RemoteUploadDialog').then((module) => ({
+    default: module.RemoteUploadDialog,
+  }))
+);
+const RemotePlaylistUploadDialog = lazy(() =>
+  import('../features/remote/RemotePlaylistUploadDialog').then((module) => ({
+    default: module.RemotePlaylistUploadDialog,
+  }))
+);
+const RemoteUploadFailureDialog = lazy(() =>
+  import('../features/remote/RemoteUploadFailureDialog').then((module) => ({
+    default: module.RemoteUploadFailureDialog,
+  }))
+);
 import {
   addLibraryRoot,
   addToQueue,
@@ -2655,7 +2694,8 @@ export function App() {
           </div>
 
           <section className="workspace__content">
-            {activePane === 'library' ? (
+            <Suspense fallback={null}>
+              {activePane === 'library' ? (
               <LibraryPane
                 artRefreshVersion={artRefreshVersion}
                 filter={libraryFilter}
@@ -2899,6 +2939,7 @@ export function App() {
                 }
               />
             ) : null}
+            </Suspense>
           </section>
         </section>
       </div>
@@ -2930,94 +2971,96 @@ export function App() {
         waveform={isAndroidPlatform ? null : waveform}
       />
 
-      {playlistPickerState ? (
-        <PlaylistPickerDialog
-          onAddToExisting={handleAddTracksToExistingPlaylist}
-          onClose={() => setPlaylistPickerState(null)}
-          onCreate={handleCreatePlaylist}
-          playlists={bootstrap.playlists.playlists}
-          suggestedName={playlistPickerState.suggestedName}
-          trackCount={playlistPickerState.trackIds.length}
-        />
-      ) : null}
+      <Suspense fallback={null}>
+        {playlistPickerState ? (
+          <PlaylistPickerDialog
+            onAddToExisting={handleAddTracksToExistingPlaylist}
+            onClose={() => setPlaylistPickerState(null)}
+            onCreate={handleCreatePlaylist}
+            playlists={bootstrap.playlists.playlists}
+            suggestedName={playlistPickerState.suggestedName}
+            trackCount={playlistPickerState.trackIds.length}
+          />
+        ) : null}
 
-      {playlistImportPath ? (
-        <PlaylistImportDialog
-          filePath={playlistImportPath}
-          isOpen={true}
-          onClose={() => setPlaylistImportPath(null)}
-          onImportSuccess={handleImportSuccess}
-        />
-      ) : null}
+        {playlistImportPath ? (
+          <PlaylistImportDialog
+            filePath={playlistImportPath}
+            isOpen={true}
+            onClose={() => setPlaylistImportPath(null)}
+            onImportSuccess={handleImportSuccess}
+          />
+        ) : null}
 
-      {isAiPlaylistDialogOpen ? (
-        <AiPlaylistDialog
-          aiNotes={bootstrap.settings.aiNotes}
-          onAddTracksToQueue={handleAddTracksToQueue}
-          onClose={() => setIsAiPlaylistDialogOpen(false)}
-          onCreatePlaylist={handleCreateAiPlaylist}
-          onOpenAlbum={(albumId) => {
-            setIsAiPlaylistDialogOpen(false);
-            handleOpenAlbum(albumId);
-          }}
-          onPlayTracks={handleReplaceQueueAndPlayTracks}
-          tracks={bootstrap.library.tracks}
-        />
-      ) : null}
+        {isAiPlaylistDialogOpen ? (
+          <AiPlaylistDialog
+            aiNotes={bootstrap.settings.aiNotes}
+            onAddTracksToQueue={handleAddTracksToQueue}
+            onClose={() => setIsAiPlaylistDialogOpen(false)}
+            onCreatePlaylist={handleCreateAiPlaylist}
+            onOpenAlbum={(albumId) => {
+              setIsAiPlaylistDialogOpen(false);
+              handleOpenAlbum(albumId);
+            }}
+            onPlayTracks={handleReplaceQueueAndPlayTracks}
+            tracks={bootstrap.library.tracks}
+          />
+        ) : null}
 
-      {uploadAlbumTitle ? (
-        <RemoteUploadDialog
-          albumTitle={uploadAlbumTitle}
-          albumId={uploadAlbumId ?? undefined}
-          targets={bootstrap.remoteTargets ?? []}
-          onClose={() => {
-            setUploadAlbumTitle(null);
-            setUploadAlbumId(null);
-          }}
-          onUploadStarted={(targetName, title) => {
-            setError(null);
-            setActiveSyncProgress(null);
-            setActiveUploadProgress(null);
-            setUploadStatusMessage(`Starting upload of "${title}" to ${targetName}...`);
-            setTimeout(() => setUploadStatusMessage(null), 4000);
-          }}
-        />
-      ) : null}
+        {uploadAlbumTitle ? (
+          <RemoteUploadDialog
+            albumTitle={uploadAlbumTitle}
+            albumId={uploadAlbumId ?? undefined}
+            targets={bootstrap.remoteTargets ?? []}
+            onClose={() => {
+              setUploadAlbumTitle(null);
+              setUploadAlbumId(null);
+            }}
+            onUploadStarted={(targetName, title) => {
+              setError(null);
+              setActiveSyncProgress(null);
+              setActiveUploadProgress(null);
+              setUploadStatusMessage(`Starting upload of "${title}" to ${targetName}...`);
+              setTimeout(() => setUploadStatusMessage(null), 4000);
+            }}
+          />
+        ) : null}
 
-      {uploadPlaylist ? (
-        <RemotePlaylistUploadDialog
-          onClose={() => setUploadPlaylist(null)}
-          onUploadStarted={(targetName, playlistName) => {
-            setError(null);
-            setActiveSyncProgress(null);
-            setActiveUploadProgress(null);
-            setUploadStatusMessage(`Starting upload of playlist "${playlistName}" to ${targetName}...`);
-            setTimeout(() => setUploadStatusMessage(null), 4000);
-          }}
-          playlist={uploadPlaylist}
-          targets={bootstrap.remoteTargets ?? []}
-          tracks={bootstrap.library.tracks}
-        />
-      ) : null}
+        {uploadPlaylist ? (
+          <RemotePlaylistUploadDialog
+            onClose={() => setUploadPlaylist(null)}
+            onUploadStarted={(targetName, playlistName) => {
+              setError(null);
+              setActiveSyncProgress(null);
+              setActiveUploadProgress(null);
+              setUploadStatusMessage(`Starting upload of playlist "${playlistName}" to ${targetName}...`);
+              setTimeout(() => setUploadStatusMessage(null), 4000);
+            }}
+            playlist={uploadPlaylist}
+            targets={bootstrap.remoteTargets ?? []}
+            tracks={bootstrap.library.tracks}
+          />
+        ) : null}
 
-      {uploadFailedItems && uploadFailedItems.length > 0 ? (
-        <RemoteUploadFailureDialog
-          failedItems={uploadFailedItems}
-          onClose={() => setUploadFailedItems(null)}
-        />
-      ) : null}
+        {uploadFailedItems && uploadFailedItems.length > 0 ? (
+          <RemoteUploadFailureDialog
+            failedItems={uploadFailedItems}
+            onClose={() => setUploadFailedItems(null)}
+          />
+        ) : null}
 
-      {pendingDirectoryIndexChoice ? (
-        <AddDirectoryIndexDialog
-          isSubmitting={isAddingDirectoryChoice}
-          onCancel={() => setPendingDirectoryIndexChoice(null)}
-          onChoose={(mode) => {
-            void handleConfirmAddDirectoryMode(mode);
-          }}
-          path={pendingDirectoryIndexChoice.path}
-          probe={pendingDirectoryIndexChoice.probe}
-        />
-      ) : null}
+        {pendingDirectoryIndexChoice ? (
+          <AddDirectoryIndexDialog
+            isSubmitting={isAddingDirectoryChoice}
+            onCancel={() => setPendingDirectoryIndexChoice(null)}
+            onChoose={(mode) => {
+              void handleConfirmAddDirectoryMode(mode);
+            }}
+            path={pendingDirectoryIndexChoice.path}
+            probe={pendingDirectoryIndexChoice.probe}
+          />
+        ) : null}
+      </Suspense>
 
       {confirmClearLibraryOpen ? (
         <div
