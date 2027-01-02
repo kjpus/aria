@@ -636,6 +636,7 @@ impl WasapiPcmFormat {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_exclusive_thread(
     endpoint_id: String,
     path: String,
@@ -989,6 +990,7 @@ fn initialize_audio_client_exclusive(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_render_buffer(
     render_client: &Audio::IAudioRenderClient,
     frames_available: u32,
