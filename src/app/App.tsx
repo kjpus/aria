@@ -2355,13 +2355,18 @@ export function App() {
             <nav className="app-sidebar__nav">
               {topLevelNavPanes.map((pane) => {
                 const isActive = activePane === pane || (pane === 'library' && activePane === 'album');
+                const itemLabel =
+                  pane === 'queue' && remainingQueueCount > 0
+                    ? `${paneMeta[pane].label} (${remainingQueueCount})`
+                    : paneMeta[pane].label;
                 return (
                   <button
                     aria-current={isActive ? 'page' : undefined}
+                    aria-label={uiPrefs.sidebarCollapsed ? itemLabel : undefined}
                     className={`app-sidebar__item${isActive ? ' app-sidebar__item--active' : ''}`}
                     key={pane}
                     onClick={() => setActivePane(pane)}
-                    title={paneMeta[pane].label}
+                    title={itemLabel}
                     type="button"
                   >
                     <span className="app-sidebar__item-icon">{getPaneIcon(pane)}</span>
@@ -2369,7 +2374,12 @@ export function App() {
                       <span className="app-sidebar__item-label">{paneMeta[pane].label}</span>
                     ) : null}
                     {pane === 'queue' && remainingQueueCount > 0 ? (
-                      <span className="app-sidebar__item-badge">{remainingQueueCount}</span>
+                      <span
+                        aria-hidden={uiPrefs.sidebarCollapsed ? true : undefined}
+                        className="app-sidebar__item-badge"
+                      >
+                        {remainingQueueCount}
+                      </span>
                     ) : null}
                   </button>
                 );

@@ -462,6 +462,7 @@ button:disabled {
 
 .app-sidebar--collapsed .app-sidebar__item {
   justify-content: center;
+  gap: 0;
   padding: 0.55rem;
 }
 
@@ -494,12 +495,37 @@ button:disabled {
 .app-sidebar__item-badge {
   font-size: 0.7rem;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   padding: 1px 6px;
   border-radius: 10px;
   background: var(--accent);
   color: #0c0f14;
   margin-left: auto;
   flex-shrink: 0;
+}
+
+.app-sidebar--collapsed .app-sidebar__item-badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  margin-left: 0;
+  min-width: 16px;
+  max-width: calc(100% - 4px);
+  padding: 2.5px 4px;
+  border-radius: 999px;
+  font-size: 0.62rem;
+  line-height: 1;
+  text-align: center;
+  text-box: trim-both cap alphabetic;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  background: var(--accent-soft);
+  background: color-mix(in srgb, var(--accent) 30%, color-mix(in srgb, var(--panel) 52%, transparent));
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--text);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
 }
 
 .app-sidebar__footer {
@@ -5239,14 +5265,38 @@ button:disabled {
 
   .app-sidebar .app-sidebar__brand-text,
   .app-sidebar .app-sidebar__item-label,
-  .app-sidebar .app-sidebar__item-badge,
   .app-sidebar .app-sidebar__sync-button span {
     display: none;
   }
 
   .app-sidebar .app-sidebar__item {
     justify-content: center;
+    gap: 0;
     padding: 0.55rem;
+  }
+
+  .app-sidebar .app-sidebar__item-badge {
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    margin-left: 0;
+    min-width: 16px;
+    max-width: calc(100% - 4px);
+    padding: 2.5px 4px;
+    border-radius: 999px;
+    font-size: 0.62rem;
+    line-height: 1;
+    text-align: center;
+    text-box: trim-both cap alphabetic;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+    background: var(--accent-soft);
+    background: color-mix(in srgb, var(--accent) 30%, color-mix(in srgb, var(--panel) 52%, transparent));
+    border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    color: var(--text);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
   }
 
   .app-shell {
